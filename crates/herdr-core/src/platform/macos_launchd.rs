@@ -14,18 +14,41 @@ const DETACH: &str = "HC_LAUNCHD_DETACH";
 const SENTINEL: &str = "--hc-launchd";
 const DIRECT: &str = "HC_LAUNCHD_DIRECT";
 const LAUNCHCTL: &str = "/bin/launchctl";
+// Nearshell jobs and attempt folders never touch, or get cleaned up as, upstream ones.
+#[cfg(not(feature = "nearshell"))]
 const PREFIX: &str = "dev.herdr.core.";
+#[cfg(feature = "nearshell")]
+const PREFIX: &str = "com.nearshell.core.";
+#[cfg(not(feature = "nearshell"))]
+const DIR_PREFIX: &str = "hc-launchd-";
+#[cfg(feature = "nearshell")]
+const DIR_PREFIX: &str = "nhc-launchd-";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Inherited {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     limits: Vec<(libc::c_int, libc::rlim_t, libc::rlim_t)>,
+    /// The serve arguments. They travel here, never in the job plist: a managed
+    /// core's owner token must not reach disk or `launchctl print`.
+    #[serde(default)]
+    args: Vec<Vec<u8>>,
+}
+
+static DAEMON_ARGS: std::sync::OnceLock<Vec<OsString>> = std::sync::OnceLock::new();
+
+/// The arguments a launchd-started core received from its launcher.
+pub fn daemon_args() -> Option<Vec<OsString>> {
+    DAEMON_ARGS.get().cloned()
 }
 
 impl Inherited {
     fn capture(cmd: &Command) -> io::Result<Self> {
-        let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+        // A managed launcher always clears the environment (owner::launch_env),
+        // and get_envs cannot report a clear: start from nothing so the App's
+        // own environment never reaches the core.
+        let mut env: BTreeMap<_, _> =
+            if cfg!(feature = "managed") { BTreeMap::new() } else { std::env::vars_os().collect() };
         for (key, value) in cmd.get_envs() {
             match value {
                 Some(value) => {
@@ -54,11 +77,17 @@ impl Inherited {
             }
             limits.push((resource, limit.rlim_cur, limit.rlim_max));
         }
-        Ok(Self { env: env.into_iter().map(|(k, v)| (k.into_vec(), v.into_vec())).collect(), limits })
+        let args = cmd.get_args().map(|arg| arg.to_owned().into_vec()).collect();
+        Ok(Self { env: env.into_iter().map(|(k, v)| (k.into_vec(), v.into_vec())).collect(), limits, args })
     }
 
     /// Runs only in the newly forked core, before it creates any threads.
-    fn restore(self) -> io::Result<()> {
+    /// Returns the serve arguments (an older launcher sends none: plain serve).
+    fn restore(self) -> io::Result<Vec<OsString>> {
+        let args: Vec<OsString> = self.args.into_iter().map(OsString::from_vec).collect();
+        if args.first().is_some_and(|first| first != "serve") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "launchd jobs only start serve"));
+        }
         for (resource, soft, hard) in self.limits {
             let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
@@ -91,7 +120,7 @@ impl Inherited {
                 std::env::set_var(OsString::from_vec(key), OsString::from_vec(value));
             }
         }
-        Ok(())
+        Ok(if args.is_empty() { vec!["serve".into()] } else { args })
     }
 }
 
@@ -160,7 +189,10 @@ pub fn spawn(cmd: &mut Command, log: &Path) -> bool {
         Err(error) => {
             fallback(log, &error);
             // Do not retry in a directly spawned fixed binary after a failure.
-            cmd.env(DIRECT, std::process::id().to_string());
+            // A managed serve never retries (prepare_core) and refuses HC_ fields.
+            if !cfg!(feature = "managed") {
+                cmd.env(DIRECT, std::process::id().to_string());
+            }
             false
         }
     }
@@ -182,7 +214,7 @@ fn launch(cmd: &Command, log: &Path) -> io::Result<()> {
     remove_stale(&domain, now);
     remove_stale_dirs(Path::new("/tmp"), now);
     let dir =
-        PathBuf::from(format!("/tmp/hc-launchd-{}-{}-{}", std::process::id(), now.as_nanos(), super::random_hex()));
+        PathBuf::from(format!("/tmp/{DIR_PREFIX}{}-{}-{}", std::process::id(), now.as_nanos(), super::random_hex()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let mut job =
         Job { dir, target: format!("{domain}/{PREFIX}{}.{}", std::process::id(), now.as_nanos()), loaded: false };
@@ -281,7 +313,7 @@ fn receive(socket: &Path) -> io::Result<()> {
     let mut ready = UnixStream::connect(socket)?;
     ready.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let inherited: Inherited = serde_json::from_reader(&mut ready)?;
-    inherited.restore()?;
+    let _ = DAEMON_ARGS.set(inherited.restore()?);
     ready.write_all(&[1])
 }
 
@@ -399,7 +431,7 @@ fn remove_stale_dirs(root: &Path, now: Duration) {
             continue;
         }
         let name = entry.file_name();
-        let Some(attempt) = name.to_str().and_then(|name| name.strip_prefix("hc-launchd-")) else { continue };
+        let Some(attempt) = name.to_str().and_then(|name| name.strip_prefix(DIR_PREFIX)) else { continue };
         let mut fields = attempt.splitn(3, '-');
         let Some(pid) = fields.next().and_then(|p| p.parse::<libc::pid_t>().ok()).filter(|pid| *pid > 0) else {
             continue;
@@ -590,6 +622,37 @@ mod tests {
     }
 
     #[test]
+    fn serve_arguments_travel_over_the_socket_and_never_in_the_plist() {
+        let token = "ab".repeat(32);
+        let mut cmd = Command::new("/bin/nhc");
+        cmd.args(["serve", "--owner-token", &token]);
+        let job = plist(&cmd, Path::new("/state/core.log"), "test", Path::new("/private/job"), 0o077).unwrap();
+        assert!(!job.contains(&token) && !job.contains("--owner-token"));
+        let captured = Inherited::capture(&cmd).unwrap();
+        let received: Inherited = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
+        assert_eq!(received.args, vec![b"serve".to_vec(), b"--owner-token".to_vec(), token.into_bytes()]);
+    }
+
+    #[test]
+    fn a_job_starts_only_serve_and_an_older_launcher_means_plain_serve() {
+        // Rejected before restore touches this process's environment.
+        let other = Inherited { env: Vec::new(), limits: Vec::new(), args: vec![b"hold".to_vec()] };
+        assert_eq!(other.restore().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let older: Inherited = serde_json::from_str(r#"{"env":[],"limits":[]}"#).unwrap();
+        assert!(older.args.is_empty());
+    }
+
+    #[cfg(feature = "managed")]
+    #[test]
+    fn a_managed_capture_carries_only_the_launch_environment() {
+        let mut cmd = Command::new("/bin/nhc");
+        cmd.env_clear().env("XDG_STATE_HOME", "/root/state").env_remove("HC_SESSION");
+        let captured = Inherited::capture(&cmd).unwrap();
+        let keys: Vec<_> = captured.env.iter().map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(keys, vec![b"XDG_STATE_HOME".as_slice(), b"XPC_SERVICE_NAME".as_slice()]);
+    }
+
+    #[test]
     fn only_old_finished_core_jobs_are_removed() {
         let now = Duration::from_secs(1000);
         let old = Duration::from_secs(900).as_nanos();
@@ -612,7 +675,7 @@ mod tests {
         let now = Duration::from_secs(1000);
         let make = |pid: u32, stamp: u64| {
             let path = scratch.dir.join(format!(
-                "hc-launchd-{pid}-{}-{}",
+                "{DIR_PREFIX}{pid}-{}-{}",
                 Duration::from_secs(stamp).as_nanos(),
                 super::super::random_hex()
             ));
@@ -627,7 +690,7 @@ mod tests {
         let kept = scratch.dir.join("kept");
         super::super::private_dir(&kept).unwrap();
         let link = scratch.dir.join(format!(
-            "hc-launchd-{dead}-{}-{}",
+            "{DIR_PREFIX}{dead}-{}-{}",
             Duration::from_secs(900).as_nanos(),
             super::super::random_hex()
         ));

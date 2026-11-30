@@ -4,7 +4,9 @@ use std::ffi::{c_char, c_void};
 use std::io;
 
 pub fn check_in() -> io::Result<()> {
-    if !super::macos_bundle::source_is_bundle(&std::env::current_exe()?.canonicalize()?) {
+    // A managed nhc is a bare executable; it registers too, so its coalition
+    // keeps a live background app while the terminals' programs come and go.
+    if !cfg!(feature = "managed") && !super::macos_bundle::source_is_bundle(&std::env::current_exe()?.canonicalize()?) {
         return Ok(());
     }
     // AppKit cannot connect without a window server. SSH holders retain their headless startup.

@@ -737,3 +737,62 @@ fn previous_managed_holder_survives_a_new_binary_owner_restart() {
     assert!(new["pid"].as_u64().is_some());
     assert_ne!(new["pid"], terminal["pid"]);
 }
+
+/// In the owning App's coalition, a Dock force quit of the App, or of any
+/// program run from a terminal, ends the core and every terminal with it.
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_core_leaves_the_owner_coalition_and_keeps_its_token_off_argv() {
+    use serde_json::json;
+    fn coalition(pid: i64) -> u64 {
+        let mut info = [0u64; 5];
+        let size = std::mem::size_of_val(&info) as i32;
+        let read = unsafe { libc::proc_pidinfo(pid as i32, 20, 0, info.as_mut_ptr().cast(), size) };
+        assert_eq!(read, size, "coalition lookup for {pid}");
+        info[0]
+    }
+    assert_eq!(coalition(1), 1, "launchd's own coalition: the lookup reads what it claims to");
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    if !Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success() {
+        eprintln!("skipping: no GUI launchd domain");
+        return;
+    }
+    let s = Scratch::new();
+    s.config(&format!("socket = '{}'", s.socket().display()));
+    let core = s.start()["pid"].as_i64().unwrap();
+    s.3.observe(&[core]);
+    if coalition(core) == coalition(std::process::id() as i64) {
+        let log = std::fs::read_to_string(s.0.join("state/herdr-core/default/core.log")).unwrap_or_default();
+        if log.contains("launchctl bootstrap")
+            && ["Operation not permitted", "Not privileged"].iter().any(|e| log.contains(e))
+        {
+            eprintln!("skipping: bootstrap denied by this environment");
+            return;
+        }
+        panic!("managed core did not leave the owner's coalition");
+    }
+    let argv = Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &core.to_string()]).output().unwrap();
+    let argv = String::from_utf8(argv.stdout).unwrap();
+    assert!(!argv.is_empty() && !argv.contains(&s.1), "owner token visible in the core's arguments");
+    let jobs = String::from_utf8(Command::new("/bin/launchctl").arg("list").output().unwrap().stdout).unwrap();
+    assert!(!jobs.lines().any(|line| line.contains("com.nearshell.core.") && line.starts_with(&core.to_string())));
+    assert!(!jobs.contains("dev.herdr.core."), "a Nearshell core never uses upstream job labels");
+
+    let terminal = rpc(&s, "terminal.run", json!({"argv":["/bin/sleep","60"]})).unwrap();
+    let program = terminal["pid"].as_i64().unwrap();
+    assert_eq!(coalition(program), coalition(core), "terminals belong to the core, not the owner");
+    // The holder is the coalition's registered app, never a Dock icon.
+    let holder = value(s.owner_cmd().args(["server", "status"]).output().unwrap())["holder"]["pid"].as_i64().unwrap();
+    let asn = String::from_utf8(
+        Command::new("/usr/bin/lsappinfo").arg("find").arg(format!("pid={holder}")).output().unwrap().stdout,
+    )
+    .unwrap();
+    let asn = asn.trim().split('-').take(2).collect::<Vec<_>>().join("-");
+    let kind = Command::new("/usr/bin/lsappinfo").args(["info", "-only", "applicationtype", &asn]).output().unwrap();
+    let kind = String::from_utf8(kind.stdout).unwrap();
+    assert!(kind.contains("UIElement"), "holder registration: {asn} {kind}");
+    // Starting at all proves the launcher's own environment stayed behind: the
+    // scratch launcher carries XDG_RUNTIME_DIR, which check_launch_env refuses.
+    let status = value(s.owner_cmd().args(["server", "status"]).output().unwrap());
+    assert_eq!(status["pid"].as_i64(), Some(core));
+}

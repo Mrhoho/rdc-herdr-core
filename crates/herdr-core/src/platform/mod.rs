@@ -62,6 +62,11 @@ pub fn foreground_tracks_jobs() -> bool {
 
 /// Run before threads or runtime setup: a launchd launcher forks the core here.
 pub fn daemon_startup() -> bool {
+    #[cfg(target_os = "macos")]
+    if cfg!(feature = "managed") {
+        // Only the core's own launchd job: no upstream installer or holder re-exec.
+        return macos_launchd::startup();
+    }
     if cfg!(feature = "managed") {
         return false;
     }
@@ -182,12 +187,20 @@ pub fn verify_release_bundle(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The arguments a launchd-started core received; plain serve otherwise.
+pub fn daemon_args() -> Vec<std::ffi::OsString> {
+    #[cfg(target_os = "macos")]
+    if let Some(args) = macos_launchd::daemon_args() {
+        return args;
+    }
+    vec!["serve".into()]
+}
+
 /// macOS cores leave the app's process coalition; holders inherit the core's.
+/// Managed cores too: in the App's coalition, a Dock force quit of any program
+/// run from a terminal (or of the App) ends the core and every terminal.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path) -> bool {
-    if cfg!(feature = "managed") {
-        return false;
-    }
     #[cfg(target_os = "macos")]
     if cmd.get_args().next() == Some(std::ffi::OsStr::new("serve")) {
         return macos_launchd::spawn(cmd, log);
