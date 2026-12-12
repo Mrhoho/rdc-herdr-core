@@ -1,10 +1,15 @@
 #![cfg(all(unix, feature = "nearshell"))]
 
 #[cfg(not(feature = "managed"))]
-mod common;
+#[path = "common/guardian.rs"]
+#[allow(dead_code)] // Its stop modes are for other builds.
+mod guardian;
 #[cfg(feature = "managed-test")]
 #[path = "common/guardian.rs"]
 mod guardian;
+#[cfg(not(feature = "managed"))]
+#[path = "common/remote.rs"]
+mod remote;
 #[cfg(feature = "managed-test")]
 #[path = "common/managed.rs"]
 mod scratch;
@@ -37,24 +42,22 @@ impl Core {
 }
 
 #[cfg(not(feature = "managed"))]
-struct Core(common::Session);
+struct Core(remote::World);
 
 #[cfg(not(feature = "managed"))]
 impl Core {
     fn start() -> Core {
-        let s = common::Session::new();
-        s.json(&["server", "status"]);
-        Core(s)
+        Core(remote::World::new(std::path::Path::new(remote::NHC)))
     }
     fn socket(&self) -> PathBuf {
-        self.0.socket()
+        self.0.hub.join("run/c.sock")
     }
     fn cli(&self, args: &[&str]) -> Value {
-        self.0.json(args)
+        remote::value(self.0.cli(args))
     }
     fn restart(&self) {
-        self.0.hc(&["server", "restart"]);
-        self.0.json(&["server", "status"]);
+        remote::value(self.0.cli(&["server", "restart"]));
+        remote::eventually("the core back", || herdr_core::platform::connect(&self.socket()).ok());
     }
 }
 
