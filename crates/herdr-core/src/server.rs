@@ -194,7 +194,7 @@ fn hostname() -> String {
 async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Writer) -> io::Result<()> {
     let mut read = BufReader::new(read);
     let mut line = String::new();
-    let plain = std::sync::Mutex::new(None);
+    let plain = api::Plain::default();
     let mut ahead = Vec::new(); // what came while an exec ran
     loop {
         line.clear();
@@ -253,7 +253,9 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         // terminals ends its own caller before the reply.
         handled.after(&core);
         wrote?;
-        let sub = plain.lock().unwrap_or_else(|p| p.into_inner()).take();
+        #[cfg(feature = "nearshell")]
+        plain.answered.store(true, std::sync::atomic::Ordering::Relaxed);
+        let sub = plain.sub.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(sub) = sub {
             return plain_events(&core, sub, read, write).await;
         }
@@ -262,6 +264,11 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
     }
     let conn = Arc::new(Conn::default());
+    // Who it declared it acts for stays with it in framed mode.
+    #[cfg(feature = "nearshell")]
+    if let Some(declared) = plain.declared.get() {
+        let _ = conn.declared.set(declared.clone());
+    }
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
@@ -532,12 +539,7 @@ impl Handled {
     }
 }
 
-async fn handle(
-    core: &Arc<Core>,
-    conn: Option<&Arc<Conn>>,
-    plain: Option<&std::sync::Mutex<Option<api::PlainSub>>>,
-    message: &[u8],
-) -> Handled {
+async fn handle(core: &Arc<Core>, conn: Option<&Arc<Conn>>, plain: Option<&api::Plain>, message: &[u8]) -> Handled {
     let reply = |reply| Handled { reply: Some(reply), framed: false, stop: false };
     let request: Value = match serde_json::from_slice(message) {
         Ok(v) => v,

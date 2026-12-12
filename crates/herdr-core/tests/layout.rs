@@ -39,6 +39,9 @@ impl Core {
     fn restart(&self) {
         scratch::value(self.0.owner_cmd().args(["server", "restart"]).output().unwrap());
     }
+    fn command(&self) -> std::process::Command {
+        self.0.cmd()
+    }
 }
 
 #[cfg(not(feature = "managed"))]
@@ -58,6 +61,14 @@ impl Core {
     fn restart(&self) {
         remote::value(self.0.cli(&["server", "restart"]));
         remote::eventually("the core back", || herdr_core::platform::connect(&self.socket()).ok());
+    }
+    fn command(&self) -> std::process::Command {
+        let mut c = std::process::Command::new(&self.0.hub_bin);
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("NEARSHELL_HC_TEST_ROOT", &self.0.hub)
+            .env("NEARSHELL_TEST_SESSION_ID", &self.0.hub_guardian.nonce);
+        c
     }
 }
 
@@ -284,4 +295,58 @@ fn panes_follow_their_terminals() {
     // A pane whose terminal ended goes.
     c.call(4, "terminal.kill", json!({"terminal": "t2"}));
     until(&mut c, "the ended pane went", |l| l["spaces"][0]["tabs"][0]["root"]["terminal"]["address"] == "t1");
+}
+
+const DEVICE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_connection_declares_who_it_acts_for_first_and_once() {
+    let s = Core::start();
+    let kind = |reply: &Value| reply["error"]["data"]["kind"].clone();
+    let declare = json!({"device": DEVICE, "role": "admin"});
+    let mut c = Conn::new(&s);
+    assert_eq!(c.call(1, "connection.declare", declare.clone())["result"], declare);
+    assert_eq!(kind(&c.call(2, "connection.declare", declare.clone())), "already_declared");
+    // Only the first request may declare.
+    let mut late = Conn::new(&s);
+    late.call(1, "layout.get", json!({}));
+    assert_eq!(kind(&late.call(2, "connection.declare", declare.clone())), "declare_first");
+    for bad in [json!({"device": DEVICE.to_uppercase(), "role": "admin"}), json!({"device": DEVICE, "role": "owner"})] {
+        assert_eq!(kind(&Conn::new(&s).call(1, "connection.declare", bad)), "invalid_params");
+    }
+
+    // A declaration stays with the connection after it switches to frames.
+    use herdr_core::wire;
+    use std::io::Read;
+    let mut framed = Conn::new(&s);
+    framed.call(1, "connection.declare", declare.clone());
+    assert!(framed.call(2, "hello", json!({"framed": true}))["result"].is_object());
+    let again = json!({"jsonrpc": "2.0", "id": 3, "method": "connection.declare", "params": declare});
+    framed.0.get_mut().write_all(&wire::encode(0, wire::DATA, again.to_string().as_bytes())).unwrap();
+    let mut header = [0; wire::HEADER];
+    framed.0.read_exact(&mut header).unwrap();
+    let (_, _, len) = wire::decode_header(&header).unwrap();
+    let mut payload = vec![0; len];
+    framed.0.read_exact(&mut payload).unwrap();
+    assert_eq!(kind(&serde_json::from_slice(&payload).unwrap()), "already_declared");
+
+    // The host node's connect declares before the other side's first byte.
+    let mut connect = s
+        .command()
+        .args(["connect", "--device", DEVICE, "--role", "member"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let theirs = json!({"jsonrpc": "2.0", "id": 1, "method": "connection.declare", "params": {"device": DEVICE, "role": "admin"}});
+    writeln!(connect.stdin.take().unwrap(), "{theirs}").unwrap();
+    let out = connect.wait_with_output().unwrap();
+    let replies: Vec<Value> = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(kind(&replies[0]), "already_declared");
 }

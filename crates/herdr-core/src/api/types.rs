@@ -526,6 +526,30 @@ pub struct PlainSub {
     pub filter: crate::events::Filter,
 }
 
+/// What a plain-mode connection carries from one request to the next.
+#[derive(Default)]
+pub struct Plain {
+    /// Its subscription, handed over after the reply.
+    pub sub: std::sync::Mutex<Option<PlainSub>>,
+    /// Who it acts for, declared in its first request.
+    #[cfg(feature = "nearshell")]
+    pub declared: std::sync::OnceLock<Declared>,
+    /// A request was answered: too late to declare.
+    #[cfg(feature = "nearshell")]
+    pub answered: std::sync::atomic::AtomicBool,
+}
+
+/// The device a connection acts for, as the host node that let it in knows
+/// it. A connection that declares none acts for this machine's own user.
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Debug)]
+pub struct Declared {
+    /// The device's key: 64 lower-case hex digits.
+    pub device: String,
+    /// `admin` or `member`.
+    pub role: String,
+}
+
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct SendParams {
     /// The terminal: `t7`, a name, or `machine/t7`.

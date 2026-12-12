@@ -36,12 +36,16 @@ pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
+#[cfg(feature = "nearshell")]
+mod connection;
 mod doc;
 #[cfg(feature = "nearshell")]
 pub(crate) mod layout;
 mod put;
 mod run;
 mod types;
+#[cfg(feature = "nearshell")]
+use connection::*;
 use doc::*;
 #[cfg(feature = "nearshell")]
 use layout::*;
@@ -69,7 +73,7 @@ pub struct Call<'a> {
     /// The framed connection, if any.
     pub conn: Option<&'a Arc<crate::wire::Conn>>,
     /// Where a plain connection receives its subscription.
-    pub plain: Option<&'a std::sync::Mutex<Option<PlainSub>>>,
+    pub plain: Option<&'a Plain>,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -91,6 +95,10 @@ methods! { Ctx<'_>;
     #[cfg(feature = "managed")]
     "server.start" => server_start, ManagementParams => StatusResult,
         "Authorize an explicit start against an already running managed core.", errors ["managed_by_owner"];
+    #[cfg(feature = "nearshell")]
+    "connection.declare" => connection_declare, Declared => Declared,
+        "Say which device this connection acts for: only as its first request, and only once. A connection that declares none acts for this machine's own user.",
+        errors ["invalid_params", "already_declared", "declare_first"];
     "server.status" => server_status, Empty => StatusResult,
         "This core's identity, version, pid, uptime, holder and terminal counts.",
         errors [];
@@ -683,7 +691,7 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         (None, Some(slot)) => {
             let (tx, rx) = tokio::sync::mpsc::channel(crate::events::PLAIN_QUEUE);
             let behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+            *slot.sub.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(PlainSub { rx, behind: behind.clone(), filter: filter.clone() });
             (Sink::Plain { tx, behind }, None)
         }

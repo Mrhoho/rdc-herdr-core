@@ -117,6 +117,15 @@ enum Cmd {
         /// the same in sh, cmd and PowerShell).
         #[arg(long)]
         session: Option<String>,
+        /// The device the other side is (its key's fingerprint), declared
+        /// before any of its bytes; the host node passes it.
+        #[cfg(feature = "nearshell")]
+        #[arg(long, requires = "role", hide = true)]
+        device: Option<String>,
+        /// That device's role: admin or member.
+        #[cfg(feature = "nearshell")]
+        #[arg(long, requires = "device", hide = true)]
+        role: Option<String>,
     },
     /// Puts this copy of the remote core in place: a hub's install line runs
     /// it on the copy it sent (`--from`, under `<root>/bin`).
@@ -394,7 +403,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
     }
     // A nearshell core has one address: refused before anything is touched.
     #[cfg(feature = "nearshell")]
-    if matches!(cmd, Some(Cmd::Connect { session: Some(_) })) {
+    if matches!(cmd, Some(Cmd::Connect { session: Some(_), .. })) {
         return Err(crate::paths::address_override());
     }
     // A remote core is replaced only by a hub's install (its lock and checks).
@@ -602,7 +611,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
             }
             Out { json: r, human: String::new() }
         }
-        Cmd::Connect { session } => {
+        Cmd::Connect {
+            session,
+            #[cfg(feature = "nearshell")]
+            device,
+            #[cfg(feature = "nearshell")]
+            role,
+        } => {
             let paths = match session {
                 Some(s) => {
                     // SAFETY: no other thread runs yet; a core this starts inherits it.
@@ -611,7 +626,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
                 }
                 None => paths,
             };
-            connect(&paths)?;
+            #[cfg(feature = "nearshell")]
+            let declare = device.zip(role).map(|(device, role)| json!({"device": device, "role": role}));
+            #[cfg(not(feature = "nearshell"))]
+            let declare = None;
+            connect(&paths, declare)?;
             return Ok(None);
         }
         Cmd::Events(p) => {
@@ -808,8 +827,12 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
 }
 
 /// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
-fn connect(paths: &Paths) -> Result<(), RpcError> {
+fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
     let stream = crate::platform::connect_for_app(paths)?;
+    // Who the other side is goes first; its reply is ours, not theirs.
+    if let Some(declare) = declare {
+        crate::client::call(&stream, "connection.declare", declare)?;
+    }
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
@@ -945,6 +968,8 @@ pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
     "doc.set",
+    #[cfg(feature = "nearshell")]
+    "connection.declare",
     #[cfg(feature = "nearshell")]
     "layout.get",
     #[cfg(feature = "nearshell")]

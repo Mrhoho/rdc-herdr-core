@@ -140,6 +140,9 @@ pub struct Conn {
     // 0 = open, 1 = closing, 2 = closed. Admission and transitions hold
     // Core::State; the atomic also lets writers discard late replies.
     lifecycle: std::sync::atomic::AtomicU8,
+    /// Who it acts for, declared before it switched to frames.
+    #[cfg(feature = "nearshell")]
+    pub declared: std::sync::OnceLock<crate::api::Declared>,
 }
 
 impl Conn {
