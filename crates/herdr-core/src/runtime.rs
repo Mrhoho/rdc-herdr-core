@@ -51,6 +51,8 @@ pub struct Core {
 pub struct State {
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
+    #[cfg(feature = "nearshell")]
+    pub layout: crate::layout::store::Layout,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
@@ -182,6 +184,8 @@ impl Core {
             }
             Default::default()
         });
+        #[cfg(feature = "nearshell")]
+        let layout = crate::api::layout::load(&paths.state, &info.id, &docs);
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let machines = crate::machines::load(&paths.state, &info)?;
         let peers = read_state(&paths.state.join("peers.json"))?;
@@ -197,7 +201,15 @@ impl Core {
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State {
+                reg,
+                docs,
+                machines,
+                peers,
+                #[cfg(feature = "nearshell")]
+                layout,
+                ..Default::default()
+            }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),

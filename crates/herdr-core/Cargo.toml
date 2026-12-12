@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 # Identity isolation: nhc naming, private addressing, no upstream distribution.
 # Alone (Linux only) it is the remote build: upstream lifecycle, private root.
-nearshell = ["dep:sha2"]
+nearshell = ["dep:sha2", "dep:unicode-segmentation"]
 # The App-owned hub core: nearshell plus owner lifecycle and [programs].
 managed = ["nearshell"]
 # Never distribute these builds: path overrides are deliberately test-only.
@@ -26,6 +26,7 @@ required-features = ["nearshell"]
 
 [dependencies]
 sha2 = { version = "0.10", optional = true }
+unicode-segmentation = { version = "1", optional = true }
 clap = { version = "4", features = ["derive", "string"] }
 ghostty-vt = { path = "../ghostty-vt" }
 schemars = "1"

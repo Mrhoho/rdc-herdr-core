@@ -1,0 +1,137 @@
+#![cfg(all(unix, feature = "managed-test"))]
+
+#[path = "common/guardian.rs"]
+mod guardian;
+#[path = "common/managed.rs"]
+mod scratch;
+
+use scratch::{Scratch, value};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+
+/// One plain connection: calls answered in order, then events after a subscribe.
+struct Conn(BufReader<std::os::unix::net::UnixStream>);
+
+impl Conn {
+    fn new(s: &Scratch) -> Conn {
+        Conn(BufReader::new(std::os::unix::net::UnixStream::connect(s.socket()).unwrap()))
+    }
+    fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(self.0.get_mut(), "{line}").unwrap();
+        loop {
+            let reply = self.next();
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    }
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn event(&mut self, want: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let m = self.next();
+            if m["method"] == "event" && want(&m) {
+                return m;
+            }
+        }
+    }
+}
+
+fn started() -> Scratch {
+    let s = Scratch::new();
+    s.config(&format!("socket = '{}'", s.socket().display()));
+    s.start();
+    s
+}
+
+const SPACE: &str = "00000000-0000-4000-8000-000000000001";
+const TAB: &str = "00000000-0000-4000-8000-000000000002";
+const PANE: &str = "00000000-0000-4000-8000-000000000003";
+
+fn new_space(identity: &Value) -> Value {
+    json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE, "identity": identity}}})
+}
+
+#[test]
+fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
+    let s = started();
+    value(s.cmd().args(["run", "--bg", "sleep", "100"]).output().unwrap());
+    let mut c = Conn::new(&s);
+    let empty = c.call(1, "layout.get", json!({}))["result"].clone();
+    assert_eq!((empty["version"].clone(), empty["spaces"].clone()), (json!(0), json!([])));
+    let identity = empty["unplaced"][0].clone();
+    assert_eq!(identity["address"], "t1");
+    let mut layout = Conn::new(&s);
+    layout.call(1, "events.subscribe", json!({"layout": true}));
+    let mut all = Conn::new(&s);
+    all.call(1, "events.subscribe", json!({}));
+
+    // Lower-case ids are the same ids: they are stored as the app writes them.
+    let mut edit = new_space(&identity);
+    edit["operation"]["newSpace"]["pane"] = PANE.to_lowercase().into();
+    let placed = c.call(2, "layout.apply", json!({"edits": [edit]}))["result"].clone();
+    assert_eq!(placed["version"], 1);
+    assert_eq!(
+        placed["spaces"][0]["tabs"][0]["root"],
+        json!({"id": PANE, "terminal": identity, "children": [], "weights": []})
+    );
+    assert_eq!(placed["unplaced"], json!([]));
+    let event = layout.event(|m| m["params"]["type"] == "layout");
+    assert_eq!(event["params"]["data"], json!({"version": 1}));
+
+    // A lost reply's retry finds its creation done.
+    let again = c.call(3, "layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
+    assert_eq!(again["version"], 1);
+    // Edits name the generation they change; a stale one changes nothing.
+    let stale =
+        json!({"operation": {"renameTab": {"tab": TAB, "name": "x"}}, "expected": [{"id": TAB, "generation": 0}]});
+    assert_eq!(c.call(4, "layout.apply", json!({"edits": [stale]}))["error"]["data"]["kind"], "conflict");
+    let bad =
+        json!({"operation": {"renameTab": {"tab": "t1", "name": "x"}}, "expected": [{"id": "t1", "generation": 1}]});
+    assert_eq!(c.call(5, "layout.apply", json!({"edits": [bad]}))["error"]["data"]["kind"], "invalid_params");
+
+    // Subscribers that did not ask for the layout never hear of it.
+    c.call(6, "doc.set", json!({"name": "marker", "value": 1, "version": 0}));
+    let first = all.event(|m| ["layout", "doc"].contains(&m["params"]["type"].as_str().unwrap_or("")));
+    assert_eq!(first["params"]["type"], "doc");
+
+    value(s.owner_cmd().args(["server", "restart"]).output().unwrap());
+    let after = Conn::new(&s).call(7, "layout.get", json!({}))["result"].clone();
+    assert_eq!((after["version"].clone(), after["spaces"].clone()), (json!(1), placed["spaces"].clone()));
+}
+
+#[test]
+fn the_layout_follows_the_app_document_until_it_is_edited_here() {
+    let s = started();
+    let core = value(s.cmd().args(["server", "status"]).output().unwrap())["core"]["id"].as_str().unwrap().to_string();
+    let mut c = Conn::new(&s);
+    let leaf = |n: u32| json!({"coreID": core, "address": format!("t{n}"), "createdMs": n});
+    let app = |name: &str, core: &str| {
+        json!({"schemaVersion": 1, "coreID": core, "nextActor": 1, "intents": [], "actors": [], "unclassified": [],
+            "spaces": [{"id": SPACE, "name": name, "tabs": [{"id": TAB, "name": "", "generation": 1,
+                "root": {"id": PANE, "terminal": leaf(1), "children": [], "weights": []}}]}],
+            "tombstones": [{"identity": leaf(2), "phase": "killing"}, {"identity": leaf(3), "phase": "orphaned"}]})
+    };
+    c.call(1, "doc.set", json!({"name": "nearshell.layout", "value": app("one", &core), "version": 0}));
+    let got = c.call(2, "layout.get", json!({}))["result"].clone();
+    assert_eq!((got["version"].clone(), got["spaces"][0]["name"].clone()), (json!(1), json!("one")));
+    c.call(3, "doc.set", json!({"name": "nearshell.layout", "value": app("two", &core), "version": 1}));
+    assert_eq!(c.call(4, "layout.get", json!({}))["result"]["spaces"][0]["name"], "two");
+    // Another core's document is not this layout.
+    c.call(5, "doc.set", json!({"name": "nearshell.layout", "value": app("three", "elsewhere"), "version": 2}));
+    assert_eq!(c.call(6, "layout.get", json!({}))["result"]["spaces"][0]["name"], "two");
+
+    let rename =
+        json!({"operation": {"renameTab": {"tab": TAB, "name": "here"}}, "expected": [{"id": TAB, "generation": 1}]});
+    assert_eq!(c.call(7, "layout.apply", json!({"edits": [rename]}))["result"]["spaces"][0]["tabs"][0]["name"], "here");
+    c.call(8, "doc.set", json!({"name": "nearshell.layout", "value": app("four", &core), "version": 3}));
+    let kept = c.call(9, "layout.get", json!({}))["result"].clone();
+    assert_eq!(
+        (kept["spaces"][0]["name"].clone(), kept["spaces"][0]["tabs"][0]["name"].clone()),
+        (json!("two"), json!("here"))
+    );
+}

@@ -37,10 +37,14 @@ pub const FINISHED_LINES: usize = 1000;
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
 
 mod doc;
+#[cfg(feature = "nearshell")]
+pub(crate) mod layout;
 mod put;
 mod run;
 mod types;
 use doc::*;
+#[cfg(feature = "nearshell")]
+use layout::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -170,6 +174,14 @@ methods! { Ctx<'_>;
     "doc.set" => doc_set, DocSetParams => DocSetResult,
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
+    #[cfg(feature = "nearshell")]
+    "layout.get" => layout_get, Empty => LayoutResult,
+        "Nearshell's layout: Spaces of tabs, each a split tree of terminals here or on machines, and the live terminals no pane shows.",
+        errors [];
+    #[cfg(feature = "nearshell")]
+    "layout.apply" => layout_apply, LayoutApplyParams => LayoutResult,
+        "Change the layout: every edit names the tabs it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller.",
+        errors ["invalid_params", "conflict", "capacity", "internal"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown", "connection_closed"];
@@ -644,7 +656,17 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
     };
     let terminal = p.terminal.as_deref().map(address).transpose()?;
     let children_of = p.children_of.as_deref().map(address).transpose()?;
-    let filter = Filter { terminal, children_of, labels: labels(&p.labels), docs: p.docs, here_only: from_afar(core) };
+    let filter = Filter {
+        terminal,
+        children_of,
+        labels: labels(&p.labels),
+        docs: p.docs,
+        here_only: from_afar(core),
+        #[cfg(feature = "nearshell")]
+        layout: p.layout,
+        #[cfg(not(feature = "nearshell"))]
+        layout: false,
+    };
     let (sink, channel) = match (core.conn, core.plain) {
         (Some(conn), _) => {
             let channel = conn.new_channel();

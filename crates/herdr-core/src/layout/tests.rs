@@ -64,3 +64,24 @@ fn documents_round_trip_in_the_app_shape() {
         assert_eq!(back, doc, "{}", case.name);
     }
 }
+
+#[test]
+fn the_layout_follows_the_app_document_and_its_unfinished_closes() {
+    use super::store::{FollowError, Layout};
+    let leaf = |n: u64| serde_json::json!({"coreID": "c", "address": format!("t{n}"), "createdMs": n});
+    let app = serde_json::json!({"schemaVersion": 1, "coreID": "c", "spaces": [], "tombstones": [
+        {"identity": leaf(1), "phase": "killing"}, {"identity": leaf(2), "phase": "removing"},
+        {"identity": leaf(3), "phase": "orphaned"}]});
+    let mut layout = Layout::default();
+    assert_eq!(layout.follow("c", &app, 4), Ok(true));
+    let closing: Vec<String> = layout.closing.iter().map(|i| i.address.clone()).collect();
+    assert_eq!((layout.version, closing), (1, vec!["t1".to_string(), "t2".to_string()]));
+    // The same version is read once; another core's document is refused.
+    assert_eq!(layout.follow("c", &app, 4), Ok(false));
+    assert_eq!(layout.follow("d", &app, 5), Err(FollowError::Incompatible));
+    // Deleted: nothing left to show.
+    assert_eq!(layout.follow("c", &serde_json::Value::Null, 6), Ok(true));
+    assert!(layout.closing.is_empty());
+    layout.owned = true;
+    assert_eq!(layout.follow("c", &app, 7), Ok(false));
+}

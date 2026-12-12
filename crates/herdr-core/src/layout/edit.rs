@@ -140,6 +140,39 @@ impl Edit {
         }
     }
 
+    /// Checks every id the edit names and writes it upper case.
+    pub fn fix_ids(&mut self) -> Result<(), Error> {
+        use Operation::*;
+        let mut ids: Vec<&mut String> = self.expected.iter_mut().map(|e| &mut e.id).collect();
+        ids.extend(self.insert_after_tab.as_mut());
+        match &mut self.operation {
+            NewSpace { space, tab, pane, .. } => ids.extend([space, tab, pane]),
+            NewTab { space, tab, pane, .. } => ids.extend([space, tab, pane]),
+            Split { tab, pane, new_pane, branch, .. } => ids.extend([tab, pane, new_pane, branch]),
+            Weights { tab, branch, .. } => ids.extend([tab, branch]),
+            Swap { tab, first, second } => ids.extend([tab, first, second]),
+            Move { source, destination, pane, beside, branch, .. } => {
+                ids.extend([source, destination, pane, beside, branch])
+            }
+            Zoom { tab, pane } => {
+                ids.push(tab);
+                ids.extend(pane.as_mut());
+            }
+            RenamePane { tab, pane, .. } | ClearPaneName { tab, pane } => ids.extend([tab, pane]),
+            RenameTab { tab, .. } => ids.push(tab),
+            ReorderSpace { space, before, order, writer_tab } => {
+                ids.extend([space, writer_tab]);
+                ids.extend(before.as_mut());
+                ids.extend(order.iter_mut());
+            }
+            RenameSpace { space, tabs, .. } => {
+                ids.push(space);
+                ids.extend(tabs.iter_mut());
+            }
+        }
+        ids.into_iter().try_for_each(|id| fix_id(id))
+    }
+
     /// The edit's own rules, before it meets a document.
     pub fn validate(&self) -> Result<(), Error> {
         use Operation::*;

@@ -492,6 +492,12 @@ pub struct SubscribeParams {
     #[arg(long = "doc", value_name = "NAME")]
     #[serde(default)]
     pub docs: Vec<String>,
+    /// Also hear `layout` events (with the layout's new version) when the
+    /// layout changes; after a `missed`, read `layout.get` again.
+    #[cfg(feature = "nearshell")]
+    #[arg(long)]
+    #[serde(default)]
+    pub layout: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -919,4 +925,23 @@ pub type ManagementParams = Empty;
 pub struct ManagementParams {
     /// Explicit owner capability. Never read from an environment variable or token file.
     pub owner_token: Option<String>,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, JsonSchema)]
+pub struct LayoutResult {
+    /// Bumped by every change.
+    pub version: u64,
+    pub spaces: Vec<crate::layout::model::Space>,
+    /// Live terminals here and on connected machines that no pane shows:
+    /// the ones a new pane may take.
+    pub unplaced: Vec<crate::layout::model::Identity>,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Deserialize, JsonSchema)]
+pub struct LayoutApplyParams {
+    /// Applied in order; all or none. A creation whose pane already shows
+    /// its terminal counts as done.
+    pub edits: Vec<crate::layout::edit::Edit>,
 }

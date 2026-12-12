@@ -124,19 +124,30 @@ pub enum Error {
     Capacity,
 }
 
-/// A UUID as text, upper case (as the app writes them).
-pub fn uuid(s: &str) -> Result<String, Error> {
-    let b = s.as_bytes();
-    let ok = b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        });
-    if ok { Ok(s.to_ascii_uppercase()) } else { Err(Error::Invalid) }
+/// Checks that `id` is a UUID and writes it upper case, as the app writes
+/// them: the app decodes ids as UUIDs, so any other text would make the
+/// whole document unreadable there.
+pub fn fix_id(id: &mut str) -> Result<(), Error> {
+    if !id_ok(&id.to_ascii_uppercase()) {
+        return Err(Error::Invalid);
+    }
+    id.make_ascii_uppercase();
+    Ok(())
 }
 
+fn id_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'A'..=b'F').contains(c),
+        })
+}
+
+/// Names are counted as the app counts them: in user-perceived characters.
 pub fn name_ok(s: &str) -> bool {
-    s.chars().count() <= NAME_MAX
+    use unicode_segmentation::UnicodeSegmentation;
+    s.graphemes(true).nth(NAME_MAX).is_none()
 }
 
 impl Node {
@@ -302,7 +313,7 @@ impl Document {
             terminals: &mut HashSet<&'a Identity>,
         ) -> Result<(), Error> {
             *nodes += 1;
-            if !ids.insert(&n.id) {
+            if !id_ok(&n.id) || !ids.insert(&n.id) {
                 return Err(Error::Invalid);
             }
             if depth > DEPTH_MAX || *nodes > NODES_MAX {
@@ -338,14 +349,14 @@ impl Document {
             Ok(())
         }
         for space in &self.spaces {
-            if !ids.insert(space.id.as_str()) {
+            if !id_ok(&space.id) || !ids.insert(space.id.as_str()) {
                 return Err(Error::Invalid);
             }
             if !name_ok(&space.name) || space.color_index.is_some_and(|c| c >= COLORS) || space.tabs.is_empty() {
                 return Err(Error::Invalid);
             }
             for tab in &space.tabs {
-                if !ids.insert(tab.id.as_str()) {
+                if !id_ok(&tab.id) || !ids.insert(tab.id.as_str()) {
                     return Err(Error::Invalid);
                 }
                 let mut panes = 0;

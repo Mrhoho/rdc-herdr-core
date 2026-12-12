@@ -945,6 +945,10 @@ pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
     "doc.set",
+    #[cfg(feature = "nearshell")]
+    "layout.get",
+    #[cfg(feature = "nearshell")]
+    "layout.apply",
     "terminal.put_begin",
     "terminal.put_chunk",
     "terminal.put_finish",

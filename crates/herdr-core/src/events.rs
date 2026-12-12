@@ -35,6 +35,8 @@ pub struct Filter {
     /// A core that dialed in: only what is here. What it hears from us it
     /// passes on, so two machines that added each other would echo forever.
     pub here_only: bool,
+    /// Hears `layout` events: the layout changed (read `layout.get`).
+    pub layout: bool,
 }
 
 impl Filter {
@@ -95,6 +97,8 @@ pub(crate) enum Target<'a> {
     },
     /// A machine's view changed: for subscribers that hear of machines.
     Machine,
+    /// The layout changed: for subscribers that asked for it.
+    Layout,
 }
 
 fn record(t: &Terminal) -> Value {
@@ -200,6 +204,11 @@ impl Core {
         self.deliver_event(st, json!({"type": "machine", "data": data}), Target::Machine);
     }
 
+    /// The layout is now at `version`: to the subscribers that asked for it.
+    pub fn layout_event(&self, st: &mut State, version: u64) {
+        self.deliver_event(st, json!({"type": "layout", "data": {"version": version}}), Target::Layout);
+    }
+
     /// Documents concern the subscribers that named them, every subscriber while
     /// nobody names any, and never a terminal selection on its own.
     pub fn doc_event(&self, st: &mut State, name: &str, data: Value, machine: Option<&str>) {
@@ -232,6 +241,7 @@ impl Core {
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
                 Target::Machine => (sub.filter.hears_machines() && !matches!(sub.sink, Sink::Waiter(_)), false, None),
+                Target::Layout => (sub.filter.layout && !sub.filter.here_only, false, None),
             };
             if !now && !before {
                 return true;
