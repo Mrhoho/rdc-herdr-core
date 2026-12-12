@@ -497,7 +497,17 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
     } else if kind == wire::FACTS
         && let Ok(display) = serde_json::from_slice::<Value>(payload)
     {
-        r.params["display"] = display;
+        // Merged as the core there does: handed over whole.
+        #[cfg(feature = "nearshell")]
+        {
+            let mut whole = r.params.get("display").cloned();
+            merge_display(&mut whole, display);
+            r.params["display"] = whole.unwrap_or_default();
+        }
+        #[cfg(not(feature = "nearshell"))]
+        {
+            r.params["display"] = display;
+        }
     }
     // Read here: our stream to the viewer may send more, and so may the one
     // there to us, by what was its own.
@@ -526,7 +536,9 @@ pub fn conn_gone(core: &Core, conn: &Arc<Conn>) {
         .collect();
     #[cfg(feature = "nearshell")]
     {
-        let leaving: Vec<(usize, u32)> = gone.iter().map(|(here, _, _)| (key, *here)).collect();
+        let mut leaving: Vec<(usize, u32)> = gone.iter().map(|(here, _, _)| (key, *here)).collect();
+        // The most recently active last: what it hands over stays.
+        leaving.sort_by_key(|k| st.relayed[k].active_at);
         for k in &leaving {
             hand_over(&mut st, *k, &leaving);
         }
