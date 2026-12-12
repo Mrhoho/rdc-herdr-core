@@ -49,7 +49,16 @@ impl Framed {
     }
 
     pub fn attach(&mut self, terminal: &str, cols: u16, rows: u16) -> u32 {
-        let reply = self.call("terminal.attach", json!({"terminal": terminal, "cols": cols, "rows": rows}));
+        self.attach_with(terminal, cols, rows, json!({}))
+    }
+
+    /// With more attach params, such as `{"observe": true}`.
+    pub fn attach_with(&mut self, terminal: &str, cols: u16, rows: u16, more: Value) -> u32 {
+        let mut params = json!({"terminal": terminal, "cols": cols, "rows": rows});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        let reply = self.call("terminal.attach", params);
         reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32
     }
 

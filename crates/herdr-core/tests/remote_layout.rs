@@ -168,4 +168,17 @@ fn a_device_types_into_a_machines_terminal_only_while_its_space_is_the_devices()
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(size(), (109, 33));
     }
+
+    // The device takes it back without viewing it: nobody left may size it,
+    // and an observer leaving hands nothing over.
+    drop(phone);
+    other.attach_with(&t, 50, 12, json!({"observe": true}));
+    let mut phone = Framed::new(&socket, Some(DEVICE));
+    phone.call("layout.takeover", json!({"space": SPACE}));
+    drop(other);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(size(), (109, 33));
+    mac.resize(on_mac, 70, 18);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(size(), (109, 33));
 }

@@ -51,6 +51,18 @@ pub(super) async fn reattach(core: Arc<Core>, m: Machine, line: Arc<Line>) {
             params["history"] = 0.into();
         }
         params["resumed"] = true.into();
+        // One that may not type comes back at the size the terminal has.
+        #[cfg(feature = "nearshell")]
+        {
+            let st = core.lock();
+            if held(&st, &key)
+                && let Some((cols, rows)) =
+                    crate::api::layout::machine_terminal(&st, &m.id, r.terminal.rsplit('/').next().unwrap_or_default())
+                        .and_then(requested_size)
+            {
+                (params["cols"], params["rows"]) = (cols.into(), rows.into());
+            }
+        }
         negotiate_resize(&line, &mut params);
         let deadline = deadline_for(&core, "terminal.attach", &params);
         let sink = ((r.conn.clone(), here, r.relay.clone()), r.params["resize_notifications"] == true);
@@ -335,7 +347,8 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
         let device = conn.declared.get().map(|d| d.device.as_str());
         let name = params["terminal"].as_str().unwrap_or_default();
         let record = machine_terminal(&st, &m.id, name);
-        if record.is_none() && (device.is_some() || !st.owners.is_empty()) {
+        let observe = params["observe"] == true;
+        if record.is_none() && device.is_some() && !observe {
             return Err(RpcError::new(
                 "unavailable",
                 format!("{name} on {} is not known here now", m.name),
@@ -343,7 +356,9 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
             ));
         }
         let address = record.map(address_of).unwrap_or(name).to_owned();
-        let may = params["observe"] == true || may_type(&st, device, &m.id, &address);
+        // Not known here yet: this machine's user waits to be checked on its first frame.
+        let may =
+            observe || if record.is_some() { may_type(&st, device, &m.id, &address) } else { st.owners.is_empty() };
         // The machine attaches the terminal that was checked here, whatever
         // holds the name by the time it reads it.
         if record.is_some() && (device.is_some() || !st.owners.is_empty()) {
@@ -460,11 +475,8 @@ pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u
     }
     // The last viewer here that may size it hands its size to those left.
     #[cfg(feature = "nearshell")]
-    if kind == wire::CLOSE
-        && let Some(r) = st.relayed.get(&(conn_key(conn), here))
-    {
-        let (line, terminal, size) = (r.line.clone(), r.terminal.clone(), requested_size(&r.params));
-        hand_over(&mut st, &line, &terminal, size, &[(conn_key(conn), here)]);
+    if kind == wire::CLOSE {
+        hand_over(&mut st, (conn_key(conn), here), &[(conn_key(conn), here)]);
     }
     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
     let resize = kind == wire::RESIZE && payload.len() == 4;
@@ -514,14 +526,11 @@ pub fn conn_gone(core: &Core, conn: &Arc<Conn>) {
         .collect();
     #[cfg(feature = "nearshell")]
     {
-        st.relay_held.retain(|(k, _), _| *k != key);
         let leaving: Vec<(usize, u32)> = gone.iter().map(|(here, _, _)| (key, *here)).collect();
-        for (here, _, _) in &gone {
-            if let Some(r) = st.relayed.get(&(key, *here)) {
-                let (line, terminal, size) = (r.line.clone(), r.terminal.clone(), requested_size(&r.params));
-                hand_over(&mut st, &line, &terminal, size, &leaving);
-            }
+        for k in &leaving {
+            hand_over(&mut st, *k, &leaving);
         }
+        st.relay_held.retain(|(k, _), _| *k != key);
     }
     for (here, line, there) in gone {
         st.relayed.remove(&(key, here));
@@ -626,29 +635,39 @@ pub fn sync_relayed(st: &mut State) {
     }
 }
 
-/// Streams `leaving` a terminal there: if none of this core's streams left on
-/// it may size it, they take the size it has from the leaving one (and so
-/// one of them, not a stale size, sizes it there).
+/// A stream that may size its terminal there leaves (with the rest of
+/// `leaving`): if all of this core's streams left on that terminal may not,
+/// they first take its size and display, so that whichever of them the core
+/// there picks keeps the terminal as it is. A viewer on that machine itself
+/// may have been sizing it instead; this core cannot tell.
 #[cfg(feature = "nearshell")]
-fn hand_over(st: &mut State, line: &Arc<Line>, terminal: &str, size: Option<(u16, u16)>, leaving: &[(usize, u32)]) {
-    let Some((cols, rows)) = size else { return };
+fn hand_over(st: &mut State, key: (usize, u32), leaving: &[(usize, u32)]) {
+    let Some(r) = st.relayed.get(&key) else { return };
+    if r.params["observe"] == true || held(st, &key) {
+        return;
+    }
+    let Some((cols, rows)) = requested_size(&r.params) else { return };
+    let (line, terminal, display) = (r.line.clone(), r.terminal.clone(), r.params.get("display").cloned());
     let left: Vec<(usize, u32)> = st
         .relayed
         .iter()
         .filter(|(k, r)| {
-            !leaving.contains(k) && Arc::ptr_eq(&r.line, line) && r.terminal == terminal && r.params["observe"] != true
+            !leaving.contains(k) && Arc::ptr_eq(&r.line, &line) && r.terminal == terminal && r.params["observe"] != true
         })
         .map(|(k, _)| *k)
         .collect();
-    if left.is_empty() || left.iter().any(|k| !st.relay_held.contains_key(k)) {
+    if left.is_empty() || left.iter().any(|k| !held(st, k)) {
         return;
     }
     for key in left {
         let r = st.relayed.get_mut(&key).expect("relayed");
-        if requested_size(&r.params) != Some((cols, rows)) {
-            r.params["cols"] = cols.into();
-            r.params["rows"] = rows.into();
+        // What it shows there now; its own waits in what is held.
+        if let Some(display) = display.clone().filter(|d| Some(d) != r.params.get("display")) {
+            let _ = r.line.frames.send(wire::encode(r.there, wire::FACTS, display.to_string().as_bytes()));
+            r.params["display"] = display;
         }
+        r.params["cols"] = cols.into();
+        r.params["rows"] = rows.into();
         r.size_pending = false;
         resend_size(r);
     }
