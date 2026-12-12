@@ -1,5 +1,7 @@
 #![cfg(all(unix, feature = "nearshell"))]
 
+#[path = "common/framed.rs"]
+mod framed;
 #[cfg(not(feature = "managed"))]
 #[path = "common/guardian.rs"]
 #[allow(dead_code)] // Its stop modes are for other builds.
@@ -13,6 +15,7 @@ mod remote;
 #[cfg(feature = "managed-test")]
 #[path = "common/managed.rs"]
 mod scratch;
+use framed::Framed;
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -34,7 +37,7 @@ impl Core {
         self.0.socket()
     }
     fn cli(&self, args: &[&str]) -> Value {
-        scratch::value(self.0.cmd().args(args).output().unwrap())
+        scratch::value(self.0.cmd().arg("--json").args(args).output().unwrap())
     }
     fn restart(&self) {
         scratch::value(self.0.owner_cmd().args(["server", "restart"]).output().unwrap());
@@ -349,4 +352,69 @@ fn a_connection_declares_who_it_acts_for_first_and_once() {
         .collect();
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(kind(&replies[0]), "already_declared");
+}
+
+#[test]
+fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let s = Core::start();
+    s.cli(&["run", "--bg", "cat"]);
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let t = identity["address"].as_str().unwrap().to_string();
+    // A Space a device creates is that device's.
+    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
+    let size = || {
+        let got = s.cli(&["get", &t]);
+        (got["cols"].as_u64().unwrap(), got["rows"].as_u64().unwrap())
+    };
+    let screen = || s.cli(&["read", &t])["text"].as_str().unwrap().to_string();
+    let before = size();
+
+    // This machine's user watches: its size and typing do not count.
+    let mut mac = Framed::new(&s.socket(), None);
+    let on_mac = mac.attach(&t, 101, 31);
+    mac.send(on_mac, herdr_core::wire::DATA, b"typed-on-mac\r");
+    // Another device's typing calls are refused; this machine's programs still type.
+    let mut other = Conn::new(&s);
+    other.call(1, "connection.declare", json!({"device": OTHER, "role": "admin"}));
+    let refused = other.call(2, "terminal.keys", json!({"terminal": t, "keys": ["a"]}));
+    assert_eq!(refused["error"]["data"]["kind"], "not_owner", "{refused}");
+    // The device's own viewer sizes it and types into it.
+    let on_phone = phone.attach(&t, 91, 21);
+    soon("the device's size", || (size() == (91, 21)).then_some(()));
+    phone.send(on_phone, herdr_core::wire::DATA, b"typed-on-phone\r");
+    soon("the device's typing", || screen().contains("typed-on-phone").then_some(()));
+    assert!(!screen().contains("typed-on-mac"));
+    assert_ne!(before, (101, 31));
+
+    // Taken back: this machine's size, kept while the device owned the
+    // Space, counts without attaching again; the device's typing no longer does.
+    let back = mac.call("layout.takeover", json!({"space": SPACE}))["result"].clone();
+    assert_eq!(back["owners"], json!({}));
+    assert!(back["version"].as_u64() > placed["version"].as_u64(), "clients hear of it");
+    soon("this machine's size", || (size() == (101, 31)).then_some(()));
+    phone.resize(on_phone, 92, 22);
+    phone.send(on_phone, herdr_core::wire::DATA, b"late-phone\r");
+    mac.send(on_mac, herdr_core::wire::DATA, b"typed-later\r");
+    soon("this machine's typing", || screen().contains("typed-later").then_some(()));
+    assert!(!screen().contains("late-phone"));
+    assert_eq!(size(), (101, 31));
+
+    // A device that may no longer connect loses what it took over; only
+    // this machine's user says so.
+    assert_eq!(phone.call("layout.takeover", json!({"space": SPACE}))["result"]["owners"], json!({SPACE: DEVICE}));
+    let denied = phone.call("layout.release", json!({"device": DEVICE}));
+    assert_eq!(denied["error"]["data"]["kind"], "denied");
+    assert_eq!(mac.call("layout.release", json!({"device": DEVICE}))["result"]["owners"], json!({}));
+}
+
+fn soon(what: &str, f: impl FnMut() -> Option<()>) {
+    let mut f = f;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f().is_none() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

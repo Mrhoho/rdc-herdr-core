@@ -278,6 +278,16 @@ impl Node {
 }
 
 impl Document {
+    /// The Space showing the terminal at `address` on `core_id`.
+    pub fn space_of(&self, core_id: &str, address: &str) -> Option<&str> {
+        self.spaces
+            .iter()
+            .find(|s| {
+                s.tabs.iter().any(|t| t.root.identities().iter().any(|i| i.core_id == core_id && i.address == address))
+            })
+            .map(|s| s.id.as_str())
+    }
+
     pub fn identities(&self) -> Vec<&Identity> {
         self.spaces.iter().flat_map(|s| s.tabs.iter().flat_map(|t| t.root.identities())).collect()
     }

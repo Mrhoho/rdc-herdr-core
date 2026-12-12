@@ -12,8 +12,7 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
     if !matches!(p.role.as_str(), "admin" | "member") {
         return Err(RpcError::invalid_params("role is admin or member"));
     }
-    let declared = call.plain.and_then(|plain| plain.declared.get()).or(call.conn.and_then(|c| c.declared.get()));
-    if declared.is_some() {
+    if call.declared().is_some() {
         return Err(RpcError::new(
             "already_declared",
             "this connection already declared who it acts for",
@@ -28,16 +27,38 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
         )
     };
     let Some(plain) = call.plain else { return Err(too_late()) };
-    if plain.answered.load(std::sync::atomic::Ordering::Relaxed) || plain.declared.set(p.clone()).is_err() {
+    if plain.answered.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(too_late());
     }
+    let mut st = call.lock();
+    let seat = st.owners.seat(&p.device, std::time::Instant::now());
+    let declaration = Declaration { device: p.device.clone(), role: p.role.clone(), seat };
+    if plain.declared.set(declaration).is_err() {
+        st.owners.leave(seat, std::time::Instant::now());
+        return Err(too_late());
+    }
+    drop(st);
+    // Its device may be back from away.
+    call.layout_due.notify_one();
     Ok(p)
+}
+
+/// Ends a connection's seat among the owners when the connection ends,
+/// however it ends.
+pub(crate) struct Seated<'a>(pub &'a Arc<Core>, pub &'a Plain);
+
+impl Drop for Seated<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.1.declared.get() {
+            self.0.lock().owners.leave(d.seat, std::time::Instant::now());
+            self.0.layout_due.notify_one();
+        }
+    }
 }
 
 impl Call<'_> {
     /// The device this connection acts for; None for this machine's own user.
-    #[allow(dead_code)] // Ownership checks (H2c) read it.
-    pub(crate) fn declared(&self) -> Option<&Declared> {
+    pub(crate) fn declared(&self) -> Option<&Declaration> {
         self.plain.and_then(|plain| plain.declared.get()).or(self.conn.and_then(|c| c.declared.get()))
     }
 }

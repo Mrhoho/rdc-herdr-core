@@ -11,6 +11,9 @@ mod guardian;
 #[path = "common/remote.rs"]
 mod remote;
 use remote::{NHC, World, eventually, value};
+#[path = "common/framed.rs"]
+mod framed;
+use framed::Framed;
 
 const SPACE: &str = "00000000-0000-4000-8000-000000000001";
 const TAB: &str = "00000000-0000-4000-8000-000000000002";
@@ -94,4 +97,54 @@ fn a_machines_panes_outlast_its_outages_and_close_once_it_is_back() {
         (far(&w, &["get", &second])["error"]["kind"] == "not_found").then_some(())
     });
     assert_eq!(layout(&w)["spaces"], closed["spaces"]);
+}
+
+const DEVICE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER_DEVICE: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+#[test]
+fn a_device_types_into_a_machines_terminal_only_while_its_space_is_the_devices() {
+    let w = World::new(Path::new(NHC));
+    w.place(Path::new(NHC));
+    w.rpc("machine.add", json!({"target": "far"})).unwrap();
+    eventually("synced", || Some(w.view("far")).filter(|m| m["synced"] == true));
+    let socket = w.hub.join("run/c.sock");
+    let mut phone = Framed::new(&socket, Some(DEVICE));
+    let space =
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let made =
+        phone.call("layout.create", json!({"edit": space, "run": {"argv": ["cat"], "on": "far"}}))["result"].clone();
+    assert_eq!(made["owners"], json!({SPACE: DEVICE}), "{made}");
+    let there = made["spaces"][0]["tabs"][0]["root"]["terminal"]["address"].as_str().unwrap().to_string();
+    let t = format!("far/{there}");
+    let size = || {
+        let got = far(&w, &["get", &there]);
+        (got["cols"].as_u64().unwrap(), got["rows"].as_u64().unwrap())
+    };
+    let screen = || far(&w, &["read", &there])["text"].as_str().unwrap_or_default().to_string();
+    let before = size();
+    assert_ne!(before, (101, 31));
+
+    // This machine's user watches from the hub: its size and typing stay here.
+    let mut mac = Framed::new(&socket, None);
+    let on_mac = mac.attach(&t, 101, 31);
+    mac.send(on_mac, herdr_core::wire::DATA, b"typed-on-mac\r");
+    let mut other = Framed::new(&socket, Some(OTHER_DEVICE));
+    let refused = other.call("terminal.keys", json!({"terminal": t, "keys": ["a"]}));
+    assert_eq!(refused["error"]["data"]["kind"], "not_owner", "{refused}");
+    let on_phone = phone.attach(&t, 91, 21);
+    eventually("the device's size", || (size() == (91, 21)).then_some(()));
+    phone.send(on_phone, herdr_core::wire::DATA, b"typed-on-phone\r");
+    eventually("the device's typing", || screen().contains("typed-on-phone").then_some(()));
+    assert!(!screen().contains("typed-on-mac"));
+
+    // Taken back: the size this machine's viewer asked for goes there, no new attach.
+    assert_eq!(mac.call("layout.takeover", json!({"space": SPACE}))["result"]["owners"], json!({}));
+    eventually("this machine's size", || (size() == (101, 31)).then_some(()));
+    phone.resize(on_phone, 92, 22);
+    phone.send(on_phone, herdr_core::wire::DATA, b"late-phone\r");
+    mac.send(on_mac, herdr_core::wire::DATA, b"typed-later\r");
+    eventually("this machine's typing", || screen().contains("typed-later").then_some(()));
+    assert!(!screen().contains("late-phone"));
+    assert_eq!(size(), (101, 31));
 }

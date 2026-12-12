@@ -322,6 +322,28 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
         // The core there sends a marked viewer no RESIZE, whatever it confirms.
         params["resize_notifications"] = false.into();
     }
+    // A viewer whose Space is another's joins at the size the terminal has,
+    // and less recently active than any there; its own size waits.
+    #[cfg(feature = "nearshell")]
+    let wanted = {
+        use crate::api::layout::{address_of, machine_terminal, may_type};
+        let st = core.lock();
+        let device = conn.declared.get().map(|d| d.device.as_str());
+        let name = params["terminal"].as_str().unwrap_or_default();
+        let record = machine_terminal(&st, &m.id, name);
+        let address = record.map(address_of).unwrap_or(name);
+        if params["observe"] != true && !may_type(&st, device, &m.id, address) {
+            let size = |k: &str| params[k].as_u64().unwrap_or_default() as u16;
+            let wanted = (size("cols"), size("rows"));
+            if let Some(t) = record.filter(|t| t["cols"].is_u64() && t["rows"].is_u64()) {
+                (params["cols"], params["rows"]) = (t["cols"].clone(), t["rows"].clone());
+            }
+            params["resumed"] = true.into();
+            Some(wanted)
+        } else {
+            None
+        }
+    };
     let here = conn.new_channel();
     let relay = relay::Shared::new(Mutex::new(if marked { relay::Relay::marked() } else { Default::default() }));
     {
@@ -372,6 +394,10 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
                     relay,
                 };
                 st.relayed.insert((conn_key(conn), here), viewer);
+                #[cfg(feature = "nearshell")]
+                if let Some(wanted) = wanted {
+                    st.relay_wanted.insert((conn_key(conn), here), wanted);
+                }
             }
             r["channel"] = here.into();
             Ok(localize(core, &m.name, &[], r))
@@ -386,6 +412,20 @@ pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Valu
 /// A viewer's frame for a relayed stream goes there. False: not relayed.
 pub fn relay_in(core: &Core, conn: &Arc<Conn>, here: u32, kind: u8, payload: &[u8]) -> bool {
     let mut st = core.lock();
+    // Typing and sizing from a viewer whose Space is another's go nowhere;
+    // credit, facts and closing still flow.
+    #[cfg(feature = "nearshell")]
+    if matches!(kind, wire::DATA | wire::AUTOMATIC_INPUT | wire::FOCUS | wire::RESIZE) {
+        let key = (conn_key(conn), here);
+        let Some(r) = st.relayed.get(&key) else { return false };
+        if !relayed_may_type(&st, conn, r) {
+            if kind == wire::RESIZE && payload.len() == 4 {
+                let size = (u16::from_le_bytes([payload[0], payload[1]]), u16::from_le_bytes([payload[2], payload[3]]));
+                st.relay_wanted.insert(key, size);
+            }
+            return true;
+        }
+    }
     let Some(r) = st.relayed.get_mut(&(conn_key(conn), here)) else { return false };
     let resize = kind == wire::RESIZE && payload.len() == 4;
     if r.params["observe"] != true
@@ -432,9 +472,41 @@ pub fn conn_gone(core: &Core, conn: &Arc<Conn>) {
         .filter(|((k, _), _)| *k == key)
         .map(|((_, here), r)| (*here, r.line.clone(), r.there))
         .collect();
+    #[cfg(feature = "nearshell")]
+    st.relay_wanted.retain(|(k, _), _| *k != key);
     for (here, line, there) in gone {
         st.relayed.remove(&(key, here));
         lock(&line.streams).remove(&there);
         let _ = line.frames.send(wire::encode(there, wire::CLOSE, b""));
+    }
+}
+
+/// Whether the viewer behind a relayed stream may type into its terminal there.
+#[cfg(feature = "nearshell")]
+fn relayed_may_type(st: &State, conn: &Conn, r: &Relayed) -> bool {
+    let device = conn.declared.get().map(|d| d.device.as_str());
+    let address = r.terminal.rsplit('/').next().unwrap_or_default();
+    crate::api::layout::may_type(st, device, &r.machine, address)
+}
+
+/// Owners changed: a relayed viewer that may now size its terminal sends
+/// the size it asked for meanwhile.
+#[cfg(feature = "nearshell")]
+pub fn resize_for_owners(_core: &Core, st: &mut State) {
+    let State { relayed, relay_wanted, .. } = &mut *st;
+    relay_wanted.retain(|key, _| relayed.contains_key(key));
+    let waiting: Vec<(usize, u32)> = relay_wanted.keys().copied().collect();
+    for key in waiting {
+        let r = &st.relayed[&key];
+        if !relayed_may_type(st, &r.conn, r) {
+            continue;
+        }
+        let (cols, rows) = st.relay_wanted.remove(&key).expect("waiting");
+        let r = st.relayed.get_mut(&key).expect("relayed");
+        r.params["cols"] = cols.into();
+        r.params["rows"] = rows.into();
+        r.active_at = Instant::now();
+        r.size_pending = false;
+        resend_size(r);
     }
 }

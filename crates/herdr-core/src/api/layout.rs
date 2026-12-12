@@ -67,6 +67,9 @@ fn refused(e: FollowError) {
 fn save(core: &Core, st: &mut State, mut next: Layout) -> Result<(), RpcError> {
     next.version = st.layout.version.checked_add(1).ok_or_else(|| RpcError::internal("layout version exhausted"))?;
     write(core, st, next)?;
+    // Spaces that are gone are no one's.
+    let State { owners, layout, .. } = st;
+    owners.keep(|s| layout.doc.spaces.iter().any(|space| space.id == s));
     let version = st.layout.version;
     core.layout_event(st, version);
     Ok(())
@@ -107,6 +110,7 @@ fn result(core: &Core, st: &State) -> LayoutResult {
         version: st.layout.version,
         spaces: st.layout.doc.spaces.clone(),
         unplaced: unplaced(core, st).into_iter().map(|u| u.identity).collect(),
+        owners: st.owners.list(),
     }
 }
 
@@ -123,10 +127,14 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
     let mut doc = st.layout.doc.clone();
     let mut pool = unplaced(core, &st);
     let mut changed = false;
+    let mut new_spaces = Vec::new();
     for (i, mut edit) in p.edits.into_iter().enumerate() {
         edit.fix_ids().map_err(|_| RpcError::invalid_params(format!("edit {i}: ids are UUIDs")))?;
         if done(&doc, &edit) {
             continue;
+        }
+        if let Operation::NewSpace { space, .. } = &edit.operation {
+            new_spaces.push(space.clone());
         }
         match edit.apply(&mut doc, &mut pool) {
             Ok(Ok(())) => changed = true,
@@ -144,8 +152,18 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
         Layout::fits(&doc).map_err(|e| refusal(0, e))?;
         let next = Layout { doc, owned: true, ..st.layout.clone() };
         save(core, &mut st, next)?;
+        for space in new_spaces {
+            belongs_to_creator(core, &mut st, &space);
+        }
     }
     Ok(result(core, &st))
+}
+
+/// A Space a device created is that device's.
+fn belongs_to_creator(call: Ctx<'_>, st: &mut State, space: &str) {
+    if let Some(d) = call.declared() {
+        st.owners.take(space, Some(&d.device), Instant::now());
+    }
 }
 
 fn refusal(i: usize, e: Error) -> RpcError {
@@ -232,6 +250,9 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
             Layout::fits(&doc).map_err(|e| refusal(0, e))?;
             let next = Layout { doc, owned: true, ..st.layout.clone() };
             save(core, &mut st, next)?;
+            if let Operation::NewSpace { space, .. } = &edit.operation {
+                belongs_to_creator(core, &mut st, space);
+            }
             Ok(result(core, &st))
         }
         Ok(Err(Conflict)) => Err(conflict("the layout changed while the terminal started; it is unplaced")),
@@ -375,9 +396,18 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
                     }
                 });
             }
+            let wait = {
+                let mut st = core.lock();
+                let now = Instant::now();
+                if st.owners.expire(now) {
+                    owners_changed(&core, &mut st);
+                }
+                let next = st.owners.next_expiry().map(|at| at.saturating_duration_since(now));
+                next.map_or(Duration::from_secs(30), |next| next.min(Duration::from_secs(30)))
+            };
             tokio::select! {
                 _ = core.layout_due.notified() => tokio::time::sleep(Duration::from_millis(100)).await,
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     });
@@ -558,4 +588,116 @@ fn done_closing(core: &Core, identity: &Identity) {
     if write(core, &mut st, next).is_err() {
         let _ = writeln!(io::stderr(), "core: cannot save the layout");
     }
+}
+
+/// Owners changed: a new version tells clients, and each terminal takes
+/// the size of a viewer that may now type into it.
+pub(crate) fn owners_changed(core: &Core, st: &mut State) {
+    if save(core, st, st.layout.clone()).is_err() {
+        let _ = writeln!(io::stderr(), "core: cannot save the layout");
+    }
+    core.resize_for_owners(st);
+    crate::remote::resize_for_owners(core, st);
+}
+
+/// Whether `device` (None: this machine's user) may type into the terminal
+/// at `address` on `core_id`: a terminal no Space shows is anyone's.
+pub(crate) fn may_type(st: &State, device: Option<&str>, core_id: &str, address: &str) -> bool {
+    if device.is_none() && st.owners.is_empty() {
+        return true;
+    }
+    st.layout.doc.space_of(core_id, address).is_none_or(|space| st.owners.owner(space) == device)
+}
+
+/// `may_type` for a terminal here.
+pub(crate) fn may_type_here(core: &Core, st: &State, device: Option<&str>, id: u32) -> bool {
+    if device.is_none() && st.owners.is_empty() {
+        return true;
+    }
+    st.reg.terminals.get(&id).is_none_or(|t| may_type(st, device, &core.info.id, &t.address))
+}
+
+fn not_owner() -> RpcError {
+    RpcError::new("not_owner", "another device has this terminal's Space", "take the Space over first")
+}
+
+/// Typing calls from a device need its Space (a call from this machine's
+/// own user or its programs always goes through).
+pub(super) fn check_typing(call: Ctx<'_>, id: u32) -> Result<(), RpcError> {
+    let Some(d) = call.declared() else { return Ok(()) };
+    if may_type_here(call, &call.lock(), Some(&d.device), id) { Ok(()) } else { Err(not_owner()) }
+}
+
+/// `check_typing` for a call on its way to a machine's terminal.
+pub(crate) fn check_routed(
+    call: Ctx<'_>,
+    method: &str,
+    machine: &str,
+    params: &serde_json::Value,
+) -> Result<(), RpcError> {
+    let Some(d) = call.declared() else { return Ok(()) };
+    if !matches!(method, "terminal.send" | "terminal.keys" | "terminal.interrupt") {
+        return Ok(());
+    }
+    let st = call.lock();
+    let name = params["terminal"].as_str().unwrap_or_default();
+    let address = machine_terminal(&st, machine, name).map(|t| address_of(t).to_string());
+    if may_type(&st, Some(&d.device), machine, address.as_deref().unwrap_or(name)) { Ok(()) } else { Err(not_owner()) }
+}
+
+/// The record this core has of the terminal a machine knows as `name`
+/// (its address there, or its name).
+pub(crate) fn machine_terminal<'a>(st: &'a State, machine: &str, name: &str) -> Option<&'a serde_json::Value> {
+    st.mirrors
+        .get(machine)
+        .into_iter()
+        .flat_map(|m| m.values())
+        .find(|t| t["address"].as_str().map(address_there) == Some(name) || t["name"] == name)
+}
+
+/// A machine's terminal address as the machine itself writes it.
+fn address_there(address: &str) -> &str {
+    address.rsplit('/').next().unwrap_or_default()
+}
+
+pub(crate) fn address_of(record: &serde_json::Value) -> &str {
+    record["address"].as_str().map(address_there).unwrap_or_default()
+}
+
+pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> Result<LayoutResult, RpcError> {
+    let mut space = p.space;
+    crate::layout::model::fix_id(&mut space).map_err(|_| RpcError::invalid_params("space is a UUID"))?;
+    let device = call.declared().map(|d| d.device.clone());
+    let mut st = call.lock();
+    if !st.layout.doc.spaces.iter().any(|s| s.id == space) {
+        return Err(RpcError::new("not_found", "no such Space", "read layout.get"));
+    }
+    let now = Instant::now();
+    // Taking over is something its user just did there.
+    if let Some(d) = call.declared() {
+        st.owners.presence(d.seat, true, now);
+    }
+    if st.owners.take(&space, device.as_deref(), now) {
+        owners_changed(call, &mut st);
+    }
+    Ok(result(call, &st))
+}
+
+pub(super) async fn layout_presence(call: Ctx<'_>, p: LayoutPresenceParams) -> Result<Empty, RpcError> {
+    if let Some(d) = call.declared() {
+        call.lock().owners.presence(d.seat, p.foreground, Instant::now());
+        call.layout_due.notify_one();
+    }
+    Ok(Empty {})
+}
+
+pub(super) async fn layout_release(call: Ctx<'_>, p: LayoutReleaseParams) -> Result<LayoutResult, RpcError> {
+    if call.declared().is_some() {
+        return Err(RpcError::new("denied", "only this machine's own user releases a device", ""));
+    }
+    let mut st = call.lock();
+    if st.owners.release(&p.device) {
+        owners_changed(call, &mut st);
+    }
+    Ok(result(call, &st))
 }

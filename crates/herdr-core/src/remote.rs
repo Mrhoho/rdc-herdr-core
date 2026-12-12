@@ -35,6 +35,8 @@ use mirror::{mirror_events, mirror_reply};
 pub use mirror::{own_terminals, rename_mirror};
 use run::forward_once;
 pub use view::{MachineView, tell, view, views};
+#[cfg(feature = "nearshell")]
+pub use viewers::resize_for_owners;
 use viewers::{RESIZE_LOST, lost_line, negotiate_resize, reattach, relay_out};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
 #[cfg(test)]

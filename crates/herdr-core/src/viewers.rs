@@ -351,8 +351,43 @@ impl Core {
         Some(id)
     }
 
+    /// Whether `conn` may type into terminal `id` and size it: one whose
+    /// Space a device took over is that device's alone.
+    fn may_type(&self, st: &State, conn: &Conn, id: u32) -> bool {
+        #[cfg(feature = "nearshell")]
+        {
+            let device = conn.declared.get().map(|d| d.device.as_str());
+            crate::api::layout::may_type_here(self, st, device, id)
+        }
+        #[cfg(not(feature = "nearshell"))]
+        {
+            let _ = (st, conn, id);
+            true
+        }
+    }
+
+    /// Owners changed: each terminal takes the size of a viewer that may type into it.
+    #[cfg(feature = "nearshell")]
+    pub(crate) fn resize_for_owners(&self, st: &mut State) {
+        let ids: Vec<u32> = st.viewers.keys().copied().collect();
+        for id in ids {
+            self.apply_size(st, id);
+        }
+    }
+
+    /// The viewer on `conn`'s `channel`, if it may type into its terminal.
+    fn typing(&self, st: &mut State, conn: &Conn, channel: u32) -> bool {
+        let id = st.viewers.iter().find_map(|(id, vs)| {
+            vs.iter().any(|v| std::ptr::eq(Arc::as_ptr(&v.conn), conn) && v.channel == channel).then_some(*id)
+        });
+        id.is_some_and(|id| self.may_type(st, conn, id))
+    }
+
     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
         let mut st = self.lock();
+        if !self.typing(&mut st, conn, channel) {
+            return;
+        }
         let id = if automatic {
             Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
         } else {
@@ -379,6 +414,13 @@ impl Core {
 
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
         let mut st = self.lock();
+        // Kept for when it may size the terminal.
+        if !self.typing(&mut st, conn, channel) {
+            if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
+                v.size = (cols, rows);
+            }
+            return;
+        }
         self.touch(&mut st, conn, channel, |v| v.size = (cols, rows));
     }
 
@@ -391,9 +433,10 @@ impl Core {
         v.display.bg = display.bg.or(v.display.bg.take());
         v.display.cursor = display.cursor.or(v.display.cursor.take());
         v.display.cell = display.cell.or(v.display.cell);
-        let display = st.viewers[&id]
+        let s: &State = &st;
+        let display = s.viewers[&id]
             .iter()
-            .filter(|v| !v.observe)
+            .filter(|v| !v.observe && self.may_type(s, &v.conn, id))
             .max_by_key(|v| v.active_at)
             .filter(|v| Arc::ptr_eq(&v.conn, conn) && v.channel == channel)
             .map(|v| v.display.clone());
@@ -405,6 +448,9 @@ impl Core {
     /// Focus changes count as activity, and reach programs that asked for them.
     pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
         let mut st = self.lock();
+        if !self.typing(&mut st, conn, channel) {
+            return;
+        }
         let id = if focused {
             self.touch(&mut st, conn, channel, |_| {})
         } else {
@@ -449,7 +495,13 @@ impl Core {
     /// The most recently active typing viewer sets size and display facts;
     /// with none, the terminal runs headless.
     fn apply_size(&self, st: &mut State, id: u32) {
-        let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
+        let s: &State = st;
+        let typing = |v: &&Viewer| !v.observe && self.may_type(s, &v.conn, id);
+        let leader = s.viewers.get(&id).and_then(|vs| vs.iter().filter(typing).max_by_key(|v| v.active_at));
+        // Viewers that may not size it keep the size it has, headless or not.
+        if leader.is_none() && s.viewers.get(&id).is_some_and(|vs| vs.iter().any(|v| !v.observe)) {
+            return;
+        }
         let (cols, rows) = leader.map_or_else(
             || {
                 let (cols, rows) = self.headless();

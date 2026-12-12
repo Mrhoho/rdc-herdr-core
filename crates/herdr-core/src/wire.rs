@@ -142,7 +142,7 @@ pub struct Conn {
     lifecycle: std::sync::atomic::AtomicU8,
     /// Who it acts for, declared before it switched to frames.
     #[cfg(feature = "nearshell")]
-    pub declared: std::sync::OnceLock<crate::api::Declared>,
+    pub declared: std::sync::OnceLock<crate::api::Declaration>,
 }
 
 impl Conn {

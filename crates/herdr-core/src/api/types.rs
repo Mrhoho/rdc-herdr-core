@@ -533,7 +533,7 @@ pub struct Plain {
     pub sub: std::sync::Mutex<Option<PlainSub>>,
     /// Who it acts for, declared in its first request.
     #[cfg(feature = "nearshell")]
-    pub declared: std::sync::OnceLock<Declared>,
+    pub declared: std::sync::OnceLock<Declaration>,
     /// A request was answered: too late to declare.
     #[cfg(feature = "nearshell")]
     pub answered: std::sync::atomic::AtomicBool,
@@ -548,6 +548,15 @@ pub struct Declared {
     pub device: String,
     /// `admin` or `member`.
     pub role: String,
+}
+
+/// A declaration as the connection keeps it: with its seat among the owners.
+#[cfg(feature = "nearshell")]
+#[derive(Clone, Debug)]
+pub struct Declaration {
+    pub device: String,
+    pub role: String,
+    pub seat: u64,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -961,6 +970,30 @@ pub struct LayoutResult {
     /// Live terminals here and on connected machines that no pane shows:
     /// the ones a new pane may take.
     pub unplaced: Vec<crate::layout::model::Identity>,
+    /// Spaces a device took over, by Space id: only it types into them.
+    /// Any other Space is this machine's user's.
+    pub owners: std::collections::BTreeMap<String, String>,
+}
+
+/// Take a Space over: from now on only the caller types into it.
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LayoutTakeoverParams {
+    pub space: String,
+}
+
+/// The caller's app went to the background or came back.
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LayoutPresenceParams {
+    pub foreground: bool,
+}
+
+/// A device may no longer connect: its Spaces go back to this machine's user.
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct LayoutReleaseParams {
+    pub device: String,
 }
 
 #[cfg(feature = "nearshell")]

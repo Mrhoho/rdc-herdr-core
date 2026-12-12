@@ -45,6 +45,8 @@ mod put;
 mod run;
 mod types;
 #[cfg(feature = "nearshell")]
+pub(crate) use connection::Seated;
+#[cfg(feature = "nearshell")]
 use connection::*;
 use doc::*;
 #[cfg(feature = "nearshell")]
@@ -194,6 +196,18 @@ methods! { Ctx<'_>;
     "layout.create" => layout_create, LayoutCreateParams => LayoutResult,
         "Start a terminal (here or on a machine) and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
         errors ["invalid_params", "conflict", "capacity", "unavailable", "machine_unknown", "spawn_failed", "internal"];
+    #[cfg(feature = "nearshell")]
+    "layout.takeover" => layout_takeover, LayoutTakeoverParams => LayoutResult,
+        "Take a Space over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's Space fail with not_owner; its attach input is dropped). A Space whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
+        errors ["invalid_params", "not_found", "internal"];
+    #[cfg(feature = "nearshell")]
+    "layout.presence" => layout_presence, LayoutPresenceParams => Empty,
+        "The caller's app went to the background (false) or came back (true). Connections start in front.",
+        errors [];
+    #[cfg(feature = "nearshell")]
+    "layout.release" => layout_release, LayoutReleaseParams => LayoutResult,
+        "A device may no longer connect: the Spaces it took over go back to this machine's user. Not for a connection acting for a device.",
+        errors ["denied", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
         "Take panes, tabs or Spaces out of the layout and end their terminals (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed.",
@@ -568,6 +582,8 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
+    #[cfg(feature = "nearshell")]
+    check_typing(core, id)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
     let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
@@ -639,6 +655,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, RpcError> + S
 
 async fn terminal_keys(core: Ctx<'_>, p: KeysParams) -> Result<KeysResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
+    #[cfg(feature = "nearshell")]
+    check_typing(core, id)?;
     let (status, turn) = core.keys(id, &p.keys).await?;
     core.saw(p.caller.as_deref(), id);
     core.flush_observed().await?;
@@ -649,6 +667,8 @@ async fn terminal_interrupt(core: Ctx<'_>, p: InterruptParams) -> Result<Interru
     use crate::input::Interrupted;
     let timeout = seconds(p.timeout)?.unwrap_or(Duration::from_secs(10));
     let id = resolve(core, &p.terminal)?;
+    #[cfg(feature = "nearshell")]
+    check_typing(core, id)?;
     let (outcome, key) = core.interrupt(id, timeout).await?;
     let outcome = match outcome {
         Interrupted::Stopped => "stopped",
