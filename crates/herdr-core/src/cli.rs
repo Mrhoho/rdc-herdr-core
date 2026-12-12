@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
 mod file;
+#[cfg(feature = "nearshell")]
+mod layout;
 mod machine;
 #[cfg(feature = "managed")]
 mod managed;
@@ -90,6 +92,31 @@ enum Cmd {
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
+    },
+    /// Spaces: groups of tabs of terminals, here and on machines.
+    #[cfg(feature = "nearshell")]
+    Space {
+        #[command(subcommand)]
+        action: layout::SpaceCmd,
+    },
+    /// Tabs of a Space.
+    #[cfg(feature = "nearshell")]
+    Tab {
+        #[command(subcommand)]
+        action: layout::TabCmd,
+    },
+    /// Panes of a tab: each shows a terminal.
+    #[cfg(feature = "nearshell")]
+    Pane {
+        #[command(subcommand)]
+        action: layout::PaneCmd,
+    },
+    /// Take a Space back from the device that has it: only this machine's
+    /// user types into it then.
+    #[cfg(feature = "nearshell")]
+    Takeover {
+        /// The Space: its name or the start of its id.
+        space: String,
     },
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
@@ -739,6 +766,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, json, call)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Space { action } => layout::space(action, &call)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Tab { action } => layout::tab(action, &call)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Pane { action } => layout::pane(action, &call)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Takeover { space } => layout::takeover(space, &call)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -961,6 +996,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine login", "machine.connect"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
+    #[cfg(feature = "nearshell")]
+    ("space ls", "layout.get"),
+    #[cfg(feature = "nearshell")]
+    ("space new", "layout.create"),
+    #[cfg(feature = "nearshell")]
+    ("space rename", "layout.apply"),
+    #[cfg(feature = "nearshell")]
+    ("space rm", "layout.close"),
+    #[cfg(feature = "nearshell")]
+    ("takeover", "layout.takeover"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.
@@ -970,16 +1015,6 @@ pub const API_ONLY: &[&str] = &[
     "doc.set",
     #[cfg(feature = "nearshell")]
     "connection.declare",
-    #[cfg(feature = "nearshell")]
-    "layout.get",
-    #[cfg(feature = "nearshell")]
-    "layout.apply",
-    #[cfg(feature = "nearshell")]
-    "layout.create",
-    #[cfg(feature = "nearshell")]
-    "layout.close",
-    #[cfg(feature = "nearshell")]
-    "layout.takeover",
     #[cfg(feature = "nearshell")]
     "layout.presence",
     #[cfg(feature = "nearshell")]

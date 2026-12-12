@@ -552,7 +552,7 @@ fn reconcile(core: &Core) {
 }
 
 /// A random (version 4) UUID, upper case.
-fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> String {
     let mut hex: Vec<char> = crate::platform::random_hex().to_uppercase().chars().collect();
     hex[12] = '4';
     hex[16] = ['8', '9', 'A', 'B'][hex[16].to_digit(16).unwrap_or(0) as usize % 4];

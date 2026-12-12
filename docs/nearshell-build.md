@@ -239,6 +239,47 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 
 `scripts/e2e-remote.py`（`just remote-e2e …`）在 Docker 里经真实 OpenSSH 与 `systemd --user` 验证添加、安装、使用、更新、登出与终端里的流程；不进 CI。用法、各轮覆盖与已观察到的行为见 [nearshell-remote-e2e.md](nearshell-remote-e2e.md)。
 
+## 布局、连接身份与归属
+
+状态：已实现（分支 `nearshell/layout`），由 `tests/layout.rs`（macOS managed-test 与 Linux 远端测试构建）、`tests/remote_layout.rs`（Linux，hub 经假 ssh 连真实对端 core）与 `src/layout/` 单元测试验证；编辑结果与 App 的 Swift 引擎按同一份夹具（`src/layout/testdata/edits.json`）对齐。日期：2026-12-12。只在 `nearshell` 构建里存在，默认构建与提交的 schema 不变。
+
+### 布局
+
+- 文档形状与 App 一致：Space（`id`、`name`、`tabs`、`automaticName`、`colorIndex`）→ tab（`id`、`name`、`generation`、`root`、`zoom`）→ 分割树（`id`、`terminal`、`axis`、`children`、`weights`、`adoption`、`displayName`）；终端身份 `{coreID, address, createdMs}`。id 是调用方给的 UUID，存为大写。上限：每 tab 16 个 pane、深度 8、256 个节点、文件 208 KiB；名字最多 64 个字形簇。
+- 存于 `<state>/layout.json`（原子写，`{version, spaces, closing, owned, followed}`）；读不出时改名为 `layout.json.bad` 并从空布局开始。
+- 跟随 App：`owned` 为假时，App 的文档 `nearshell.layout`（schemaVersion 1、coreID 为本 core）每变一次就重新读入（spaces 与处于 killing/removing 的关闭项，后者转为待关闭）；这期间对账由 App 做，core 不改它。`layout.apply`、`layout.create`、`layout.close` 第一次改动后 `owned` 为真，不再跟随。
+- 对账（`owned` 时，每次终端、机器或镜像变化后与每 30 秒）：本机终端结束或删除时 pane 摘除，兄弟保留原权重，单子分支折叠，tab 代数加一；机器上的终端只在该机器已同步、记录全部可读且它不在或已结束时摘除，机器被移除时摘除，`layout.create` 刚在机器上起的终端在机器显示它之前保留 60 秒。未放置的终端若有祖先在某个 tab 里，就并入那个 tab（水平行追加一个平均权重的 pane，否则把根包一层），受 16 pane 与深度限制；本机上只并入 App 起的（`nearshell.owner=nearshell`）或为 pane 起的终端的后代，机器上只要祖先已放置。自动命名的 Space 跟随第一个终端的当前目录（家目录显示 `~`，机器上取最后一级）。
+- 关闭：`layout.close` 先从布局里拿掉，再把终端记为待关闭，由后台逐个结束并删除（先本机，再已连上的机器，每台机器的调用最多 3 秒；`createdMs` 不符即已不是那个终端）；机器连不上时等它回来。
+
+| 方法 | 作用 | 错误 |
+|---|---|---|
+| `layout.get` | `{version, spaces, unplaced, owners}`：未放置的是本机与已同步机器上没有 pane 显示、也不在关闭中的活终端 | — |
+| `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的 tab 及其 `generation`；新建类编辑若新 pane 已显示该终端就当作已完成 | `conflict`、`invalid_params`、`capacity` |
+| `layout.create {edit, run}` | 起一个终端（`run.on` 可指定机器）并显示在新 Space、tab 或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留作未放置，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `unavailable`（机器未同步）、`machine_unknown`、`spawn_failed` |
+| `layout.close {panes, tabs, spaces}` | 拿掉并结束其终端；已不在的 id 视为已关闭 | `invalid_params` |
+| `layout.takeover {space}` | 调用方接管 Space（见归属） | `not_found`、`invalid_params` |
+| `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
+| `layout.release {device}` | 设备不再允许连接：它接管的 Space 归还本机；只接受未声明的连接 | `denied` |
+
+`events.subscribe {layout: true}` 的订阅者另收 `{"type":"layout","data":{"version":n}}`；这类事件不带 `seq`、不占共享序号，没要的订阅者收不到。
+
+### 连接身份
+
+- `connection.declare {device, role}`（`device` 为 64 位小写十六进制，`role` 为 `admin` 或 `member`）只能是 plain 连接的第一条请求、只能一次；之后在 framed 模式下仍有效。错误：`declare_first`、`already_declared`、`invalid_params`。
+- `nhc connect --device <指纹> --role <角色>`（help 中隐藏，供主机节点使用）先替对方声明并吞掉应答，再转发对方的字节。
+- 未声明的连接代表本机用户。这是归属语义，不是对本机用户的安全边界。
+
+### 归属
+
+- 每个 Space 默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建 Space 时归它；本机用户的连接接管则归还本机。归属只在内存里，core 重启后全部归本机。归属变化时布局版本加一并发 `layout` 事件。
+- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；声明的连接起始为前台，接管时调用方的连接记为前台。
+- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 与 FACTS 照常。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时立即生效，无需重新 attach。机器上的终端由 hub 在转发前检查，非归属方以终端当前尺寸 attach。不在任何 Space 的终端谁都可以输入。
+- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`；本机调用（含 `nhc send` 与程序之间的调用）不检查。
+
+### CLI
+
+`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址（机器上的为 `<机器名>/tN`）；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on` 指定机器。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
+
 ## Managed program environments (P3)
 
 Only the Cargo features `managed` / `managed-test` enable `[programs]`. Default builds
