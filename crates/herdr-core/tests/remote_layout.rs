@@ -159,4 +159,13 @@ fn a_device_types_into_a_machines_terminal_only_while_its_space_is_the_devices()
     eventually("the device's size again", || (size() == (92, 22)).then_some(()));
     mac.call("layout.takeover", json!({"space": SPACE}));
     eventually("this machine's size again", || (size() == (101, 31)).then_some(()));
+    // Quick resizes by the owner, another watching: the last one stays.
+    for cols in 102..110 {
+        mac.resize(on_mac, cols, 33);
+    }
+    eventually("the last size", || (size() == (109, 33)).then_some(()));
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(size(), (109, 33));
+    }
 }

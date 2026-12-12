@@ -64,26 +64,32 @@ fn refused(e: FollowError) {
 }
 
 /// Writes `next` as a new version of the layout, or leaves everything as it was.
-fn save(core: &Core, st: &mut State, mut next: Layout) -> Result<(), RpcError> {
+fn save(core: &Core, st: &mut State, next: Layout) -> Result<(), RpcError> {
+    save_owned(core, st, next, false)
+}
+
+/// As `save`; `owners_moved`: who owns what changed too.
+fn save_owned(core: &Core, st: &mut State, mut next: Layout, owners_moved: bool) -> Result<(), RpcError> {
     next.version = st.layout.version.checked_add(1).ok_or_else(|| RpcError::internal("layout version exhausted"))?;
     write(core, st, next)?;
     // Spaces that are gone are no one's.
     let State { owners, layout, .. } = st;
-    owners.keep(|s| layout.doc.spaces.iter().any(|space| space.id == s));
+    let dropped = owners.keep(|s| layout.doc.spaces.iter().any(|space| space.id == s));
     let version = st.layout.version;
     core.layout_event(st, version);
     // A terminal may now be in another Space, and so another's to size.
-    if ownership_in_play(st) {
+    if owners_moved || dropped || ownership_in_play(st) {
         resize_for_owners(core, st);
     }
     Ok(())
 }
 
-/// Whether anyone's typing is checked now: a device owns a Space, or a
-/// connection acting for one views a terminal.
+/// Whether anyone's typing is checked now: a device owns a Space, a
+/// connection acting for one views a terminal, or a relayed stream waits.
 fn ownership_in_play(st: &State) -> bool {
     let declared = |conn: &crate::wire::Conn| conn.declared.get().is_some();
     !st.owners.is_empty()
+        || !st.relay_held.is_empty()
         || st.viewers.values().flatten().any(|v| declared(&v.conn))
         || st.relayed.values().any(|r| declared(&r.conn))
 }
@@ -92,7 +98,7 @@ fn ownership_in_play(st: &State) -> bool {
 /// and on machines.
 fn resize_for_owners(core: &Core, st: &mut State) {
     core.resize_for_owners(st);
-    crate::remote::sync_relayed(st, None);
+    crate::remote::sync_relayed(st);
 }
 
 /// Writes `next` and makes it the layout, as it is (no new version).
@@ -687,10 +693,10 @@ fn done_closing(core: &Core, identity: &Identity) {
 /// Owners changed: a new version tells clients, and each terminal takes
 /// the size of a viewer that may now type into it.
 pub(crate) fn owners_changed(core: &Core, st: &mut State) {
-    if save(core, st, st.layout.clone()).is_err() {
+    if save_owned(core, st, st.layout.clone(), true).is_err() {
         let _ = writeln!(io::stderr(), "core: cannot save the layout");
+        resize_for_owners(core, st);
     }
-    resize_for_owners(core, st);
 }
 
 /// Whether `device` (None: this machine's user) may type into the terminal
@@ -726,7 +732,7 @@ pub(crate) fn check_routed(
     call: Ctx<'_>,
     method: &str,
     machine: &str,
-    params: &serde_json::Value,
+    params: &mut serde_json::Value,
 ) -> Result<(), RpcError> {
     let Some(d) = call.declared() else { return Ok(()) };
     if !matches!(method, "terminal.send" | "terminal.keys" | "terminal.interrupt") {
@@ -738,7 +744,13 @@ pub(crate) fn check_routed(
     let Some(record) = machine_terminal(&st, machine, name) else {
         return Err(RpcError::new("unavailable", format!("{name} is not known here now"), "try again shortly"));
     };
-    if may_type(&st, Some(&d.device), machine, address_of(record)) { Ok(()) } else { Err(not_owner()) }
+    let address = address_of(record).to_owned();
+    if !may_type(&st, Some(&d.device), machine, &address) {
+        return Err(not_owner());
+    }
+    // The machine acts on the terminal checked here, whatever holds the name by then.
+    params["terminal"] = address.into();
+    Ok(())
 }
 
 /// The record this core has of the terminal a machine knows as `name`,

@@ -171,6 +171,14 @@ impl Node {
         self.terminal.is_some()
     }
 
+    /// Whether a pane under this one shows the terminal at `address` on `core_id`.
+    pub fn shows(&self, core_id: &str, address: &str) -> bool {
+        match &self.terminal {
+            Some(t) => t.core_id == core_id && t.address == address,
+            None => self.children.iter().any(|c| c.shows(core_id, address)),
+        }
+    }
+
     pub fn identities(&self) -> Vec<&Identity> {
         match &self.terminal {
             Some(t) => vec![t],
@@ -280,12 +288,7 @@ impl Node {
 impl Document {
     /// The Space showing the terminal at `address` on `core_id`.
     pub fn space_of(&self, core_id: &str, address: &str) -> Option<&str> {
-        self.spaces
-            .iter()
-            .find(|s| {
-                s.tabs.iter().any(|t| t.root.identities().iter().any(|i| i.core_id == core_id && i.address == address))
-            })
-            .map(|s| s.id.as_str())
+        self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.shows(core_id, address))).map(|s| s.id.as_str())
     }
 
     pub fn identities(&self) -> Vec<&Identity> {
