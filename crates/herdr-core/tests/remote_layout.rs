@@ -11,9 +11,9 @@ mod guardian;
 #[path = "common/remote.rs"]
 mod remote;
 use remote::{NHC, World, eventually, value};
-#[path = "common/framed.rs"]
-mod framed;
-use framed::Framed;
+#[path = "common/declared.rs"]
+mod declared;
+use declared::Framed;
 
 const SPACE: &str = "00000000-0000-4000-8000-000000000001";
 const TAB: &str = "00000000-0000-4000-8000-000000000002";

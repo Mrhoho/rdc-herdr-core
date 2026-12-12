@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "nearshell"))]
 
-#[path = "common/framed.rs"]
-mod framed;
+#[path = "common/declared.rs"]
+mod declared;
 #[cfg(not(feature = "managed"))]
 #[path = "common/guardian.rs"]
 #[allow(dead_code)] // Its stop modes are for other builds.
@@ -15,7 +15,7 @@ mod remote;
 #[cfg(feature = "managed-test")]
 #[path = "common/managed.rs"]
 mod scratch;
-use framed::Framed;
+use declared::Framed;
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

@@ -122,7 +122,7 @@ mod reconciling {
         }
     }
     fn seen(identity: Identity, live: bool, parent: Option<&str>, cwd: Option<&str>) -> Seen {
-        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from), pane: false }
+        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from), pane: false, app: false }
     }
     fn world<'a>(terminals: Vec<Seen>, settled: &[&'a str], fresh: &'a [Identity]) -> World<'a> {
         World {
@@ -188,7 +188,7 @@ mod reconciling {
         let mut d = doc(leaf("hub", 1));
         let w = world(
             vec![
-                seen(id("hub", 1), true, None, None),
+                Seen { app: true, ..seen(id("hub", 1), true, None, None) },
                 seen(id("hub", 2), true, Some("t1"), None),
                 seen(id("hub", 3), true, Some("t2"), None),
                 seen(id("hub", 4), true, None, None),
@@ -200,6 +200,12 @@ mod reconciling {
         let mut w = w;
         // t6 was started for a pane of its own: that call places it.
         w.terminals.push(Seen { pane: true, ..seen(id("hub", 6), true, Some("t1"), None) });
+        // Below a terminal placed by hand but not started by the app,
+        // helpers here stay unplaced (as the app's directory leaves them).
+        let mut by_hand = w.terminals.iter().map(|s| Seen { app: false, ..s.clone() }).collect::<Vec<_>>();
+        by_hand.retain(|s| !s.pane);
+        let mut untouched = d.clone();
+        assert!(!reconcile(&mut untouched, &[], &world(by_hand, &[], &[]), &mut ids()));
         // t5 is closing: never placed again.
         assert!(reconcile(&mut d, &[id("hub", 5)], &w, &mut ids()));
         let root = &d.spaces[0].tabs[0].root;
@@ -213,7 +219,8 @@ mod reconciling {
     #[test]
     fn a_full_tab_takes_no_helper() {
         let mut d = doc(row((1..=16).map(|n| leaf("hub", n)).collect(), vec![1.0; 16]));
-        let mut terminals: Vec<Seen> = (1..=16).map(|n| seen(id("hub", n), true, None, None)).collect();
+        let mut terminals: Vec<Seen> =
+            (1..=16).map(|n| Seen { app: true, ..seen(id("hub", n), true, None, None) }).collect();
         terminals.push(seen(id("hub", 17), true, Some("t1"), None));
         assert!(!reconcile(&mut d, &[], &world(terminals, &[], &[]), &mut ids()));
     }

@@ -6,6 +6,7 @@ use super::model::*;
 use std::collections::{HashMap, HashSet};
 
 /// A terminal as reconciliation sees it.
+#[derive(Clone)]
 pub struct Seen {
     pub identity: Identity,
     pub live: bool,
@@ -15,6 +16,8 @@ pub struct Seen {
     pub cwd: Option<String>,
     /// Started for a pane (`layout.create`): placed by that call, never as a helper.
     pub pane: bool,
+    /// Started by the app or for a pane: its helpers here may join it.
+    pub app: bool,
 }
 
 /// Every terminal known here, and what is known of the machines.
@@ -116,21 +119,27 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
         let mut visited = HashSet::new();
         let mut ancestor = seen.parent.as_deref();
         let mut home = None;
+        // Here a helper joins only below something the app started (any
+        // terminal may be placed by hand); on a machine, below a placed one.
+        let mut rooted = seen.identity.core_id != world.here || seen.app;
         while let Some(address) = ancestor {
             if !visited.insert(address) {
                 break;
             }
             let Some(parent) = by_address.get(&(seen.identity.core_id.as_str(), address)) else { break };
-            home = doc.spaces.iter().enumerate().find_map(|(s, space)| {
-                let t = space.tabs.iter().position(|t| t.root.identities().contains(&&parent.identity))?;
-                Some((s, t))
-            });
-            if home.is_some() {
+            rooted |= parent.app;
+            if home.is_none() {
+                home = doc.spaces.iter().enumerate().find_map(|(s, space)| {
+                    let t = space.tabs.iter().position(|t| t.root.identities().contains(&&parent.identity))?;
+                    Some((s, t))
+                });
+            }
+            if home.is_some() && rooted {
                 break;
             }
             ancestor = parent.parent.as_deref();
         }
-        let Some((s, t)) = home else { continue };
+        let Some((s, t)) = home.filter(|_| rooted) else { continue };
         let tab = &mut doc.spaces[s].tabs[t];
         let row = tab.root.axis == Some(Axis::Horizontal);
         if tab.root.identities().len() >= PANES_PER_TAB || !(row || depth(&tab.root) < DEPTH_MAX) {

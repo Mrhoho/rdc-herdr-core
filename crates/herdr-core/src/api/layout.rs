@@ -214,6 +214,10 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
             Err(e) => return Err(refusal(0, e)),
         }
         let found = labelled(core, &st, &target, &pane)?;
+        // A retry after its pane was closed: its terminal is ending.
+        if closed(core, &st, &target, &pane) {
+            return Err(conflict("this pane was closed"));
+        }
         if !st.layout_creating.insert(pane.clone()) {
             return Err(conflict("another call is creating this pane"));
         }
@@ -230,8 +234,10 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
                 run.no_parent = true;
             }
             let reply = start(core, run).await?;
-            let address = reply["address"].as_str().and_then(|a| a.rsplit('/').next()).unwrap_or_default();
-            let created_ms = reply["created_ms"].as_u64().unwrap_or_default();
+            let address = reply["address"].as_str().and_then(|a| a.rsplit('/').next()).filter(|a| !a.is_empty());
+            let (Some(address), Some(created_ms)) = (address, reply["created_ms"].as_u64()) else {
+                return Err(RpcError::internal("the terminal started, but which one was not said"));
+            };
             Identity { core_id: target, address: address.into(), created_ms }
         }
     };
@@ -240,6 +246,13 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
         st.layout_fresh.insert(identity.clone(), Instant::now());
     }
     *edit.created().expect("a creation").1 = identity.clone();
+    // Closed or taken by another pane meanwhile: it is not this pane's to show.
+    if st.layout.closing.contains(&identity) {
+        return Err(conflict("this pane was closed"));
+    }
+    if st.layout.doc.identities().contains(&&identity) {
+        return Err(conflict("its terminal is shown in another pane"));
+    }
     let mut doc = st.layout.doc.clone();
     let mut pool = unplaced(core, &st);
     if !pool.iter().any(|u| u.identity == identity) {
@@ -285,6 +298,33 @@ fn target(core: &Core, on: Option<&str>) -> Result<String, RpcError> {
 
 fn shows(doc: &Document, pane: &str) -> bool {
     doc.spaces.iter().flat_map(|s| &s.tabs).any(|t| t.root.node(pane).is_some())
+}
+
+/// Whether a terminal started for `pane` on `target` is closing: the pane
+/// was closed, though its terminal may not have ended yet (or has, and is
+/// not yet removed).
+fn closed(core: &Core, st: &State, target: &str, pane: &str) -> bool {
+    let labelled: Vec<Identity> = if target == core.info.id {
+        st.reg
+            .terminals
+            .values()
+            .filter(|t| t.labels.get(PANE_LABEL).is_some_and(|p| p == pane))
+            .map(|t| Identity { core_id: target.into(), address: t.address.clone(), created_ms: t.created_ms })
+            .collect()
+    } else {
+        let records = st.mirrors.get(target).into_iter().flat_map(|m| m.values());
+        records
+            .filter(|t| t["labels"][PANE_LABEL] == pane)
+            .filter_map(|t| {
+                Some(Identity {
+                    core_id: target.into(),
+                    address: address_of(t).into(),
+                    created_ms: t["created_ms"].as_u64()?,
+                })
+            })
+            .collect()
+    };
+    labelled.iter().any(|i| st.layout.closing.contains(i))
 }
 
 /// The live terminal on `target` already started for `pane`, if any. A
@@ -387,9 +427,17 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
             if !core.lock().layout.closing.is_empty() && !closing.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let (core, closing) = (core.clone(), closing.clone());
                 tokio::spawn(async move {
+                    // Over however the pass ends, so the next one can run.
+                    struct Pass(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for Pass {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    let pass = Pass(closing);
                     let call = Call { core: &core, conn: None, plain: None };
                     let passed = finish_closes(&call).await;
-                    closing.store(false, std::sync::atomic::Ordering::SeqCst);
+                    drop(pass);
                     // Closes that came during the pass go next.
                     if core.lock().layout.closing.iter().any(|i| !passed.contains(i)) {
                         core.layout_due.notify_one();
@@ -417,10 +465,17 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
 /// not show it yet.
 const FRESH: Duration = Duration::from_secs(60);
 
+/// What the app labels the terminals it starts with (`nearshell.owner`).
+const APP_LABEL: (&str, &str) = ("nearshell.owner", "nearshell");
+
 fn reconcile(core: &Core) {
     use crate::layout::reconcile::{Seen, World};
     let mut st = core.lock();
     let st = &mut *st;
+    // While the layout follows the app's document, the app reconciles it.
+    if !st.layout.owned {
+        return;
+    }
     let mut seen: Vec<Seen> = st
         .reg
         .terminals
@@ -429,20 +484,25 @@ fn reconcile(core: &Core) {
             identity: Identity { core_id: core.info.id.clone(), address: t.address.clone(), created_ms: t.created_ms },
             live: t.is_live(),
             parent: t.parent.clone().filter(|p| !p.contains('/')),
-            cwd: t
-                .foreground
-                .as_ref()
-                .map(|f| f.cwd.clone())
-                .filter(|c| c.starts_with('/'))
-                .or_else(|| Some(t.cwd.clone())),
+            // Where its program works now, else last did, else started.
+            cwd: [t.foreground.as_ref().map(|f| &f.cwd), t.last_cwd.as_ref(), Some(&t.cwd)]
+                .into_iter()
+                .flatten()
+                .find(|c| c.starts_with('/'))
+                .cloned(),
             pane: t.labels.contains_key(PANE_LABEL),
+            app: t.labels.contains_key(PANE_LABEL) || t.labels.get(APP_LABEL.0).is_some_and(|v| v == APP_LABEL.1),
         })
         .collect();
+    // A machine with a record that does not read is not known well enough
+    // to take panes away.
+    let mut irregular = HashSet::new();
     for (machine, terminals) in &st.mirrors {
         for t in terminals.values() {
             let (Some((prefix, address)), Some(created_ms)) =
                 (t["address"].as_str().and_then(|a| a.rsplit_once('/')), t["created_ms"].as_u64())
             else {
+                irregular.insert(machine.as_str());
                 continue;
             };
             let parent = t["parent"].as_str().and_then(|p| p.rsplit_once('/')).filter(|(m, _)| *m == prefix);
@@ -455,6 +515,7 @@ fn reconcile(core: &Core) {
                 parent: parent.map(|(_, a)| a.to_string()),
                 cwd: cwd.map(String::from),
                 pane: t["labels"][PANE_LABEL].is_string(),
+                app: false,
             });
         }
     }
@@ -468,7 +529,11 @@ fn reconcile(core: &Core) {
         home: &home,
         terminals: seen,
         machines: st.machines.iter().map(|m| m.id.as_str()).collect(),
-        settled: views.iter().filter(|v| v.synced).map(|v| v.machine.id.as_str()).collect(),
+        settled: views
+            .iter()
+            .filter(|v| v.synced && !irregular.contains(v.machine.id.as_str()))
+            .map(|v| v.machine.id.as_str())
+            .collect(),
         fresh: st.layout_fresh.keys().collect(),
     };
     let mut doc = st.layout.doc.clone();
