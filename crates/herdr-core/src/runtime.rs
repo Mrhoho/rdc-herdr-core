@@ -63,6 +63,9 @@ pub struct State {
     /// shows them (or a minute passes): reconciliation keeps their panes.
     #[cfg(feature = "nearshell")]
     pub layout_fresh: HashMap<crate::layout::model::Identity, Instant>,
+    /// The unplaced terminals layout subscribers last heard of.
+    #[cfg(feature = "nearshell")]
+    pub layout_unplaced: Vec<crate::layout::model::Identity>,
     /// Who may type into each Space.
     #[cfg(feature = "nearshell")]
     pub owners: crate::layout::owners::Owners,

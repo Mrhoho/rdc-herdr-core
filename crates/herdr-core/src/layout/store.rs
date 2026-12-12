@@ -82,6 +82,11 @@ impl Layout {
     }
 }
 
+/// Whether the app's document `value` is one the layout can take.
+pub fn check_app(core_id: &str, value: &Value) -> Result<(), FollowError> {
+    read_app(core_id, value).map(|_| ())
+}
+
 fn read_app(core_id: &str, value: &Value) -> Result<(Document, Vec<Identity>), FollowError> {
     let app = AppDocument::deserialize(value).map_err(|_| FollowError::Incompatible)?;
     if app.schema_version != 1 || app.core_id != core_id {

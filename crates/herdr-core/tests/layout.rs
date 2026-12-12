@@ -139,7 +139,8 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
         json!({"id": PANE, "terminal": identity, "children": [], "weights": []})
     );
     assert_eq!(placed["unplaced"], json!([]));
-    let event = layout.event(|m| m["params"]["type"] == "layout");
+    // (Before it, possibly one saying the unplaced terminals changed.)
+    let event = layout.event(|m| m["params"]["type"] == "layout" && m["params"]["data"]["version"] != 0);
     assert_eq!(event["params"]["data"], json!({"version": 1}));
 
     // A lost reply's retry finds its creation done.
@@ -166,7 +167,7 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
 }
 
 #[test]
-fn the_layout_follows_the_app_document_until_it_is_edited_here() {
+fn the_layout_follows_the_app_document_until_the_app_takes_it_over() {
     let s = Core::start();
     let core = s.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
     let mut c = Conn::new(&s);
@@ -186,15 +187,65 @@ fn the_layout_follows_the_app_document_until_it_is_edited_here() {
     c.call(5, "doc.set", json!({"name": "nearshell.layout", "value": app("three", "elsewhere"), "version": 2}));
     assert_eq!(c.call(6, "layout.get", json!({}))["result"]["spaces"][0]["name"], "two");
 
+    // Meanwhile nothing changes it here, so it never parts ways with the app.
     let rename =
         json!({"operation": {"renameTab": {"tab": TAB, "name": "here"}}, "expected": [{"id": TAB, "generation": 1}]});
-    assert_eq!(c.call(7, "layout.apply", json!({"edits": [rename]}))["result"]["spaces"][0]["tabs"][0]["name"], "here");
-    c.call(8, "doc.set", json!({"name": "nearshell.layout", "value": app("four", &core), "version": 3}));
-    let kept = c.call(9, "layout.get", json!({}))["result"].clone();
+    let following = c.call(7, "layout.apply", json!({"edits": [rename]}));
+    assert_eq!(following["error"]["data"]["kind"], "following", "{following}");
+    assert_eq!(c.call(8, "layout.close", json!({"panes": [PANE]}))["error"]["data"]["kind"], "following");
+    // The app takes it over only from a document it can take.
+    assert_eq!(c.call(9, "layout.own", json!({}))["error"]["data"]["kind"], "incompatible");
+    c.call(10, "doc.set", json!({"name": "nearshell.layout", "value": app("four", &core), "version": 3}));
+    let owned = c.call(11, "layout.own", json!({}))["result"].clone();
+    assert_eq!(owned["spaces"][0]["name"], "four");
+    assert_eq!(c.call(12, "layout.own", json!({}))["result"]["version"], owned["version"]);
+    assert_eq!(
+        c.call(13, "layout.apply", json!({"edits": [rename]}))["result"]["spaces"][0]["tabs"][0]["name"],
+        "here"
+    );
+    c.call(14, "doc.set", json!({"name": "nearshell.layout", "value": app("five", &core), "version": 4}));
+    let kept = c.call(15, "layout.get", json!({}))["result"].clone();
     assert_eq!(
         (kept["spaces"][0]["name"].clone(), kept["spaces"][0]["tabs"][0]["name"].clone()),
-        (json!("two"), json!("here"))
+        (json!("four"), json!("here"))
     );
+}
+
+#[test]
+fn closing_checks_what_the_caller_saw_and_ends_terminals_no_pane_shows() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    let mut layout = Conn::new(&s);
+    layout.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
+    let sleep = json!({"argv": ["sleep", "100"]});
+    let edit =
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let made = c.call(1, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
+    let version = made["version"].clone();
+    layout.event(|m| m["params"]["data"]["version"] == version);
+
+    // A terminal started outside the layout: subscribers hear the layout
+    // changed (its terminals no pane shows), at the same version.
+    c.call(2, "terminal.run", json!({"argv": ["sleep", "100"]}));
+    let heard = layout.event(|m| m["params"]["type"] == "layout");
+    assert_eq!(heard["params"]["data"]["version"], version);
+    let loose = c.call(3, "layout.get", json!({}))["result"]["unplaced"][0].clone();
+    assert_eq!(loose["address"], "t2");
+
+    // A tab that changed since is not closed blind.
+    let stale = c.call(4, "layout.close", json!({"tabs": [TAB], "expected": [{"id": TAB, "generation": 0}]}));
+    assert_eq!(stale["error"]["data"]["kind"], "conflict", "{stale}");
+    let closed = c.call(
+        5,
+        "layout.close",
+        json!({"tabs": [TAB], "expected": [{"id": TAB, "generation": 1}], "terminals": [loose]}),
+    )["result"]
+        .clone();
+    assert_eq!((closed["spaces"].clone(), closed["unplaced"].clone()), (json!([]), json!([])));
+    soon("both terminals ended", || live(&mut c).iter().all(|t| t["state"] != "live").then_some(()));
+    // Done already: closing again changes nothing.
+    let again = c.call(6, "layout.close", json!({"tabs": [TAB], "terminals": [loose]}))["result"].clone();
+    assert_eq!(again["version"], closed["version"]);
 }
 
 const SPLIT: &str = "00000000-0000-4000-8000-000000000004";

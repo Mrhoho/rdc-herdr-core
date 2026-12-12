@@ -1016,6 +1016,8 @@ pub const API_ONLY: &[&str] = &[
     #[cfg(feature = "nearshell")]
     "connection.declare",
     #[cfg(feature = "nearshell")]
+    "layout.own",
+    #[cfg(feature = "nearshell")]
     "layout.presence",
     #[cfg(feature = "nearshell")]
     "layout.release",

@@ -145,11 +145,49 @@ pub(super) async fn layout_get(core: Ctx<'_>, _: Empty) -> Result<LayoutResult, 
     Ok(result(core, &st))
 }
 
+/// Layout calls change the layout here only once it no longer follows an
+/// app's document: before, the app does, and a change here would part ways
+/// with it. With no app document ever written, there is nothing to follow.
+fn editable(st: &State) -> Result<(), RpcError> {
+    if st.layout.owned || st.layout.followed == 0 {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        "following",
+        "the layout follows the app's layout document",
+        "the app takes the layout over with layout.own",
+    ))
+}
+
+/// The app takes the layout over from its document, as it stands now.
+pub(super) async fn layout_own(core: Ctx<'_>, _: Empty) -> Result<LayoutResult, RpcError> {
+    let mut st = core.lock();
+    if !st.layout.owned {
+        let app = st.docs.get(APP_DOCUMENT).cloned().unwrap_or_default();
+        if !app.value.is_null() {
+            crate::layout::store::check_app(&core.info.id, &app.value).map_err(|_| {
+                RpcError::new(
+                    "incompatible",
+                    "the app's layout document is not one this core can take",
+                    "write a valid document, or start from an empty one",
+                )
+            })?;
+        }
+        let mut next = st.layout.clone();
+        next.follow(&core.info.id, &app.value, app.version).map_err(|_| RpcError::internal("app document changed"))?;
+        next.owned = true;
+        save(core, &mut st, next)?;
+        core.layout_due.notify_one();
+    }
+    Ok(result(core, &st))
+}
+
 pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<LayoutResult, RpcError> {
     if p.edits.is_empty() || p.edits.len() > EDITS_MAX {
         return Err(RpcError::invalid_params(format!("give 1 to {EDITS_MAX} edits")));
     }
     let mut st = core.lock();
+    editable(&st)?;
     let mut doc = st.layout.doc.clone();
     let mut pool = unplaced(core, &st);
     let mut changed = false;
@@ -236,6 +274,7 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
         if shows(&st.layout.doc, &pane) {
             return Ok(result(core, &st));
         }
+        editable(&st)?;
         // Where it goes must still be there before anything starts.
         let probe = Identity { core_id: target.clone(), address: "t1".into(), created_ms: u64::MAX };
         let mut trial = edit.clone();
@@ -406,16 +445,23 @@ async fn start(core: Ctx<'_>, run: RunParams) -> Result<serde_json::Value, RpcEr
     }
 }
 
-pub(super) async fn layout_close(core: Ctx<'_>, p: LayoutCloseParams) -> Result<LayoutResult, RpcError> {
+pub(super) async fn layout_close(core: Ctx<'_>, mut p: LayoutCloseParams) -> Result<LayoutResult, RpcError> {
     let mut ids = [p.panes, p.tabs, p.spaces].concat();
-    if ids.len() > 256 {
+    if ids.len() + p.terminals.len() > 256 {
         return Err(RpcError::invalid_params("close at most 256 things at once"));
     }
     ids.iter_mut()
+        .chain(p.expected.iter_mut().map(|e| &mut e.id))
         .try_for_each(|id| crate::layout::model::fix_id(id))
         .map_err(|_| RpcError::invalid_params("ids are UUIDs"))?;
     let mut st = core.lock();
-    let gone: Vec<Identity> = st
+    editable(&st)?;
+    // A tab that changed since the caller looked is not closed blind; one
+    // already gone is closed.
+    if p.expected.iter().any(|e| st.layout.doc.tab(&e.id).is_some_and(|t| t.generation != e.generation)) {
+        return Err(conflict("a tab changed since it was read"));
+    }
+    let mut gone: Vec<Identity> = st
         .layout
         .doc
         .spaces
@@ -428,6 +474,17 @@ pub(super) async fn layout_close(core: Ctx<'_>, p: LayoutCloseParams) -> Result<
             picked
         })
         .collect();
+    // Unplaced terminals: one a pane shows now is not closed from here; one
+    // already gone is closed.
+    if !p.terminals.is_empty() {
+        let placed = st.layout.doc.identities();
+        if p.terminals.iter().any(|t| placed.contains(&t)) {
+            return Err(conflict("a terminal is shown in a pane now"));
+        }
+        let pool = unplaced(core, &st);
+        gone.extend(p.terminals.into_iter().filter(|t| pool.iter().any(|u| &u.identity == t)));
+    }
+    gone.retain(|i| !st.layout.closing.contains(i));
     if !gone.is_empty() {
         let mut next = st.layout.clone();
         next.doc.close(&gone.iter().collect()).map_err(|e| refusal(0, e))?;
@@ -458,6 +515,7 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
             reconcile(&core);
+            unplaced_changed(&core);
             if !core.lock().layout.closing.is_empty() && !closing.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let (core, closing) = (core.clone(), closing.clone());
                 tokio::spawn(async move {
@@ -494,6 +552,18 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
             }
         }
     });
+}
+
+/// Layout subscribers hear when the terminals no pane shows change, though
+/// the layout itself (and its version) did not.
+fn unplaced_changed(core: &Core) {
+    let mut st = core.lock();
+    let now: Vec<Identity> = unplaced(core, &st).into_iter().map(|u| u.identity).collect();
+    if now != st.layout_unplaced {
+        st.layout_unplaced = now;
+        let version = st.layout.version;
+        core.layout_event(&mut st, version);
+    }
 }
 
 /// How long a pane keeps a terminal just started on a machine that does

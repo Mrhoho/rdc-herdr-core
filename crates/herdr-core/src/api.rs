@@ -189,13 +189,17 @@ methods! { Ctx<'_>;
         "Nearshell's layout: Spaces of tabs, each a split tree of terminals here or on machines, and the live terminals no pane shows.",
         errors [];
     #[cfg(feature = "nearshell")]
+    "layout.own" => layout_own, Empty => LayoutResult,
+        "The app takes the layout over from its layout document, as it stands now. Until then the layout follows that document and layout.apply, create and close fail with following (unless no app ever wrote one).",
+        errors ["incompatible", "internal"];
+    #[cfg(feature = "nearshell")]
     "layout.apply" => layout_apply, LayoutApplyParams => LayoutResult,
         "Change the layout: every edit names the tabs it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller.",
-        errors ["invalid_params", "conflict", "capacity", "internal"];
+        errors ["invalid_params", "conflict", "capacity", "following", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.create" => layout_create, LayoutCreateParams => LayoutResult,
         "Start a terminal (here or on a machine) and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
-        errors ["invalid_params", "conflict", "capacity", "unavailable", "machine_unknown", "spawn_failed", "internal"];
+        errors ["invalid_params", "conflict", "capacity", "unavailable", "machine_unknown", "spawn_failed", "following", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.takeover" => layout_takeover, LayoutTakeoverParams => LayoutResult,
         "Take a Space over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's Space fail with not_owner; its attach input is dropped). A Space whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
@@ -210,8 +214,8 @@ methods! { Ctx<'_>;
         errors ["denied", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
-        "Take panes, tabs or Spaces out of the layout and end their terminals (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed.",
-        errors ["invalid_params", "internal"];
+        "Take panes, tabs or Spaces out of the layout and end their terminals, or end terminals no pane shows (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed. With expected tab generations, a tab changed since fails the whole call (conflict).",
+        errors ["invalid_params", "conflict", "following", "internal"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown", "connection_closed"];

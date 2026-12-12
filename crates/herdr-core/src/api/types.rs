@@ -1028,4 +1028,11 @@ pub struct LayoutCloseParams {
     /// Spaces by id: every pane in them.
     #[serde(default)]
     pub spaces: Vec<String>,
+    /// Terminals no pane shows.
+    #[serde(default)]
+    pub terminals: Vec<crate::layout::model::Identity>,
+    /// Tabs as the caller saw them: if one has another generation now,
+    /// nothing closes (conflict).
+    #[serde(default)]
+    pub expected: Vec<crate::layout::edit::Expected>,
 }
