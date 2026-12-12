@@ -18,6 +18,8 @@ mod kept;
 pub mod keys;
 #[cfg(all(feature = "nearshell", not(feature = "managed")))]
 mod landing;
+#[cfg(feature = "nearshell")]
+pub mod layout;
 pub mod locale;
 pub mod machines;
 pub mod notes;

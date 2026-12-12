@@ -1,0 +1,7 @@
+//! Nearshell's layout: which terminals each Space and tab shows, how they
+//! are split, and who may type into them.
+pub mod edit;
+pub mod model;
+
+#[cfg(test)]
+mod tests;
