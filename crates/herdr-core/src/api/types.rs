@@ -493,7 +493,8 @@ pub struct SubscribeParams {
     #[serde(default)]
     pub docs: Vec<String>,
     /// Also hear `layout` events (with the layout's new version) when the
-    /// layout changes; after a `missed`, read `layout.get` again.
+    /// layout changes. They carry no `seq`: the version orders them. After a
+    /// `missed`, read `layout.get` again.
     #[cfg(feature = "nearshell")]
     #[arg(long)]
     #[serde(default)]

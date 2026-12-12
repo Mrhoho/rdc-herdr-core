@@ -122,7 +122,7 @@ mod reconciling {
         }
     }
     fn seen(identity: Identity, live: bool, parent: Option<&str>, cwd: Option<&str>) -> Seen {
-        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from) }
+        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from), pane: false }
     }
     fn world<'a>(terminals: Vec<Seen>, settled: &[&'a str], fresh: &'a [Identity]) -> World<'a> {
         World {
@@ -197,6 +197,9 @@ mod reconciling {
             &[],
             &[],
         );
+        let mut w = w;
+        // t6 was started for a pane of its own: that call places it.
+        w.terminals.push(Seen { pane: true, ..seen(id("hub", 6), true, Some("t1"), None) });
         // t5 is closing: never placed again.
         assert!(reconcile(&mut d, &[id("hub", 5)], &w, &mut ids()));
         let root = &d.spaces[0].tabs[0].root;

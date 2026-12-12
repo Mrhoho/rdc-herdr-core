@@ -355,14 +355,26 @@ fn leaves(n: &crate::layout::model::Node, whole: bool, ids: &[String], out: &mut
 
 /// Keeps the layout in step with the terminals and finishes closes, in the
 /// background: now, after terminals or machines change (a burst at once),
-/// and every 30 s.
+/// and every 30 s. Closes run as a task of their own, one pass at a time,
+/// so a slow machine never holds up the rest.
 pub(crate) fn start_upkeep(core: &Arc<Core>) {
     let core = core.clone();
     tokio::spawn(async move {
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
             reconcile(&core);
-            let call = Call { core: &core, conn: None, plain: None };
-            finish_closes(&call).await;
+            if !core.lock().layout.closing.is_empty() && !closing.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let (core, closing) = (core.clone(), closing.clone());
+                tokio::spawn(async move {
+                    let call = Call { core: &core, conn: None, plain: None };
+                    let passed = finish_closes(&call).await;
+                    closing.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // Closes that came during the pass go next.
+                    if core.lock().layout.closing.iter().any(|i| !passed.contains(i)) {
+                        core.layout_due.notify_one();
+                    }
+                });
+            }
             tokio::select! {
                 _ = core.layout_due.notified() => tokio::time::sleep(Duration::from_millis(100)).await,
                 _ = tokio::time::sleep(Duration::from_secs(30)) => {}
@@ -393,6 +405,7 @@ fn reconcile(core: &Core) {
                 .map(|f| f.cwd.clone())
                 .filter(|c| c.starts_with('/'))
                 .or_else(|| Some(t.cwd.clone())),
+            pane: t.labels.contains_key(PANE_LABEL),
         })
         .collect();
     for (machine, terminals) in &st.mirrors {
@@ -411,6 +424,7 @@ fn reconcile(core: &Core) {
                 live: t["state"] == "live",
                 parent: parent.map(|(_, a)| a.to_string()),
                 cwd: cwd.map(String::from),
+                pane: t["labels"][PANE_LABEL].is_string(),
             });
         }
     }
@@ -418,7 +432,7 @@ fn reconcile(core: &Core) {
     let shown: HashSet<&Identity> = seen.iter().map(|s| &s.identity).collect();
     st.layout_fresh.retain(|i, at| !shown.contains(i) && now.duration_since(*at) < FRESH);
     let views = crate::remote::views(st);
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::platform::home();
     let world = World {
         here: &core.info.id,
         home: &home,
@@ -451,24 +465,49 @@ fn new_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// One pass over the closing terminals: each ends and goes, or waits for
-/// a later pass when its core cannot be asked now. One whose address now
-/// names another terminal (or nothing) is done.
-async fn finish_closes(core: Ctx<'_>) {
-    let closing = core.lock().layout.closing.clone();
-    for identity in closing {
-        let here = identity.core_id == core.info.id;
-        if !here && !core.lock().machines.iter().any(|m| m.id == identity.core_id) {
-            done_closing(core, &identity); // The machine was forgotten.
+/// One pass over the closing terminals, this core's first: each ends and
+/// goes, or waits for a later pass when its core cannot be asked now (a
+/// machine not connected, or slow to answer). One whose address now names
+/// another terminal (or nothing) is done. Returns the ones it took.
+async fn finish_closes(core: Ctx<'_>) -> Vec<Identity> {
+    let mut closing = core.lock().layout.closing.clone();
+    closing.sort_by_key(|i| i.core_id != core.info.id);
+    for identity in &closing {
+        if identity.core_id == core.info.id {
+            if end(core, &identity.address, identity.created_ms).await {
+                done_closing(core, identity);
+            }
             continue;
         }
-        let address =
-            if here { identity.address.clone() } else { format!("{}/{}", identity.core_id, identity.address) };
-        if end(core, &address, identity.created_ms).await {
-            done_closing(core, &identity);
+        let connected = {
+            let st = core.lock();
+            if !st.machines.iter().any(|m| m.id == identity.core_id) {
+                None // Forgotten: nothing there to end.
+            } else {
+                Some(
+                    crate::remote::views(&st)
+                        .iter()
+                        .any(|v| v.machine.id == identity.core_id && v.state == "connected"),
+                )
+            }
+        };
+        let address = format!("{}/{}", identity.core_id, identity.address);
+        let done = match connected {
+            None => true,
+            Some(false) => false,
+            Some(true) => {
+                tokio::time::timeout(MACHINE_CALL, end(core, &address, identity.created_ms)).await.unwrap_or(false)
+            }
+        };
+        if done {
+            done_closing(core, identity);
         }
     }
+    closing
 }
+
+/// The longest one close on a machine may take before a later pass tries again.
+const MACHINE_CALL: Duration = Duration::from_secs(3);
 
 /// Ends and removes the terminal at `address` if it is the one created at
 /// `created_ms`. Whether it is gone (or another).

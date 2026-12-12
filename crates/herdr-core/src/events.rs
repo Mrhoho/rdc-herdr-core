@@ -97,8 +97,6 @@ pub(crate) enum Target<'a> {
     },
     /// A machine's view changed: for subscribers that hear of machines.
     Machine,
-    /// The layout changed: for subscribers that asked for it.
-    Layout,
 }
 
 fn record(t: &Terminal) -> Value {
@@ -210,8 +208,36 @@ impl Core {
     }
 
     /// The layout is now at `version`: to the subscribers that asked for it.
+    /// It takes no place in the event sequence (the version orders it), so
+    /// subscribers that did not ask still see every `seq`.
     pub fn layout_event(&self, st: &mut State, version: u64) {
-        self.deliver_event(st, json!({"type": "layout", "data": {"version": version}}), Target::Layout);
+        let line = notification("event", json!({"type": "layout", "data": {"version": version}}));
+        let mut subs = std::mem::take(&mut st.events.subs);
+        subs.retain(|sub| {
+            if !sub.filter.layout || sub.filter.here_only {
+                return true;
+            }
+            match &sub.sink {
+                Sink::Framed { conn, channel } => {
+                    conn.with(|out| {
+                        if !out.data_lines(*channel, line.as_bytes()) {
+                            out.data(*channel, notification("missed", self.snapshot(st, &sub.filter)).as_bytes());
+                        }
+                    });
+                    true
+                }
+                Sink::Plain { tx, behind } => match tx.try_send(line.clone()) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        behind.store(true, Ordering::SeqCst);
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                },
+                Sink::Waiter(_) => true,
+            }
+        });
+        st.events.subs = subs;
     }
 
     /// Documents concern the subscribers that named them, every subscriber while
@@ -246,7 +272,6 @@ impl Core {
                 ),
                 Target::Doc { name } => (sub.filter.wants_doc(name), false, None),
                 Target::Machine => (sub.filter.hears_machines() && !matches!(sub.sink, Sink::Waiter(_)), false, None),
-                Target::Layout => (sub.filter.layout && !sub.filter.here_only, false, None),
             };
             if !now && !before {
                 return true;

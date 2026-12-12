@@ -1,19 +1,68 @@
-#![cfg(all(unix, feature = "managed-test"))]
+#![cfg(all(unix, feature = "nearshell"))]
 
+#[cfg(not(feature = "managed"))]
+mod common;
+#[cfg(feature = "managed-test")]
 #[path = "common/guardian.rs"]
 mod guardian;
+#[cfg(feature = "managed-test")]
 #[path = "common/managed.rs"]
 mod scratch;
 
-use scratch::{Scratch, value};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+/// A scratch core: the App-owned one on macOS, the remote build on Linux.
+#[cfg(feature = "managed-test")]
+struct Core(scratch::Scratch);
+
+#[cfg(feature = "managed-test")]
+impl Core {
+    fn start() -> Core {
+        let s = scratch::Scratch::new();
+        s.config(&format!("socket = '{}'", s.socket().display()));
+        s.start();
+        Core(s)
+    }
+    fn socket(&self) -> PathBuf {
+        self.0.socket()
+    }
+    fn cli(&self, args: &[&str]) -> Value {
+        scratch::value(self.0.cmd().args(args).output().unwrap())
+    }
+    fn restart(&self) {
+        scratch::value(self.0.owner_cmd().args(["server", "restart"]).output().unwrap());
+    }
+}
+
+#[cfg(not(feature = "managed"))]
+struct Core(common::Session);
+
+#[cfg(not(feature = "managed"))]
+impl Core {
+    fn start() -> Core {
+        let s = common::Session::new();
+        s.json(&["server", "status"]);
+        Core(s)
+    }
+    fn socket(&self) -> PathBuf {
+        self.0.socket()
+    }
+    fn cli(&self, args: &[&str]) -> Value {
+        self.0.json(args)
+    }
+    fn restart(&self) {
+        self.0.hc(&["server", "restart"]);
+        self.0.json(&["server", "status"]);
+    }
+}
 
 /// One plain connection: calls answered in order, then events after a subscribe.
 struct Conn(BufReader<std::os::unix::net::UnixStream>);
 
 impl Conn {
-    fn new(s: &Scratch) -> Conn {
+    fn new(s: &Core) -> Conn {
         Conn(BufReader::new(std::os::unix::net::UnixStream::connect(s.socket()).unwrap()))
     }
     fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
@@ -41,13 +90,6 @@ impl Conn {
     }
 }
 
-fn started() -> Scratch {
-    let s = Scratch::new();
-    s.config(&format!("socket = '{}'", s.socket().display()));
-    s.start();
-    s
-}
-
 const SPACE: &str = "00000000-0000-4000-8000-000000000001";
 const TAB: &str = "00000000-0000-4000-8000-000000000002";
 const PANE: &str = "00000000-0000-4000-8000-000000000003";
@@ -58,8 +100,8 @@ fn new_space(identity: &Value) -> Value {
 
 #[test]
 fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
-    let s = started();
-    value(s.cmd().args(["run", "--bg", "sleep", "100"]).output().unwrap());
+    let s = Core::start();
+    s.cli(&["run", "--bg", "sleep", "100"]);
     let mut c = Conn::new(&s);
     let empty = c.call(1, "layout.get", json!({}))["result"].clone();
     assert_eq!((empty["version"].clone(), empty["spaces"].clone()), (json!(0), json!([])));
@@ -68,7 +110,7 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
     let mut layout = Conn::new(&s);
     layout.call(1, "events.subscribe", json!({"layout": true}));
     let mut all = Conn::new(&s);
-    all.call(1, "events.subscribe", json!({}));
+    let seq = all.call(1, "events.subscribe", json!({}))["result"]["seq"].as_u64().unwrap();
 
     // Lower-case ids are the same ids: they are stored as the app writes them.
     let mut edit = new_space(&identity);
@@ -94,20 +136,22 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
         json!({"operation": {"renameTab": {"tab": "t1", "name": "x"}}, "expected": [{"id": "t1", "generation": 1}]});
     assert_eq!(c.call(5, "layout.apply", json!({"edits": [bad]}))["error"]["data"]["kind"], "invalid_params");
 
-    // Subscribers that did not ask for the layout never hear of it.
+    // Subscribers that did not ask for the layout never hear of it, and its
+    // changes take no place in their sequence.
+    assert!(event["params"].get("seq").is_none());
     c.call(6, "doc.set", json!({"name": "marker", "value": 1, "version": 0}));
-    let first = all.event(|m| ["layout", "doc"].contains(&m["params"]["type"].as_str().unwrap_or("")));
-    assert_eq!(first["params"]["type"], "doc");
+    let first = all.event(|_| true);
+    assert_eq!((first["params"]["type"].clone(), first["params"]["seq"].clone()), (json!("doc"), json!(seq + 1)));
 
-    value(s.owner_cmd().args(["server", "restart"]).output().unwrap());
+    s.restart();
     let after = Conn::new(&s).call(7, "layout.get", json!({}))["result"].clone();
     assert_eq!((after["version"].clone(), after["spaces"].clone()), (json!(1), placed["spaces"].clone()));
 }
 
 #[test]
 fn the_layout_follows_the_app_document_until_it_is_edited_here() {
-    let s = started();
-    let core = value(s.cmd().args(["server", "status"]).output().unwrap())["core"]["id"].as_str().unwrap().to_string();
+    let s = Core::start();
+    let core = s.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
     let mut c = Conn::new(&s);
     let leaf = |n: u32| json!({"coreID": core, "address": format!("t{n}"), "createdMs": n});
     let app = |name: &str, core: &str| {
@@ -147,7 +191,7 @@ fn live(c: &mut Conn) -> Vec<Value> {
 
 #[test]
 fn creating_and_closing_panes_starts_and_ends_their_terminals() {
-    let s = started();
+    let s = Core::start();
     let mut c = Conn::new(&s);
     let sleep = json!({"argv": ["sleep", "100"]});
     let edit =
@@ -218,7 +262,7 @@ fn until(c: &mut Conn, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
 
 #[test]
 fn panes_follow_their_terminals() {
-    let s = started();
+    let s = Core::start();
     let mut c = Conn::new(&s);
     let edit =
         json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});

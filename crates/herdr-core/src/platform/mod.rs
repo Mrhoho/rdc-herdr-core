@@ -394,6 +394,11 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
 }
 
 /// 32 random hex digits (ids, socket and folder names).
+/// The user's home folder (HOME; USERPROFILE on Windows), empty if unset.
+pub fn home() -> String {
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()
+}
+
 pub fn random_hex() -> String {
     let mut bytes = [0u8; 16];
     random_bytes(&mut bytes);

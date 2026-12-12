@@ -13,6 +13,8 @@ pub struct Seen {
     pub parent: Option<String>,
     /// Where it works now (absolute), if known.
     pub cwd: Option<String>,
+    /// Started for a pane (`layout.create`): placed by that call, never as a helper.
+    pub pane: bool,
 }
 
 /// Every terminal known here, and what is known of the machines.
@@ -108,7 +110,7 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
     order.sort_by_key(|s| (s.identity.core_id != world.here, key(&s.identity)));
     for seen in order {
         let placed: HashSet<Identity> = doc.identities().into_iter().cloned().collect();
-        if placed.contains(&seen.identity) || closing.contains(&seen.identity) {
+        if seen.pane || placed.contains(&seen.identity) || closing.contains(&seen.identity) {
             continue;
         }
         let mut visited = HashSet::new();
