@@ -17,7 +17,7 @@ pub const COLORS: usize = 6;
 /// A terminal as the layout names it: the core that runs it (this core's
 /// id, or a machine's) and that core's `tN` address, plus its creation time
 /// so a reused address is never mistaken for the old terminal.
-#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Default)]
 pub struct Identity {
     #[serde(rename = "coreID")]
     pub core_id: String,

@@ -44,6 +44,9 @@ pub struct Core {
     dirty: std::sync::atomic::AtomicBool,
     save_due: Notify,
     pub(crate) image_due: Notify,
+    /// The layout has closes to finish or terminals to check.
+    #[cfg(feature = "nearshell")]
+    pub(crate) layout_due: Notify,
     registry_writer: RegistryWriter,
 }
 
@@ -53,6 +56,9 @@ pub struct State {
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     #[cfg(feature = "nearshell")]
     pub layout: crate::layout::store::Layout,
+    /// New panes whose terminal is starting, by pane id.
+    #[cfg(feature = "nearshell")]
+    pub layout_creating: HashSet<String>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
@@ -218,6 +224,8 @@ impl Core {
             dirty: Default::default(),
             save_due: Notify::new(),
             image_due: Notify::new(),
+            #[cfg(feature = "nearshell")]
+            layout_due: Notify::new(),
         });
         core.attach_all()?;
         Ok(core)

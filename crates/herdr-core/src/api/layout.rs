@@ -62,15 +62,21 @@ fn refused(e: FollowError) {
     let _ = writeln!(io::stderr(), "core: layout not taken from the app's document: {why}");
 }
 
-/// Writes `next` and makes it the layout, or leaves everything as it was.
+/// Writes `next` as a new version of the layout, or leaves everything as it was.
 fn save(core: &Core, st: &mut State, mut next: Layout) -> Result<(), RpcError> {
     next.version = st.layout.version.checked_add(1).ok_or_else(|| RpcError::internal("layout version exhausted"))?;
+    write(core, st, next)?;
+    let version = st.layout.version;
+    core.layout_event(st, version);
+    Ok(())
+}
+
+/// Writes `next` and makes it the layout, as it is (no new version).
+fn write(core: &Core, st: &mut State, next: Layout) -> Result<(), RpcError> {
     let bytes = serde_json::to_vec(&next).expect("layout serializes");
     write_atomic(&core.paths.state.join(FILE), &bytes)
         .map_err(|e| RpcError::internal(format!("cannot save the layout: {}", e.kind())))?;
     st.layout = next;
-    let version = st.layout.version;
-    core.layout_event(st, version);
     Ok(())
 }
 
@@ -160,4 +166,271 @@ fn done(doc: &Document, edit: &Edit) -> bool {
         .iter()
         .flat_map(|s| &s.tabs)
         .any(|t| t.root.node(pane).is_some_and(|n| n.terminal.as_ref() == Some(identity)))
+}
+
+/// The label that ties a terminal to the pane it was started for.
+const PANE_LABEL: &str = "nearshell.pane";
+
+pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Result<LayoutResult, RpcError> {
+    let LayoutCreateParams { mut edit, mut run } = p;
+    edit.fix_ids().map_err(|_| RpcError::invalid_params("ids are UUIDs"))?;
+    let Some((pane, _)) = edit.created() else {
+        return Err(RpcError::invalid_params("create takes a newSpace, newTab or split edit"));
+    };
+    let pane = pane.to_string();
+    let target = target(core, run.on.as_deref())?;
+    let found = {
+        let mut st = core.lock();
+        if shows(&st.layout.doc, &pane) {
+            return Ok(result(core, &st));
+        }
+        // Where it goes must still be there before anything starts.
+        let probe = Identity { core_id: target.clone(), address: "t1".into(), created_ms: u64::MAX };
+        let mut trial = edit.clone();
+        *trial.created().expect("a creation").1 = probe.clone();
+        let mut doc = st.layout.doc.clone();
+        match trial.apply(&mut doc, &mut vec![Unplaced { identity: probe, effect: None }]) {
+            Ok(Ok(())) => Layout::fits(&doc).map_err(|e| refusal(0, e))?,
+            Ok(Err(Conflict)) => return Err(conflict("the edit does not match the layout now")),
+            Err(e) => return Err(refusal(0, e)),
+        }
+        let found = labelled(core, &st, &target, &pane)?;
+        if !st.layout_creating.insert(pane.clone()) {
+            return Err(conflict("another call is creating this pane"));
+        }
+        found
+    };
+    let _creating = Creating(core, pane.clone());
+    let identity = match found {
+        Some(identity) => identity,
+        None => {
+            run.wait = false;
+            run.on = (target != core.info.id).then(|| target.clone());
+            run.labels.push(Label(PANE_LABEL.into(), pane.clone()));
+            if run.parent.is_none() {
+                run.no_parent = true;
+            }
+            let reply = start(core, run).await?;
+            let address = reply["address"].as_str().and_then(|a| a.rsplit('/').next()).unwrap_or_default();
+            let created_ms = reply["created_ms"].as_u64().unwrap_or_default();
+            Identity { core_id: target, address: address.into(), created_ms }
+        }
+    };
+    let mut st = core.lock();
+    *edit.created().expect("a creation").1 = identity.clone();
+    let mut doc = st.layout.doc.clone();
+    let mut pool = unplaced(core, &st);
+    if !pool.iter().any(|u| u.identity == identity) {
+        pool.push(Unplaced { identity, effect: None });
+    }
+    match edit.apply(&mut doc, &mut pool) {
+        Ok(Ok(())) => {
+            Layout::fits(&doc).map_err(|e| refusal(0, e))?;
+            let next = Layout { doc, owned: true, ..st.layout.clone() };
+            save(core, &mut st, next)?;
+            Ok(result(core, &st))
+        }
+        Ok(Err(Conflict)) => Err(conflict("the layout changed while the terminal started; it is unplaced")),
+        Err(e) => Err(refusal(0, e)),
+    }
+}
+
+fn conflict(message: &str) -> RpcError {
+    RpcError::new("conflict", message, "read layout.get and retry")
+}
+
+/// A pane id taken for a starting terminal until the call ends, however it ends.
+struct Creating<'a>(&'a Core, String);
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.0.lock().layout_creating.remove(&self.1);
+    }
+}
+
+/// The core a run goes to: this one, or a machine by id.
+fn target(core: &Core, on: Option<&str>) -> Result<String, RpcError> {
+    let Some(on) = on.filter(|on| *on != core.info.id && *on != core.info.name) else {
+        return Ok(core.info.id.clone());
+    };
+    let st = core.lock();
+    let machine = st.machines.iter().find(|m| m.id == on || m.name == on);
+    machine.map(|m| m.id.clone()).ok_or_else(|| crate::machines::unknown(&st.machines, on))
+}
+
+fn shows(doc: &Document, pane: &str) -> bool {
+    doc.spaces.iter().flat_map(|s| &s.tabs).any(|t| t.root.node(pane).is_some())
+}
+
+/// The live terminal on `target` already started for `pane`, if any. A
+/// machine whose terminals are not all known here cannot say.
+fn labelled(core: &Core, st: &State, target: &str, pane: &str) -> Result<Option<Identity>, RpcError> {
+    let mut found: Vec<Identity> = if target == core.info.id {
+        st.reg
+            .terminals
+            .values()
+            .filter(|t| t.is_live() && t.labels.get(PANE_LABEL).is_some_and(|p| p == pane))
+            .map(|t| Identity { core_id: target.into(), address: t.address.clone(), created_ms: t.created_ms })
+            .collect()
+    } else {
+        if !crate::remote::views(st).iter().any(|v| v.machine.id == target && v.synced) {
+            return Err(RpcError::new(
+                "unavailable",
+                "that machine's terminals are not known here now",
+                "try again once it is connected",
+            ));
+        }
+        let records = st.mirrors.get(target).into_iter().flat_map(|m| m.values());
+        records
+            .filter(|t| t["state"] == "live" && t["labels"][PANE_LABEL] == pane)
+            .filter_map(|t| {
+                Some(Identity {
+                    core_id: target.into(),
+                    address: t["address"].as_str()?.rsplit('/').next()?.into(),
+                    created_ms: t["created_ms"].as_u64()?,
+                })
+            })
+            .collect()
+    };
+    match found.len() {
+        0 | 1 => Ok(found.pop()),
+        _ => Err(RpcError::internal("several terminals were started for this pane")),
+    }
+}
+
+/// Runs a terminal here or on its machine.
+async fn start(core: Ctx<'_>, run: RunParams) -> Result<serde_json::Value, RpcError> {
+    let params = serde_json::to_value(&run).map_err(|e| RpcError::internal(e.to_string()))?;
+    match crate::remote::route(core, "terminal.run", &params)? {
+        Some((to, params)) => crate::remote::forward_to(core, &to, "terminal.run", params).await,
+        None => Ok(serde_json::to_value(super::terminal_run(core, run).await?).expect("result serializes")),
+    }
+}
+
+pub(super) async fn layout_close(core: Ctx<'_>, p: LayoutCloseParams) -> Result<LayoutResult, RpcError> {
+    let mut ids = [p.panes, p.tabs, p.spaces].concat();
+    if ids.len() > 256 {
+        return Err(RpcError::invalid_params("close at most 256 things at once"));
+    }
+    ids.iter_mut()
+        .try_for_each(|id| crate::layout::model::fix_id(id))
+        .map_err(|_| RpcError::invalid_params("ids are UUIDs"))?;
+    let mut st = core.lock();
+    let gone: Vec<Identity> = st
+        .layout
+        .doc
+        .spaces
+        .iter()
+        .flat_map(|s| s.tabs.iter().map(move |t| (s, t)))
+        .flat_map(|(s, t)| {
+            let whole = ids.contains(&s.id) || ids.contains(&t.id);
+            let mut picked = vec![];
+            leaves(&t.root, whole, &ids, &mut picked);
+            picked
+        })
+        .collect();
+    if !gone.is_empty() {
+        let mut next = st.layout.clone();
+        next.doc.close(&gone.iter().collect()).map_err(|e| refusal(0, e))?;
+        next.closing.extend(gone);
+        next.owned = true;
+        save(core, &mut st, next)?;
+        core.layout_due.notify_one();
+    }
+    Ok(result(core, &st))
+}
+
+/// The terminals of a tab's panes named in `ids` (every one when `whole`).
+fn leaves(n: &crate::layout::model::Node, whole: bool, ids: &[String], out: &mut Vec<Identity>) {
+    match &n.terminal {
+        Some(t) if whole || ids.contains(&n.id) => out.push(t.clone()),
+        Some(_) => {}
+        None => n.children.iter().for_each(|c| leaves(c, whole, ids, out)),
+    }
+}
+
+/// Finishes closes in the background: now, when asked, when a machine's
+/// terminals are known again, and every 30 s.
+pub(crate) fn start_closing(core: &Arc<Core>) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        loop {
+            let call = Call { core: &core, conn: None, plain: None };
+            finish_closes(&call).await;
+            tokio::select! {
+                _ = core.layout_due.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+        }
+    });
+}
+
+/// One pass over the closing terminals: each ends and goes, or waits for
+/// a later pass when its core cannot be asked now. One whose address now
+/// names another terminal (or nothing) is done.
+async fn finish_closes(core: Ctx<'_>) {
+    let closing = core.lock().layout.closing.clone();
+    for identity in closing {
+        let here = identity.core_id == core.info.id;
+        if !here && !core.lock().machines.iter().any(|m| m.id == identity.core_id) {
+            done_closing(core, &identity); // The machine was forgotten.
+            continue;
+        }
+        let address =
+            if here { identity.address.clone() } else { format!("{}/{}", identity.core_id, identity.address) };
+        if end(core, &address, identity.created_ms).await {
+            done_closing(core, &identity);
+        }
+    }
+}
+
+/// Ends and removes the terminal at `address` if it is the one created at
+/// `created_ms`. Whether it is gone (or another).
+async fn end(core: Ctx<'_>, address: &str, created_ms: u64) -> bool {
+    let params = json!({"terminal": address});
+    let record = match terminal(core, "terminal.get", params.clone()).await {
+        Ok(record) => record,
+        Err(e) => return e.kind == "not_found",
+    };
+    if record["created_ms"].as_u64() != Some(created_ms) {
+        return true;
+    }
+    if record["state"] == "live" {
+        match terminal(core, "terminal.kill", params.clone()).await {
+            Ok(r) if r["state"] == "finished" => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind == "not_found",
+        }
+    }
+    match terminal(core, "terminal.rm", params).await {
+        Ok(_) => true,
+        Err(e) => e.kind == "not_found",
+    }
+}
+
+/// A terminal call, here or routed to its machine.
+async fn terminal(core: Ctx<'_>, method: &str, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    if let Some((to, params)) = crate::remote::route(core, method, &params)? {
+        return crate::remote::forward_to(core, &to, method, params).await;
+    }
+    let p: TerminalParams = serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let value = match method {
+        "terminal.get" => serde_json::to_value(super::terminal_get(core, p).await?),
+        "terminal.kill" => serde_json::to_value(super::terminal_kill(core, p).await?),
+        _ => serde_json::to_value(super::terminal_rm(core, p).await?),
+    };
+    Ok(value.expect("result serializes"))
+}
+
+fn done_closing(core: &Core, identity: &Identity) {
+    let mut st = core.lock();
+    if !st.layout.closing.contains(identity) {
+        return;
+    }
+    let mut next = st.layout.clone();
+    next.closing.retain(|i| i != identity);
+    // Not shown in the layout: no new version.
+    if write(core, &mut st, next).is_err() {
+        let _ = writeln!(io::stderr(), "core: cannot save the layout");
+    }
 }

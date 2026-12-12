@@ -135,3 +135,71 @@ fn the_layout_follows_the_app_document_until_it_is_edited_here() {
         (json!("two"), json!("here"))
     );
 }
+
+const SPLIT: &str = "00000000-0000-4000-8000-000000000004";
+const BRANCH: &str = "00000000-0000-4000-8000-000000000005";
+const TAB2: &str = "00000000-0000-4000-8000-000000000006";
+const PANE3: &str = "00000000-0000-4000-8000-000000000007";
+
+fn live(c: &mut Conn) -> Vec<Value> {
+    c.call(90, "terminal.list", json!({}))["result"]["terminals"].as_array().unwrap().clone()
+}
+
+#[test]
+fn creating_and_closing_panes_starts_and_ends_their_terminals() {
+    let s = started();
+    let mut c = Conn::new(&s);
+    let sleep = json!({"argv": ["sleep", "100"]});
+    let edit =
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let made = c.call(1, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
+    assert_eq!(made["spaces"][0]["tabs"][0]["root"]["terminal"]["address"], "t1");
+    assert_eq!(live(&mut c)[0]["labels"]["nearshell.pane"], PANE);
+    // A retry finds its pane: nothing more starts.
+    assert_eq!(c.call(2, "layout.create", json!({"edit": edit, "run": sleep}))["result"]["version"], made["version"]);
+    assert_eq!(live(&mut c).len(), 1);
+
+    let split = |generation: u64| {
+        json!({"operation": {"split": {"tab": TAB, "pane": PANE, "newPane": SPLIT, "axis": "horizontal", "branch": BRANCH}},
+            "expected": [{"id": TAB, "generation": generation}]})
+    };
+    // A stale edit starts nothing.
+    assert_eq!(
+        c.call(3, "layout.create", json!({"edit": split(7), "run": sleep}))["error"]["data"]["kind"],
+        "conflict"
+    );
+    assert_eq!(live(&mut c).len(), 1);
+    let root =
+        c.call(4, "layout.create", json!({"edit": split(1), "run": sleep}))["result"]["spaces"][0]["tabs"][0]["root"]
+            .clone();
+    assert_eq!(root["children"][1]["terminal"]["address"], "t2");
+
+    // A terminal already started for a pane (its reply lost) is the one placed.
+    c.call(5, "terminal.run", json!({"argv": ["sleep", "100"], "labels": {"nearshell.pane": PANE3}}));
+    let tab = json!({"operation": {"newTab": {"space": SPACE, "tab": TAB2, "name": "", "pane": PANE3}}});
+    let placed = c.call(6, "layout.create", json!({"edit": tab, "run": sleep}))["result"].clone();
+    assert_eq!(placed["spaces"][0]["tabs"][1]["root"]["terminal"]["address"], "t3");
+    assert_eq!(live(&mut c).len(), 3);
+
+    // Closing a pane ends its terminal; ids already gone, or not of a pane, close nothing more.
+    let closed =
+        c.call(7, "layout.close", json!({"panes": [SPLIT, "00000000-0000-4000-8000-0000000000ff", BRANCH]}))["result"]
+            .clone();
+    assert_eq!(closed["spaces"][0]["tabs"][0]["root"]["id"], PANE);
+    let gone = |c: &mut Conn, t: &str| {
+        c.call(8, "terminal.get", json!({"terminal": t}))["error"]["data"]["kind"] == "not_found"
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !gone(&mut c, "t2") {
+        assert!(std::time::Instant::now() < deadline, "t2 never went");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let again = c.call(9, "layout.close", json!({"panes": [SPLIT]}))["result"].clone();
+    assert_eq!(again["version"], closed["version"]);
+    // A whole Space goes with its terminals.
+    assert_eq!(c.call(10, "layout.close", json!({"spaces": [SPACE]}))["result"]["spaces"], json!([]));
+    while !(gone(&mut c, "t1") && gone(&mut c, "t3")) {
+        assert!(std::time::Instant::now() < deadline, "t1 and t3 never went");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

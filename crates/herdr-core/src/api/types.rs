@@ -945,3 +945,29 @@ pub struct LayoutApplyParams {
     /// its terminal counts as done.
     pub edits: Vec<crate::layout::edit::Edit>,
 }
+
+#[cfg(feature = "nearshell")]
+#[derive(Deserialize, JsonSchema)]
+pub struct LayoutCreateParams {
+    /// A newSpace, newTab or split edit. Its identity is the terminal this
+    /// call starts; any given is ignored.
+    pub edit: crate::layout::edit::Edit,
+    /// The terminal to start, as `terminal.run` takes it (`on`: another
+    /// machine). It gets the label `nearshell.pane` = the new pane's id, so a
+    /// retry finds it instead of starting another.
+    pub run: RunParams,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Deserialize, JsonSchema)]
+pub struct LayoutCloseParams {
+    /// Panes by id.
+    #[serde(default)]
+    pub panes: Vec<String>,
+    /// Tabs by id: every pane in them.
+    #[serde(default)]
+    pub tabs: Vec<String>,
+    /// Spaces by id: every pane in them.
+    #[serde(default)]
+    pub spaces: Vec<String>,
+}

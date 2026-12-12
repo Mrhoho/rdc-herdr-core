@@ -17,6 +17,8 @@ pub enum Operation {
         #[serde(rename = "tabName")]
         tab_name: String,
         pane: String,
+        /// The terminal it shows (`layout.create` fills it in).
+        #[serde(default)]
         identity: Identity,
     },
     NewTab {
@@ -24,6 +26,7 @@ pub enum Operation {
         tab: String,
         name: String,
         pane: String,
+        #[serde(default)]
         identity: Identity,
     },
     Split {
@@ -31,6 +34,7 @@ pub enum Operation {
         pane: String,
         #[serde(rename = "newPane")]
         new_pane: String,
+        #[serde(default)]
         identity: Identity,
         axis: Axis,
         branch: String,
@@ -140,6 +144,17 @@ impl Edit {
         }
     }
 
+    /// A creation: its new pane and the terminal it shows.
+    pub fn created(&mut self) -> Option<(&str, &mut Identity)> {
+        match &mut self.operation {
+            Operation::NewSpace { pane, identity, .. } | Operation::NewTab { pane, identity, .. } => {
+                Some((pane, identity))
+            }
+            Operation::Split { new_pane, identity, .. } => Some((new_pane, identity)),
+            _ => None,
+        }
+    }
+
     /// Checks every id the edit names and writes it upper case.
     pub fn fix_ids(&mut self) -> Result<(), Error> {
         use Operation::*;
@@ -194,6 +209,9 @@ impl Edit {
             return Err(Error::Invalid);
         }
         match &self.operation {
+            NewSpace { identity, .. } | NewTab { identity, .. } | Split { identity, .. } if !identity.well_formed() => {
+                return Err(Error::Invalid);
+            }
             ReorderSpace { space, before, order, .. } => {
                 let unique: HashSet<&String> = order.iter().collect();
                 if order.len() > SPACES_MAX

@@ -65,6 +65,9 @@ pub(super) fn mirror_replace(core: &Core, m: &Machine, line: &Line, terminals: V
     }
     line.synced.store(true, Ordering::Relaxed);
     tell(core, &mut st);
+    // Closes waiting for this machine can finish now.
+    #[cfg(feature = "nearshell")]
+    core.layout_due.notify_one();
 }
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {

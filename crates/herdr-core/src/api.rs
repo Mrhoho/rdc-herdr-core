@@ -182,6 +182,14 @@ methods! { Ctx<'_>;
     "layout.apply" => layout_apply, LayoutApplyParams => LayoutResult,
         "Change the layout: every edit names the tabs it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller.",
         errors ["invalid_params", "conflict", "capacity", "internal"];
+    #[cfg(feature = "nearshell")]
+    "layout.create" => layout_create, LayoutCreateParams => LayoutResult,
+        "Start a terminal (here or on a machine) and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
+        errors ["invalid_params", "conflict", "capacity", "unavailable", "machine_unknown", "spawn_failed", "internal"];
+    #[cfg(feature = "nearshell")]
+    "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
+        "Take panes, tabs or Spaces out of the layout and end their terminals (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed.",
+        errors ["invalid_params", "internal"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown", "connection_closed"];
