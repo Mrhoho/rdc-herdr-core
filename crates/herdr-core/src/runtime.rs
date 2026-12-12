@@ -66,10 +66,10 @@ pub struct State {
     /// Who may type into each Space.
     #[cfg(feature = "nearshell")]
     pub owners: crate::layout::owners::Owners,
-    /// Sizes a relayed viewer asked for while its Space was another's, by
-    /// stream: sent there once it may type.
+    /// What relayed viewers asked for while their Space was another's, by
+    /// stream: sent there once they may type.
     #[cfg(feature = "nearshell")]
-    pub relay_wanted: HashMap<(usize, u32), (u16, u16)>,
+    pub relay_held: HashMap<(usize, u32), crate::remote::Held>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.

@@ -31,10 +31,10 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
         return Err(too_late());
     }
     let mut st = call.lock();
-    let seat = st.owners.seat(&p.device, std::time::Instant::now());
+    let seat = st.owners.seat(&p.device, crate::platform::clock_ms());
     let declaration = Declaration { device: p.device.clone(), role: p.role.clone(), seat };
     if plain.declared.set(declaration).is_err() {
-        st.owners.leave(seat, std::time::Instant::now());
+        st.owners.leave(seat, crate::platform::clock_ms());
         return Err(too_late());
     }
     drop(st);
@@ -50,7 +50,7 @@ pub(crate) struct Seated<'a>(pub &'a Arc<Core>, pub &'a Plain);
 impl Drop for Seated<'_> {
     fn drop(&mut self) {
         if let Some(d) = self.1.declared.get() {
-            self.0.lock().owners.leave(d.seat, std::time::Instant::now());
+            self.0.lock().owners.leave(d.seat, crate::platform::clock_ms());
             self.0.layout_due.notify_one();
         }
     }

@@ -274,7 +274,14 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    // A connection acting for a device is not another core.
+    #[cfg(feature = "nearshell")]
+    let declared = plain.declared.get().is_some();
+    #[cfg(not(feature = "nearshell"))]
+    let declared = false;
+    if !declared {
+        crate::remote::peer_joined(&core, &conn, &hello["params"]);
+    }
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {

@@ -272,9 +272,11 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 ### 归属
 
 - 每个 Space 默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建 Space 时归它；本机用户的连接接管则归还本机。归属只在内存里，core 重启后全部归本机。归属变化时布局版本加一并发 `layout` 事件。
-- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；声明的连接起始为前台，接管时调用方的连接记为前台。
-- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 与 FACTS 照常。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时立即生效，无需重新 attach。机器上的终端由 hub 在转发前检查，非归属方以终端当前尺寸 attach。不在任何 Space 的终端谁都可以输入。
-- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`；本机调用（含 `nhc send` 与程序之间的调用）不检查。
+- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台。
+- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了 Space）立即生效，无需重新 attach。不在任何 Space 的终端谁都可以输入。
+- 机器上的终端由 hub 检查：机器那边的 core 不知道归属，所以 hub 让非归属方的流在那边始终是终端当前的尺寸（attach 时、归属或布局变化时、终端尺寸变化时同步），它自己的尺寸与显示参数（FACTS）留在 hub，等它可以输入时再发过去；这样归属方的观看者离开后，终端也不会换成别人的尺寸。
+- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；目标按机器的规则解析（地址，否则同名的活终端，否则最近的同名终端），hub 还不知道的名字对声明的连接返回 `unavailable`，attach 同样。本机调用（含 `nhc send` 与程序之间的调用）不检查。
+- 声明了设备的连接在 `hello` 里带的 core 身份不算另一台 core 接入（不建 peer 线路）。
 
 ### CLI
 

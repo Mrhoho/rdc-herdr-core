@@ -154,6 +154,11 @@ pub(super) fn mirror_event(core: &Core, m: &Machine, p: Value) {
         }
     };
     core.deliver(&mut st, kind, address, data, &record, was.as_ref());
+    // Viewers there that may not type follow its size.
+    #[cfg(feature = "nearshell")]
+    if kind == "size" {
+        crate::remote::sync_relayed(&mut st, Some((&m.id, address.rsplit('/').next().unwrap_or_default())));
+    }
 }
 
 /// A machine's answer to `terminal.list`, kept to its own terminals as its mirror is.

@@ -1,12 +1,12 @@
 //! Who may type into each Space: this machine's own user unless a device
 //! took it over. Kept in memory only: a core starts with every Space its
-//! user's, and a device takes one over again by hand.
+//! user's, and a device takes one over again by hand. Times are
+//! milliseconds on a clock that counts sleep (`platform::clock_ms`).
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
 
-/// How long a device that took a Space over may be away before the Space
-/// goes back to this machine's user.
-pub const AWAY: Duration = Duration::from_secs(30 * 60);
+/// How long (ms) a device that took a Space over may be away before the
+/// Space goes back to this machine's user.
+pub const AWAY: u64 = 30 * 60 * 1000;
 
 #[derive(Default, Debug)]
 pub struct Owners {
@@ -21,7 +21,7 @@ pub struct Owners {
 struct Owner {
     device: String,
     /// When it was last seen leaving: none of its connections in front.
-    left_at: Option<Instant>,
+    left_at: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -47,7 +47,7 @@ impl Owners {
     }
 
     /// A connection declared `device`; it starts in front.
-    pub fn seat(&mut self, device: &str, now: Instant) -> u64 {
+    pub fn seat(&mut self, device: &str, now: u64) -> u64 {
         self.next_seat += 1;
         self.seats.insert(self.next_seat, Seat { device: device.into(), foreground: true });
         self.settle(now);
@@ -55,7 +55,7 @@ impl Owners {
     }
 
     /// The connection went to the background or came back.
-    pub fn presence(&mut self, seat: u64, foreground: bool, now: Instant) {
+    pub fn presence(&mut self, seat: u64, foreground: bool, now: u64) {
         if let Some(s) = self.seats.get_mut(&seat) {
             s.foreground = foreground;
         }
@@ -63,13 +63,13 @@ impl Owners {
     }
 
     /// The connection is gone.
-    pub fn leave(&mut self, seat: u64, now: Instant) {
+    pub fn leave(&mut self, seat: u64, now: u64) {
         self.seats.remove(&seat);
         self.settle(now);
     }
 
     /// `space` becomes `device`'s (None: this machine's user's). Whether its owner changed.
-    pub fn take(&mut self, space: &str, device: Option<&str>, now: Instant) -> bool {
+    pub fn take(&mut self, space: &str, device: Option<&str>, now: u64) -> bool {
         let before = self.owner(space).map(String::from);
         match device {
             None => {
@@ -101,20 +101,20 @@ impl Owners {
 
     /// Spaces whose device has been away for `AWAY` go back to this
     /// machine's user. Whether any did.
-    pub fn expire(&mut self, now: Instant) -> bool {
+    pub fn expire(&mut self, now: u64) -> bool {
         let before = self.spaces.len();
         self.spaces.retain(|_, o| o.left_at.is_none_or(|at| now < at + AWAY));
         self.spaces.len() != before
     }
 
     /// When the next Space goes back, if a device is away.
-    pub fn next_expiry(&self) -> Option<Instant> {
+    pub fn next_expiry(&self) -> Option<u64> {
         self.spaces.values().filter_map(|o| o.left_at).min().map(|at| at + AWAY)
     }
 
     /// An owner is away from the first moment none of its connections is in
     /// front; coming back to the front ends that.
-    fn settle(&mut self, now: Instant) {
+    fn settle(&mut self, now: u64) {
         let Owners { spaces, seats, .. } = self;
         for o in spaces.values_mut() {
             if seats.values().any(|s| s.foreground && s.device == o.device) {
@@ -132,8 +132,8 @@ mod tests {
 
     #[test]
     fn a_space_goes_back_once_its_device_has_been_away_long_enough() {
-        let t0 = Instant::now();
-        let min = |m: u64| t0 + Duration::from_secs(60 * m);
+        let t0 = 1_000;
+        let min = |m: u64| t0 + 60_000 * m;
         let mut o = Owners::default();
         let phone = o.seat("p", t0);
         assert!(o.take("s", Some("p"), t0));
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_device_that_takes_a_space_without_a_connection_is_away_at_once() {
-        let t0 = Instant::now();
+        let t0 = 1_000;
         let mut o = Owners::default();
         o.take("s", Some("p"), t0);
         assert_eq!(o.next_expiry(), Some(t0 + AWAY));
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn released_devices_and_gone_spaces_own_nothing() {
-        let t0 = Instant::now();
+        let t0 = 1_000;
         let mut o = Owners::default();
         o.take("a", Some("p"), t0);
         o.take("b", Some("p"), t0);

@@ -393,6 +393,20 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
     env
 }
 
+/// Milliseconds on a clock that keeps counting while the computer sleeps:
+/// a device away from a Space it took over is away while the Mac sleeps too.
+#[cfg(all(feature = "nearshell", unix))]
+pub fn clock_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec for the call to write.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
 /// The user's home folder (HOME; USERPROFILE on Windows), empty if unset.
 pub fn home() -> String {
     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()

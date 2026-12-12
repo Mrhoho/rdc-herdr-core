@@ -195,6 +195,8 @@ impl Core {
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
+        // Only viewers that may type answer the program's queries.
+        let typist = self.typist(st, id);
         let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
         let Some(screen) = screens.get_mut(&id) else { return };
@@ -206,8 +208,15 @@ impl Core {
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
-        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
-        let (replies, wait) = relay.take_replies(screen, answering(viewers.get(&id)));
+        relay.expect_answers(
+            viewers
+                .get_mut(&id)
+                .into_iter()
+                .flatten()
+                .filter(|v| !v.observe && Self::may(&typist, &v.conn))
+                .map(|v| &mut v.answers),
+        );
+        let (replies, wait) = relay.take_replies(screen, answering(viewers.get(&id), &typist));
         let replies = ordered_replies(gates.entry(id).or_default(), &replies);
         if let Some(link) = holder {
             link.input(id, &replies);
@@ -351,17 +360,36 @@ impl Core {
         Some(id)
     }
 
-    /// Whether `conn` may type into terminal `id` and size it: one whose
-    /// Space a device took over is that device's alone.
-    fn may_type(&self, st: &State, conn: &Conn, id: u32) -> bool {
+    /// Who may type into terminal `id` and size it: None, any viewer;
+    /// otherwise only connections acting for that owner (None inside: this
+    /// machine's user). A Space a device took over is that device's alone.
+    fn typist(&self, st: &State, id: u32) -> Option<Option<String>> {
         #[cfg(feature = "nearshell")]
         {
-            let device = conn.declared.get().map(|d| d.device.as_str());
-            crate::api::layout::may_type_here(self, st, device, id)
+            let declared = |vs: &Vec<Viewer>| vs.iter().any(|v| v.conn.declared.get().is_some());
+            if st.owners.is_empty() && !st.viewers.get(&id).is_some_and(declared) {
+                return None;
+            }
+            let t = st.reg.terminals.get(&id)?;
+            let space = st.layout.doc.space_of(&self.info.id, &t.address)?;
+            Some(st.owners.owner(space).map(String::from))
         }
         #[cfg(not(feature = "nearshell"))]
         {
-            let _ = (st, conn, id);
+            let _ = (st, id);
+            None
+        }
+    }
+
+    /// Whether `conn` may type, given the terminal's `typist`.
+    fn may(typist: &Option<Option<String>>, conn: &Conn) -> bool {
+        #[cfg(feature = "nearshell")]
+        {
+            typist.as_ref().is_none_or(|owner| owner.as_deref() == conn.declared.get().map(|d| d.device.as_str()))
+        }
+        #[cfg(not(feature = "nearshell"))]
+        {
+            let _ = (typist, conn);
             true
         }
     }
@@ -375,17 +403,28 @@ impl Core {
         }
     }
 
-    /// The viewer on `conn`'s `channel`, if it may type into its terminal.
-    fn typing(&self, st: &mut State, conn: &Conn, channel: u32) -> bool {
-        let id = st.viewers.iter().find_map(|(id, vs)| {
-            vs.iter().any(|v| std::ptr::eq(Arc::as_ptr(&v.conn), conn) && v.channel == channel).then_some(*id)
-        });
-        id.is_some_and(|id| self.may_type(st, conn, id))
+    /// Whether the viewer on `conn`'s `channel` may type into its terminal.
+    fn typing(&self, st: &State, conn: &Conn, channel: u32) -> bool {
+        #[cfg(feature = "nearshell")]
+        {
+            if st.owners.is_empty() && conn.declared.get().is_none() {
+                return true;
+            }
+            let id = st.viewers.iter().find_map(|(id, vs)| {
+                vs.iter().any(|v| std::ptr::eq(Arc::as_ptr(&v.conn), conn) && v.channel == channel).then_some(*id)
+            });
+            id.is_some_and(|id| Self::may(&self.typist(st, id), conn))
+        }
+        #[cfg(not(feature = "nearshell"))]
+        {
+            let _ = (st, conn, channel);
+            true
+        }
     }
 
     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
         let mut st = self.lock();
-        if !self.typing(&mut st, conn, channel) {
+        if !self.typing(&st, conn, channel) {
             return;
         }
         let id = if automatic {
@@ -415,7 +454,7 @@ impl Core {
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
         let mut st = self.lock();
         // Kept for when it may size the terminal.
-        if !self.typing(&mut st, conn, channel) {
+        if !self.typing(&st, conn, channel) {
             if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
                 v.size = (cols, rows);
             }
@@ -433,10 +472,10 @@ impl Core {
         v.display.bg = display.bg.or(v.display.bg.take());
         v.display.cursor = display.cursor.or(v.display.cursor.take());
         v.display.cell = display.cell.or(v.display.cell);
-        let s: &State = &st;
-        let display = s.viewers[&id]
+        let typist = self.typist(&st, id);
+        let display = st.viewers[&id]
             .iter()
-            .filter(|v| !v.observe && self.may_type(s, &v.conn, id))
+            .filter(|v| !v.observe && Self::may(&typist, &v.conn))
             .max_by_key(|v| v.active_at)
             .filter(|v| Arc::ptr_eq(&v.conn, conn) && v.channel == channel)
             .map(|v| v.display.clone());
@@ -448,7 +487,7 @@ impl Core {
     /// Focus changes count as activity, and reach programs that asked for them.
     pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
         let mut st = self.lock();
-        if !self.typing(&mut st, conn, channel) {
+        if !self.typing(&st, conn, channel) {
             return;
         }
         let id = if focused {
@@ -495,11 +534,11 @@ impl Core {
     /// The most recently active typing viewer sets size and display facts;
     /// with none, the terminal runs headless.
     fn apply_size(&self, st: &mut State, id: u32) {
-        let s: &State = st;
-        let typing = |v: &&Viewer| !v.observe && self.may_type(s, &v.conn, id);
-        let leader = s.viewers.get(&id).and_then(|vs| vs.iter().filter(typing).max_by_key(|v| v.active_at));
+        let typist = self.typist(st, id);
+        let typing = |v: &&Viewer| !v.observe && Self::may(&typist, &v.conn);
+        let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(typing).max_by_key(|v| v.active_at));
         // Viewers that may not size it keep the size it has, headless or not.
-        if leader.is_none() && s.viewers.get(&id).is_some_and(|vs| vs.iter().any(|v| !v.observe)) {
+        if leader.is_none() && st.viewers.get(&id).is_some_and(|vs| vs.iter().any(|v| !v.observe)) {
             return;
         }
         let (cols, rows) = leader.map_or_else(
@@ -570,7 +609,7 @@ impl Core {
     }
 
     fn apply_display(&self, st: &mut State, id: u32, display: Option<&Display>) {
-        let answering = answering(st.viewers.get(&id));
+        let answering = answering(st.viewers.get(&id), &self.typist(st, id));
         let State { screens, relays, .. } = st;
         let Some(screen) = screens.get_mut(&id) else { return };
         let before_colors = screen.default_colors();
@@ -616,8 +655,8 @@ fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
 }
 
 /// Whether a viewer could answer an image: observers' replies never reach the program.
-fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
-    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
+fn answering(viewers: Option<&Vec<Viewer>>, typist: &Option<Option<String>>) -> bool {
+    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe && Core::may(typist, &v.conn)))
 }
 
 /// The screen, then the latest 7501 report of every record and whether the

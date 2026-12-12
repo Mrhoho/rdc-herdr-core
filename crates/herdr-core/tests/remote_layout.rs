@@ -132,19 +132,31 @@ fn a_device_types_into_a_machines_terminal_only_while_its_space_is_the_devices()
     let mut other = Framed::new(&socket, Some(OTHER_DEVICE));
     let refused = other.call("terminal.keys", json!({"terminal": t, "keys": ["a"]}));
     assert_eq!(refused["error"]["data"]["kind"], "not_owner", "{refused}");
-    let on_phone = phone.attach(&t, 91, 21);
+    let unknown = other.call("terminal.keys", json!({"terminal": "far/nosuch", "keys": ["a"]}));
+    assert_eq!(unknown["error"]["data"]["kind"], "unavailable", "{unknown}");
+    let mut phone_view = Framed::new(&socket, Some(DEVICE));
+    let on_phone = phone_view.attach(&t, 91, 21);
     eventually("the device's size", || (size() == (91, 21)).then_some(()));
-    phone.send(on_phone, herdr_core::wire::DATA, b"typed-on-phone\r");
+    phone_view.send(on_phone, herdr_core::wire::DATA, b"typed-on-phone\r");
     eventually("the device's typing", || screen().contains("typed-on-phone").then_some(()));
     assert!(!screen().contains("typed-on-mac"));
+    // The device's viewer goes: this machine's, still not the owner's, does not size it.
+    drop(phone_view);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(size(), (91, 21));
 
     // Taken back: the size this machine's viewer asked for goes there, no new attach.
     assert_eq!(mac.call("layout.takeover", json!({"space": SPACE}))["result"]["owners"], json!({}));
     eventually("this machine's size", || (size() == (101, 31)).then_some(()));
-    phone.resize(on_phone, 92, 22);
+    let on_phone = phone.attach(&t, 92, 22);
     phone.send(on_phone, herdr_core::wire::DATA, b"late-phone\r");
     mac.send(on_mac, herdr_core::wire::DATA, b"typed-later\r");
     eventually("this machine's typing", || screen().contains("typed-later").then_some(()));
     assert!(!screen().contains("late-phone"));
     assert_eq!(size(), (101, 31));
+    // Back and forth, nobody resizing: each owner's own size.
+    phone.call("layout.takeover", json!({"space": SPACE}));
+    eventually("the device's size again", || (size() == (92, 22)).then_some(()));
+    mac.call("layout.takeover", json!({"space": SPACE}));
+    eventually("this machine's size again", || (size() == (101, 31)).then_some(()));
 }

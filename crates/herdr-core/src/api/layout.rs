@@ -72,7 +72,27 @@ fn save(core: &Core, st: &mut State, mut next: Layout) -> Result<(), RpcError> {
     owners.keep(|s| layout.doc.spaces.iter().any(|space| space.id == s));
     let version = st.layout.version;
     core.layout_event(st, version);
+    // A terminal may now be in another Space, and so another's to size.
+    if ownership_in_play(st) {
+        resize_for_owners(core, st);
+    }
     Ok(())
+}
+
+/// Whether anyone's typing is checked now: a device owns a Space, or a
+/// connection acting for one views a terminal.
+fn ownership_in_play(st: &State) -> bool {
+    let declared = |conn: &crate::wire::Conn| conn.declared.get().is_some();
+    !st.owners.is_empty()
+        || st.viewers.values().flatten().any(|v| declared(&v.conn))
+        || st.relayed.values().any(|r| declared(&r.conn))
+}
+
+/// Each terminal takes the size of a viewer that may type into it, here
+/// and on machines.
+fn resize_for_owners(core: &Core, st: &mut State) {
+    core.resize_for_owners(st);
+    crate::remote::sync_relayed(st, None);
 }
 
 /// Writes `next` and makes it the layout, as it is (no new version).
@@ -151,19 +171,26 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
     if changed {
         Layout::fits(&doc).map_err(|e| refusal(0, e))?;
         let next = Layout { doc, owned: true, ..st.layout.clone() };
-        save(core, &mut st, next)?;
-        for space in new_spaces {
-            belongs_to_creator(core, &mut st, &space);
-        }
+        save_created(core, &mut st, next, &new_spaces)?;
     }
     Ok(result(core, &st))
 }
 
-/// A Space a device created is that device's.
-fn belongs_to_creator(call: Ctx<'_>, st: &mut State, space: &str) {
+/// Saves `next`, the Spaces a device created in it (and still there) that
+/// device's.
+fn save_created(call: Ctx<'_>, st: &mut State, next: Layout, created: &[String]) -> Result<(), RpcError> {
     if let Some(d) = call.declared() {
-        st.owners.take(space, Some(&d.device), Instant::now());
+        let now = crate::platform::clock_ms();
+        for space in created.iter().filter(|s| next.doc.spaces.iter().any(|x| &x.id == *s)) {
+            st.owners.take(space, Some(&d.device), now);
+        }
     }
+    let saved = save(call, st, next);
+    if saved.is_err() {
+        let State { owners, layout, .. } = st;
+        owners.keep(|s| layout.doc.spaces.iter().any(|space| space.id == s));
+    }
+    saved
 }
 
 fn refusal(i: usize, e: Error) -> RpcError {
@@ -262,10 +289,11 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
         Ok(Ok(())) => {
             Layout::fits(&doc).map_err(|e| refusal(0, e))?;
             let next = Layout { doc, owned: true, ..st.layout.clone() };
-            save(core, &mut st, next)?;
-            if let Operation::NewSpace { space, .. } = &edit.operation {
-                belongs_to_creator(core, &mut st, space);
-            }
+            let created: Vec<String> = match &edit.operation {
+                Operation::NewSpace { space, .. } => vec![space.clone()],
+                _ => Vec::new(),
+            };
+            save_created(core, &mut st, next, &created)?;
             Ok(result(core, &st))
         }
         Ok(Err(Conflict)) => Err(conflict("the layout changed while the terminal started; it is unplaced")),
@@ -446,11 +474,12 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
             }
             let wait = {
                 let mut st = core.lock();
-                let now = Instant::now();
+                let now = crate::platform::clock_ms();
                 if st.owners.expire(now) {
                     owners_changed(&core, &mut st);
                 }
-                let next = st.owners.next_expiry().map(|at| at.saturating_duration_since(now));
+                // Asleep, this wait stops counting; the 30 s cap checks again soon after waking.
+                let next = st.owners.next_expiry().map(|at| Duration::from_millis(at.saturating_sub(now)));
                 next.map_or(Duration::from_secs(30), |next| next.min(Duration::from_secs(30)))
             };
             tokio::select! {
@@ -661,8 +690,7 @@ pub(crate) fn owners_changed(core: &Core, st: &mut State) {
     if save(core, st, st.layout.clone()).is_err() {
         let _ = writeln!(io::stderr(), "core: cannot save the layout");
     }
-    core.resize_for_owners(st);
-    crate::remote::resize_for_owners(core, st);
+    resize_for_owners(core, st);
 }
 
 /// Whether `device` (None: this machine's user) may type into the terminal
@@ -706,18 +734,22 @@ pub(crate) fn check_routed(
     }
     let st = call.lock();
     let name = params["terminal"].as_str().unwrap_or_default();
-    let address = machine_terminal(&st, machine, name).map(|t| address_of(t).to_string());
-    if may_type(&st, Some(&d.device), machine, address.as_deref().unwrap_or(name)) { Ok(()) } else { Err(not_owner()) }
+    // A device types only into what it can be checked for.
+    let Some(record) = machine_terminal(&st, machine, name) else {
+        return Err(RpcError::new("unavailable", format!("{name} is not known here now"), "try again shortly"));
+    };
+    if may_type(&st, Some(&d.device), machine, address_of(record)) { Ok(()) } else { Err(not_owner()) }
 }
 
-/// The record this core has of the terminal a machine knows as `name`
-/// (its address there, or its name).
+/// The record this core has of the terminal a machine knows as `name`,
+/// found as the machine resolves it: an address, else the live terminal of that
+/// name, else the latest that had it.
 pub(crate) fn machine_terminal<'a>(st: &'a State, machine: &str, name: &str) -> Option<&'a serde_json::Value> {
-    st.mirrors
-        .get(machine)
-        .into_iter()
-        .flat_map(|m| m.values())
-        .find(|t| t["address"].as_str().map(address_there) == Some(name) || t["name"] == name)
+    let records = || st.mirrors.get(machine).into_iter().flat_map(|m| m.values());
+    records().find(|t| t["address"].as_str().map(address_there) == Some(name)).or_else(|| {
+        let named = || records().filter(|t| t["name"] == name);
+        named().find(|t| t["state"] == "live").or_else(|| named().max_by_key(|t| t["created_ms"].as_u64()))
+    })
 }
 
 /// A machine's terminal address as the machine itself writes it.
@@ -737,7 +769,7 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
     if !st.layout.doc.spaces.iter().any(|s| s.id == space) {
         return Err(RpcError::new("not_found", "no such Space", "read layout.get"));
     }
-    let now = Instant::now();
+    let now = crate::platform::clock_ms();
     // Taking over is something its user just did there.
     if let Some(d) = call.declared() {
         st.owners.presence(d.seat, true, now);
@@ -750,7 +782,7 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
 
 pub(super) async fn layout_presence(call: Ctx<'_>, p: LayoutPresenceParams) -> Result<Empty, RpcError> {
     if let Some(d) = call.declared() {
-        call.lock().owners.presence(d.seat, p.foreground, Instant::now());
+        call.lock().owners.presence(d.seat, p.foreground, crate::platform::clock_ms());
         call.layout_due.notify_one();
     }
     Ok(Empty {})

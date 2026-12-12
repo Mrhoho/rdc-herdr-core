@@ -1,4 +1,5 @@
 //! A framed connection that may act for a device (Nearshell ownership tests).
+#![allow(dead_code)] // Each test binary uses part of it.
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
