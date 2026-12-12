@@ -6,6 +6,7 @@ use crate::paths::{read_state, write_atomic};
 use crate::runtime::State;
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Instant;
 
 const FILE: &str = "layout.json";
 const EDITS_MAX: usize = 64;
@@ -217,6 +218,9 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
         }
     };
     let mut st = core.lock();
+    if identity.core_id != core.info.id {
+        st.layout_fresh.insert(identity.clone(), Instant::now());
+    }
     *edit.created().expect("a creation").1 = identity.clone();
     let mut doc = st.layout.doc.clone();
     let mut pool = unplaced(core, &st);
@@ -349,20 +353,102 @@ fn leaves(n: &crate::layout::model::Node, whole: bool, ids: &[String], out: &mut
     }
 }
 
-/// Finishes closes in the background: now, when asked, when a machine's
-/// terminals are known again, and every 30 s.
-pub(crate) fn start_closing(core: &Arc<Core>) {
+/// Keeps the layout in step with the terminals and finishes closes, in the
+/// background: now, after terminals or machines change (a burst at once),
+/// and every 30 s.
+pub(crate) fn start_upkeep(core: &Arc<Core>) {
     let core = core.clone();
     tokio::spawn(async move {
         loop {
+            reconcile(&core);
             let call = Call { core: &core, conn: None, plain: None };
             finish_closes(&call).await;
             tokio::select! {
-                _ = core.layout_due.notified() => {}
+                _ = core.layout_due.notified() => tokio::time::sleep(Duration::from_millis(100)).await,
                 _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
     });
+}
+
+/// How long a pane keeps a terminal just started on a machine that does
+/// not show it yet.
+const FRESH: Duration = Duration::from_secs(60);
+
+fn reconcile(core: &Core) {
+    use crate::layout::reconcile::{Seen, World};
+    let mut st = core.lock();
+    let st = &mut *st;
+    let mut seen: Vec<Seen> = st
+        .reg
+        .terminals
+        .values()
+        .map(|t| Seen {
+            identity: Identity { core_id: core.info.id.clone(), address: t.address.clone(), created_ms: t.created_ms },
+            live: t.is_live(),
+            parent: t.parent.clone().filter(|p| !p.contains('/')),
+            cwd: t
+                .foreground
+                .as_ref()
+                .map(|f| f.cwd.clone())
+                .filter(|c| c.starts_with('/'))
+                .or_else(|| Some(t.cwd.clone())),
+        })
+        .collect();
+    for (machine, terminals) in &st.mirrors {
+        for t in terminals.values() {
+            let (Some((prefix, address)), Some(created_ms)) =
+                (t["address"].as_str().and_then(|a| a.rsplit_once('/')), t["created_ms"].as_u64())
+            else {
+                continue;
+            };
+            let parent = t["parent"].as_str().and_then(|p| p.rsplit_once('/')).filter(|(m, _)| *m == prefix);
+            let cwd = [&t["foreground"]["cwd"], &t["cwd"]]
+                .into_iter()
+                .find_map(|c| c.as_str().filter(|c| c.starts_with('/')));
+            seen.push(Seen {
+                identity: Identity { core_id: machine.clone(), address: address.into(), created_ms },
+                live: t["state"] == "live",
+                parent: parent.map(|(_, a)| a.to_string()),
+                cwd: cwd.map(String::from),
+            });
+        }
+    }
+    let now = Instant::now();
+    let shown: HashSet<&Identity> = seen.iter().map(|s| &s.identity).collect();
+    st.layout_fresh.retain(|i, at| !shown.contains(i) && now.duration_since(*at) < FRESH);
+    let views = crate::remote::views(st);
+    let home = std::env::var("HOME").unwrap_or_default();
+    let world = World {
+        here: &core.info.id,
+        home: &home,
+        terminals: seen,
+        machines: st.machines.iter().map(|m| m.id.as_str()).collect(),
+        settled: views.iter().filter(|v| v.synced).map(|v| v.machine.id.as_str()).collect(),
+        fresh: st.layout_fresh.keys().collect(),
+    };
+    let mut doc = st.layout.doc.clone();
+    if !crate::layout::reconcile::reconcile(&mut doc, &st.layout.closing, &world, &mut new_uuid) {
+        return;
+    }
+    drop(world);
+    if doc.validate().is_err() || Layout::fits(&doc).is_err() {
+        let _ = writeln!(io::stderr(), "core: layout reconciliation would break the layout; skipped");
+        return;
+    }
+    let next = Layout { doc, ..st.layout.clone() };
+    if save(core, st, next).is_err() {
+        let _ = writeln!(io::stderr(), "core: cannot save the layout");
+    }
+}
+
+/// A random (version 4) UUID, upper case.
+fn new_uuid() -> String {
+    let mut hex: Vec<char> = crate::platform::random_hex().to_uppercase().chars().collect();
+    hex[12] = '4';
+    hex[16] = ['8', '9', 'A', 'B'][hex[16].to_digit(16).unwrap_or(0) as usize % 4];
+    let hex: String = hex.into_iter().collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 /// One pass over the closing terminals: each ends and goes, or waits for

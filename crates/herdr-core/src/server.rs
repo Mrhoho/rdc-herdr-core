@@ -100,7 +100,7 @@ pub fn serve_owned(_owner_token: Option<&str>) -> io::Result<()> {
         }
         crate::remote::start_all(&core);
         #[cfg(feature = "nearshell")]
-        crate::api::layout::start_closing(&core);
+        crate::api::layout::start_upkeep(&core);
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());

@@ -194,6 +194,9 @@ impl Core {
     /// One fact change about the terminal at `address` to every subscriber it
     /// concerns: `record` is it now (or as it was, when removed), `was` before.
     pub fn deliver(&self, st: &mut State, kind: &str, address: &str, data: Value, record: &Value, was: Option<&Value>) {
+        // A terminal changed: the layout may follow.
+        #[cfg(feature = "nearshell")]
+        self.layout_due.notify_one();
         let params = json!({"type": kind, "terminal": address, "data": data});
         self.deliver_event(st, params, Target::Terminal { record, was });
     }
@@ -201,6 +204,8 @@ impl Core {
     /// A machine was added, changed or removed (`data`: its view, or `{id,
     /// name, removed}`): to the subscribers that hear of machines.
     pub fn machine_event(&self, st: &mut State, data: Value) {
+        #[cfg(feature = "nearshell")]
+        self.layout_due.notify_one();
         self.deliver_event(st, json!({"type": "machine", "data": data}), Target::Machine);
     }
 

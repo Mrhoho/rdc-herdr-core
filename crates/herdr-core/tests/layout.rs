@@ -53,7 +53,7 @@ const TAB: &str = "00000000-0000-4000-8000-000000000002";
 const PANE: &str = "00000000-0000-4000-8000-000000000003";
 
 fn new_space(identity: &Value) -> Value {
-    json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE, "identity": identity}}})
+    json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE, "identity": identity}}})
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
     let mut c = Conn::new(&s);
     let sleep = json!({"argv": ["sleep", "100"]});
     let edit =
-        json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
     let made = c.call(1, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
     assert_eq!(made["spaces"][0]["tabs"][0]["root"]["terminal"]["address"], "t1");
     assert_eq!(live(&mut c)[0]["labels"]["nearshell.pane"], PANE);
@@ -195,11 +195,46 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let again = c.call(9, "layout.close", json!({"panes": [SPLIT]}))["result"].clone();
-    assert_eq!(again["version"], closed["version"]);
+    assert_eq!(again["version"], closed["version"], "{closed}\n{again}");
     // A whole Space goes with its terminals.
     assert_eq!(c.call(10, "layout.close", json!({"spaces": [SPACE]}))["result"]["spaces"], json!([]));
     while !(gone(&mut c, "t1") && gone(&mut c, "t3")) {
         assert!(std::time::Instant::now() < deadline, "t1 and t3 never went");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn until(c: &mut Conn, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let layout = c.call(80, "layout.get", json!({}))["result"].clone();
+        if ok(&layout) {
+            return layout;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}: {layout}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn panes_follow_their_terminals() {
+    let s = started();
+    let mut c = Conn::new(&s);
+    let edit =
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});
+    c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "cwd": "/"}}));
+    // An automatic name follows the first terminal's folder.
+    until(&mut c, "named after its folder", |l| l["spaces"][0]["name"] == "/");
+    // A helper started from it joins its tab.
+    c.call(2, "terminal.run", json!({"argv": ["sleep", "100"], "parent": "t1"}));
+    let joined = until(&mut c, "the helper joined", |l| {
+        l["spaces"][0]["tabs"][0]["root"]["children"][1]["terminal"]["address"] == "t2"
+    });
+    assert_eq!(joined["unplaced"], json!([]));
+    // A terminal of its own is left for a person to place.
+    c.call(3, "terminal.run", json!({"argv": ["sleep", "100"], "no_parent": true}));
+    until(&mut c, "an unplaced terminal", |l| l["unplaced"][0]["address"] == "t3");
+    // A pane whose terminal ended goes.
+    c.call(4, "terminal.kill", json!({"terminal": "t2"}));
+    until(&mut c, "the ended pane went", |l| l["spaces"][0]["tabs"][0]["root"]["terminal"]["address"] == "t1");
 }

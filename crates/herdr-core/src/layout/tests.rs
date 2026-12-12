@@ -85,3 +85,160 @@ fn the_layout_follows_the_app_document_and_its_unfinished_closes() {
     layout.owned = true;
     assert_eq!(layout.follow("c", &app, 7), Ok(false));
 }
+
+mod reconciling {
+    use super::super::model::*;
+    use super::super::reconcile::*;
+
+    fn id(core: &str, n: u64) -> Identity {
+        Identity { core_id: core.into(), address: format!("t{n}"), created_ms: n }
+    }
+    fn uuid(n: u64) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+    fn leaf(core: &str, n: u64) -> Node {
+        Node::leaf(uuid(n), id(core, n))
+    }
+    fn row(children: Vec<Node>, weights: Vec<f64>) -> Node {
+        Node {
+            id: uuid(100),
+            terminal: None,
+            axis: Some(Axis::Horizontal),
+            children,
+            weights,
+            adoption: None,
+            display_name: None,
+        }
+    }
+    fn doc(root: Node) -> Document {
+        Document {
+            spaces: vec![Space {
+                id: uuid(200),
+                name: "work".into(),
+                tabs: vec![Tab { id: uuid(201), name: String::new(), generation: 1, root, zoom: None }],
+                automatic_name: None,
+                color_index: Some(0),
+            }],
+        }
+    }
+    fn seen(identity: Identity, live: bool, parent: Option<&str>, cwd: Option<&str>) -> Seen {
+        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from) }
+    }
+    fn world<'a>(terminals: Vec<Seen>, settled: &[&'a str], fresh: &'a [Identity]) -> World<'a> {
+        World {
+            here: "hub",
+            home: "/home/me",
+            terminals,
+            machines: ["m"].into(),
+            settled: settled.iter().copied().collect(),
+            fresh: fresh.iter().collect(),
+        }
+    }
+    fn ids() -> impl FnMut() -> String {
+        let mut n = 500;
+        move || {
+            n += 1;
+            uuid(n)
+        }
+    }
+
+    #[test]
+    fn ended_terminals_leave_and_the_others_keep_their_weights() {
+        let mut d = doc(row(vec![leaf("hub", 1), leaf("hub", 2), leaf("hub", 3)], vec![1.0, 2.0, 3.0]));
+        let w = world(
+            vec![
+                seen(id("hub", 1), true, None, None),
+                seen(id("hub", 2), false, None, None),
+                seen(id("hub", 3), true, None, None),
+            ],
+            &[],
+            &[],
+        );
+        assert!(reconcile(&mut d, &[], &w, &mut ids()));
+        let tab = &d.spaces[0].tabs[0];
+        assert_eq!((tab.root.weights.clone(), tab.generation), (vec![1.0, 3.0], 2));
+        // The last one gone takes its tab and Space.
+        let w = world(vec![], &[], &[]);
+        assert!(reconcile(&mut d, &[], &w, &mut ids()));
+        assert!(d.spaces.is_empty());
+    }
+
+    #[test]
+    fn a_machines_panes_stay_until_its_terminals_are_known_or_it_is_forgotten() {
+        let start = doc(row(vec![leaf("hub", 1), leaf("m", 2)], vec![1.0, 1.0]));
+        let hub = || vec![seen(id("hub", 1), true, None, None)];
+        let mut d = start.clone();
+        // Not settled: absent says nothing.
+        assert!(!reconcile(&mut d, &[], &world(hub(), &[], &[]), &mut ids()));
+        // Just started there and not shown yet: kept.
+        let fresh = [id("m", 2)];
+        assert!(!reconcile(&mut d, &[], &world(hub(), &["m"], &fresh), &mut ids()));
+        // Settled without it: gone.
+        assert!(reconcile(&mut d, &[], &world(hub(), &["m"], &[]), &mut ids()));
+        assert_eq!(d.spaces[0].tabs[0].root.terminal, Some(id("hub", 1)));
+        // A forgotten machine's panes go whatever is known.
+        let mut d = start;
+        let mut w = world(hub(), &[], &[]);
+        w.machines.clear();
+        assert!(reconcile(&mut d, &[], &w, &mut ids()));
+    }
+
+    #[test]
+    fn helpers_join_the_tab_of_the_terminal_that_started_them() {
+        let mut d = doc(leaf("hub", 1));
+        let w = world(
+            vec![
+                seen(id("hub", 1), true, None, None),
+                seen(id("hub", 2), true, Some("t1"), None),
+                seen(id("hub", 3), true, Some("t2"), None),
+                seen(id("hub", 4), true, None, None),
+                seen(id("hub", 5), true, Some("t1"), None),
+            ],
+            &[],
+            &[],
+        );
+        // t5 is closing: never placed again.
+        assert!(reconcile(&mut d, &[id("hub", 5)], &w, &mut ids()));
+        let root = &d.spaces[0].tabs[0].root;
+        let shown: Vec<&str> = root.children.iter().map(|c| c.terminal.as_ref().unwrap().address.as_str()).collect();
+        assert_eq!((shown, root.weights.clone()), (vec!["t1", "t2", "t3"], vec![1.0, 1.0, 1.0]));
+        // A terminal of its own stays unplaced.
+        assert!(!d.identities().contains(&&id("hub", 4)));
+        assert_eq!(d.spaces[0].tabs[0].generation, 3);
+    }
+
+    #[test]
+    fn a_full_tab_takes_no_helper() {
+        let mut d = doc(row((1..=16).map(|n| leaf("hub", n)).collect(), vec![1.0; 16]));
+        let mut terminals: Vec<Seen> = (1..=16).map(|n| seen(id("hub", n), true, None, None)).collect();
+        terminals.push(seen(id("hub", 17), true, Some("t1"), None));
+        assert!(!reconcile(&mut d, &[], &world(terminals, &[], &[]), &mut ids()));
+    }
+
+    #[test]
+    fn automatic_names_follow_the_first_terminals_folder() {
+        let mut d = doc(leaf("hub", 1));
+        d.spaces[0].automatic_name = Some(true);
+        let at = |cwd: &str| world(vec![seen(id("hub", 1), true, None, Some(cwd))], &[], &[]);
+        assert!(reconcile(&mut d, &[], &at("/home/me/src/proj"), &mut ids()));
+        assert_eq!(d.spaces[0].name, "proj");
+        assert!(reconcile(&mut d, &[], &at("/home/me/"), &mut ids()));
+        assert_eq!((d.spaces[0].name.as_str(), d.spaces[0].color_index), ("~", None));
+        // A name the user gave stays.
+        d.spaces[0].automatic_name = Some(false);
+        d.spaces[0].name = "mine".into();
+        d.spaces[0].color_index = Some(1);
+        assert!(!reconcile(&mut d, &[], &at("/tmp"), &mut ids()));
+        assert_eq!(machine_folder_name("/srv/app/"), "app");
+        assert_eq!(machine_folder_name("/"), "/");
+        assert_eq!(folder_name("/", "/home/me"), "/");
+    }
+
+    #[test]
+    fn a_changed_layout_keeps_its_rules() {
+        let mut d = doc(leaf("hub", 1));
+        let w = world(vec![seen(id("hub", 1), true, None, None), seen(id("hub", 2), true, Some("t1"), None)], &[], &[]);
+        reconcile(&mut d, &[], &w, &mut ids());
+        assert_eq!(d.validate(), Ok(()));
+    }
+}

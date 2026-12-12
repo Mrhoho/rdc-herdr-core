@@ -59,6 +59,10 @@ pub struct State {
     /// New panes whose terminal is starting, by pane id.
     #[cfg(feature = "nearshell")]
     pub layout_creating: HashSet<String>,
+    /// Terminals just started on machines for new panes, until the machine
+    /// shows them (or a minute passes): reconciliation keeps their panes.
+    #[cfg(feature = "nearshell")]
+    pub layout_fresh: HashMap<crate::layout::model::Identity, Instant>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
