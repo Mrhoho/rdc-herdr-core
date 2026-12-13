@@ -1007,12 +1007,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
     #[cfg(feature = "nearshell")]
     ("takeover", "layout.takeover"),
 ];
-/// Methods without a command: handshake, opaque document storage, and the
-/// pieces of a put between cores.
+/// Methods without a command: handshake, opaque document storage, the
+/// pieces of a put between cores, and history read in segments (framed only).
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
     "doc.set",
+    "terminal.history.open",
+    "terminal.history.read",
+    "terminal.history.close",
     #[cfg(feature = "nearshell")]
     "connection.declare",
     #[cfg(feature = "nearshell")]

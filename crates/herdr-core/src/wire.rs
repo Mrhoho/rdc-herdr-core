@@ -135,6 +135,8 @@ pub struct Conn {
     /// Puts whose begin was read here and hasn't finished: how many such
     /// begins, and whether an abort for it came meanwhile (calls run side by side).
     pub puts_pending: std::sync::Mutex<std::collections::HashMap<String, (usize, bool)>>,
+    /// History copies it opened (`terminal.history.open`).
+    pub history: std::sync::Mutex<crate::api::HistorySnapshots>,
     /// The core ends it: it misbehaved.
     pub end: tokio::sync::Notify,
     // 0 = open, 1 = closing, 2 = closed. Admission and transitions hold

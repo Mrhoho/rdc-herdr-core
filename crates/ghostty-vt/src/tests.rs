@@ -300,3 +300,52 @@ fn a_replay_of_a_full_screen_program_keeps_what_it_hid_then_its_last_frame() {
         "{text:?}"
     );
 }
+
+/// Synthetic output: soft-wrapped lines, a wide cell that does not fit at a
+/// row's end, a style and a link left open across rows.
+fn segment_source() -> Terminal {
+    let mut t = Terminal::new(20, 6, 1 << 22);
+    for i in 0..60 {
+        let line = match i % 7 {
+            2 => format!("wrap {i} {}", "abcdefg ".repeat(6)),
+            3 => format!("wide {i} xxxxxxxx{}", "界".repeat(6)),
+            4 => format!("\x1b[1;38;5;202;48;2;10;20;30mstyled {i} {}", "s".repeat(30)),
+            5 => format!("still {i}\x1b[0m \x1b]8;;https://example.invalid/{i}\x1b\\link {}", "l".repeat(25)),
+            6 => format!("after {i}\x1b]8;;\x1b\\ plain"),
+            _ => format!("line {i}"),
+        };
+        t.write(line.as_bytes());
+        if i < 59 {
+            t.write(b"\r\n");
+        }
+    }
+    t
+}
+
+#[test]
+fn a_segment_parsed_at_the_same_width_formats_back_the_same() {
+    let source = segment_source();
+    let total = source.total_rows();
+    assert!(total > 60, "the wrapped lines take more rows than lines: {total}");
+    for (from, count) in [(0, total), (0, 1), (5, 9), (11, 3), (total - 6, 6), (17, 25)] {
+        let segment = source.segment(from, count);
+        assert!(!segment.is_empty(), "{from}+{count}");
+        assert!(!segment.ends_with(b"\n"), "nothing follows the last row");
+        // One spare row: nothing may run past the declared rows.
+        let mut parsed = Terminal::new(20, count as u16 + 1, 0);
+        parsed.write(&segment);
+        assert_eq!(parsed.total_rows(), count + 1, "{from}+{count}: no row scrolled away");
+        assert_eq!(parsed.segment(0, count), segment, "{from}+{count}");
+        assert_eq!(parsed.segment(count, 1), b"", "{from}+{count}: the spare row is empty");
+    }
+}
+
+#[test]
+fn a_segment_outside_the_rows_is_empty() {
+    let source = segment_source();
+    let total = source.total_rows();
+    assert!(source.segment(total, 1).is_empty());
+    assert!(source.segment(total - 1, 2).is_empty());
+    assert!(source.segment(0, 0).is_empty());
+    assert!(source.segment(u32::MAX, 2).is_empty());
+}

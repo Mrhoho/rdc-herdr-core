@@ -66,6 +66,7 @@ mod ffi {
     pub const FORMAT_PLAIN: i32 = 0;
     pub const FORMAT_VT: i32 = 1;
     pub const POINT_ACTIVE: i32 = 0;
+    pub const POINT_SCREEN: i32 = 2;
     pub const POINT_HISTORY: i32 = 3;
 
     #[repr(C)]
@@ -675,8 +676,46 @@ impl Terminal {
         self.format_with(emit, selection, extras, emit == ffi::FORMAT_PLAIN)
     }
 
+    /// Every row of the active screen: its scrollback, then the screen.
+    pub fn total_rows(&self) -> u32 {
+        let mut bar = ffi::Scrollbar::default();
+        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_SCROLLBAR, (&raw mut bar).cast()) };
+        u32::try_from(bar.total).unwrap_or(u32::MAX)
+    }
+
+    /// Rows `from..from + count` of the active screen (0 is its oldest
+    /// scrollback row), with their colors and links: soft-wrapped rows are
+    /// joined, so a parser this wide wraps them the same, and nothing follows
+    /// the last row. No modes, cursor, palette or title. Empty when the rows
+    /// are not all there.
+    pub fn segment(&self, from: u32, count: u32) -> Vec<u8> {
+        let Some(end) = from.checked_add(count).filter(|end| count > 0 && *end <= self.total_rows()) else {
+            return Vec::new();
+        };
+        let cols = self.size().0;
+        let Some(sel) = self.select(ffi::POINT_SCREEN, (0, from), (cols.saturating_sub(1), end - 1)) else {
+            return Vec::new();
+        };
+        let mut out = self.format_options(ffi::FORMAT_VT, Some(&sel), false, true, false);
+        while out.last().is_some_and(|b| b"\r\n".contains(b)) {
+            out.pop();
+        }
+        out
+    }
+
     /// `joined`: soft-wrapped lines joined and trailing space trimmed.
     fn format_with(&self, emit: i32, selection: Option<&ffi::Selection>, extras: bool, joined: bool) -> Vec<u8> {
+        self.format_options(emit, selection, extras, joined, joined)
+    }
+
+    fn format_options(
+        &self,
+        emit: i32,
+        selection: Option<&ffi::Selection>,
+        extras: bool,
+        unwrap: bool,
+        trim: bool,
+    ) -> Vec<u8> {
         let screen = ffi::ScreenExtra {
             size: size_of::<ffi::ScreenExtra>(),
             cursor: extras,
@@ -689,8 +728,8 @@ impl Terminal {
         let opts = ffi::FormatterOptions {
             size: size_of::<ffi::FormatterOptions>(),
             emit,
-            unwrap: joined,
-            trim: joined,
+            unwrap,
+            trim,
             extra: ffi::TerminalExtra {
                 size: size_of::<ffi::TerminalExtra>(),
                 // The full palette would paint over the viewer's own theme.

@@ -299,6 +299,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
+    conn.history.lock().unwrap_or_else(|e| e.into_inner()).clear();
     writer.abort();
     result
 }

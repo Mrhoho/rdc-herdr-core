@@ -685,6 +685,49 @@ pub struct PutResult {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+pub struct HistoryOpenParams {
+    /// The terminal: `t7` or a name, on this core.
+    pub terminal: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct HistoryOpened {
+    /// The copy's handle, for terminal.history.read and close.
+    pub snapshot: String,
+    /// All its rows: the scrollback, then the screen.
+    pub rows: u32,
+    /// Its width.
+    pub cols: u16,
+    /// Its screen's height.
+    pub screen_rows: u16,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct HistoryReadParams {
+    pub snapshot: String,
+    /// The first row, 0 being the oldest.
+    pub from: u32,
+    /// How many rows, at most 256.
+    pub count: u32,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct HistorySegment {
+    /// The first row answered: later than asked when the answer was cut to fit.
+    pub from: u32,
+    /// How many rows answered.
+    pub count: u32,
+    /// The rows as VT text: colors and links, soft-wrapped rows joined, no
+    /// line break after the last.
+    pub vt: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct HistorySnapshotParams {
+    pub snapshot: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct PutBeginParams {
     /// The terminal: `t7` or a name, on this core.
     pub terminal: String,
