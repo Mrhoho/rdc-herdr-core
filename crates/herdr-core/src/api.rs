@@ -141,10 +141,10 @@ methods! { Ctx<'_>;
         "The screen plus `lines` of history as text, live or finished.",
         errors ["not_found", "machine_unknown"];
     "terminal.history.open" => terminal_history_open, HistoryOpenParams => HistoryOpened,
-        "Freeze a copy of a terminal's screen and its scrollback (the active screen's), to read in segments on this framed connection. Returns its handle, all its rows (scrollback first, then the screen) and its size. A connection keeps two at once (opening another ends the oldest); one unread for two minutes, or whose connection ends, is dropped.",
-        errors ["not_found", "machine_unknown", "unavailable", "needs_framed", "connection_closed", "internal"];
+        "Freeze a copy of a terminal's screen and its scrollback (the active screen's), to read in segments on this framed connection. Returns its handle, all its rows (scrollback first, then the screen) and its size. A connection keeps two at once (opening another ends the oldest), all connections sixteen; one unread for ten minutes, or whose connection ends, is dropped. Only for a terminal on this core.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed", "connection_closed", "internal"];
     "terminal.history.read" => terminal_history_read, HistoryReadParams => HistorySegment,
-        "Rows `from` to `from + count` of an open copy (0 is its oldest row; at most 256) with their colors and links, soft-wrapped rows joined, as VT text that a terminal of the copy's width shows as exactly those rows. A long answer keeps only the newest rows that fit 24 KB (at least one): `from` and `count` say which.",
+        "Rows `from` to `from + count` of an open copy (0 is its oldest row; at most 256) with their colors and links, soft-wrapped rows joined, as VT text that a terminal of the copy's width shows as exactly those rows. A long answer keeps only the newest rows that fit 24 KB as JSON (at least three): `from` and `count` say which.",
         errors ["not_found", "invalid_params", "needs_framed"];
     "terminal.history.close" => terminal_history_close, HistorySnapshotParams => Empty,
         "Drop an open copy.",

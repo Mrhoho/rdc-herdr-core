@@ -327,6 +327,8 @@ fn a_segment_parsed_at_the_same_width_formats_back_the_same() {
     let source = segment_source();
     let total = source.total_rows();
     assert!(total > 60, "the wrapped lines take more rows than lines: {total}");
+    let first = source.segment(0, 1);
+    assert_eq!(first, b"line 0", "a short row is not padded to the width");
     for (from, count) in [(0, total), (0, 1), (5, 9), (11, 3), (total - 6, 6), (17, 25)] {
         let segment = source.segment(from, count);
         assert!(!segment.is_empty(), "{from}+{count}");
