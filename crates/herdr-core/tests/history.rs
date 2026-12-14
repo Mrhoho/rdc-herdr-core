@@ -80,6 +80,12 @@ fn a_connection_keeps_two_copies_and_a_long_read_is_cut_to_its_newest_rows() {
         "the oldest gave way"
     );
     assert!(read(&mut conn, 6, &b["snapshot"], 0, 1)["count"].as_u64() == Some(1));
+    // An open that fails takes nothing of this connection's.
+    let done = run(&s, &["true"]);
+    wait_until("it finished", || s.json(&["get", &done])["state"] == "finished");
+    assert_eq!(kind(&framed(&mut conn, 10, "terminal.history.open", json!({"terminal": done}))), "finished");
+    assert!(read(&mut conn, 11, &b["snapshot"], 0, 1)["count"].as_u64() == Some(1), "still open");
+    assert!(read(&mut conn, 12, &c["snapshot"], 0, 1)["count"].as_u64() == Some(1), "still open");
 
     let rows = c["rows"].as_u64().unwrap() as u32;
     let cut = read(&mut conn, 7, &c["snapshot"], rows - 256, 256);

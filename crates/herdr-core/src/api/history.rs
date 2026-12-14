@@ -6,8 +6,8 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, Weak};
 use std::time::Instant;
 
 /// Copies one connection keeps at once; opening another ends the oldest.
@@ -68,6 +68,32 @@ impl Drop for Slot {
     }
 }
 
+/// The connections that opened copies: when every place is taken, their
+/// idle copies give way first, whichever connection holds them.
+struct Openers(Mutex<Vec<Weak<crate::wire::Conn>>>);
+static OPENERS: Openers = Openers(Mutex::new(Vec::new()));
+
+impl Openers {
+    fn note(&self, conn: &Arc<crate::wire::Conn>) {
+        let mut all = lock(&self.0);
+        all.retain(|w| w.strong_count() > 0);
+        if !all.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(conn))) {
+            all.push(Arc::downgrade(conn));
+        }
+    }
+    /// Drops every connection's idle copies (one connection's lock at a time).
+    fn prune(&self, now: Instant) {
+        let conns: Vec<_> = {
+            let mut all = lock(&self.0);
+            all.retain(|w| w.strong_count() > 0);
+            all.iter().filter_map(Weak::upgrade).collect()
+        };
+        for conn in conns {
+            lock(&conn.history).prune(now);
+        }
+    }
+}
+
 impl HistorySnapshots {
     fn prune(&mut self, now: Instant) {
         self.open.retain(|_, f| now.duration_since(f.used) < IDLE);
@@ -118,11 +144,24 @@ pub(super) async fn terminal_history_open(core: Ctx<'_>, p: HistoryOpenParams) -
     let conn = framed(core)?;
     let id = resolve(core, &p.terminal)?;
     record(core, id)?;
-    // This connection's oldest copy gives way before the count is checked.
-    lock(&conn.history).make_room(Instant::now());
-    let slot = Slot::take().ok_or_else(|| {
-        RpcError::new("unavailable", "too many history copies are open", "close one, or try again later")
-    })?;
+    // A place among all connections. When none is left, idle copies give
+    // way (any connection's), then this connection's oldest if it holds
+    // its share (it would give way to this one anyway). Otherwise nothing
+    // of this connection's goes until the new copy is made.
+    let now = Instant::now();
+    OPENERS.note(conn);
+    let slot = Slot::take()
+        .or_else(|| {
+            OPENERS.prune(now);
+            Slot::take()
+        })
+        .or_else(|| {
+            lock(&conn.history).make_room(now);
+            Slot::take()
+        })
+        .ok_or_else(|| {
+            RpcError::new("unavailable", "too many history copies are open", "close one, or try again later")
+        })?;
     // Encoded under the lock, as a paint's copy is; restored and read without it.
     let bytes = {
         let st = core.lock();
@@ -183,9 +222,18 @@ pub(super) async fn terminal_history_close(core: Ctx<'_>, p: HistorySnapshotPara
 /// reader keeps a row of context on each side.
 const MINIMUM_ROWS: u32 = 3;
 
-/// Bytes on the wire: control characters are escaped in JSON.
+/// Bytes on the wire as JSON escapes them: a quote, a backslash and the
+/// short-escaped controls take two bytes, other controls six.
 fn wire_len(bytes: &[u8]) -> usize {
-    bytes.len() + bytes.iter().filter(|b| **b < 0x20).count() * 5
+    bytes.len()
+        + bytes
+            .iter()
+            .map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
+                0..=0x1f => 5,
+                _ => 0,
+            })
+            .sum::<usize>()
 }
 
 /// The most of the newest `asked` rows whose segment fits `cap` bytes on
@@ -224,6 +272,37 @@ mod tests {
         assert_eq!(newest_within(2, 50, rows).0, 2);
         let escaped = |n: u32| vec![0x1b; n as usize * 10];
         assert_eq!(newest_within(10, 300, escaped).0, 5, "escapes count six bytes each");
+    }
+
+    #[test]
+    fn the_wire_length_is_what_json_sends() {
+        let every: Vec<u8> = (0u8..0x80).chain(*b"\"\\\n\r\t row").collect();
+        for bytes in [every.as_slice(), &b"\x1b[31mred\x1b[0m\r\n"[..], &br#"a "quoted" \path\"#[..]] {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert_eq!(wire_len(bytes), serde_json::to_string(text).unwrap().len() - 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn idle_copies_give_way_whichever_connection_holds_them() {
+        let openers = Openers(Mutex::new(Vec::new()));
+        let (idle, busy) = (Arc::new(crate::wire::Conn::default()), Arc::new(crate::wire::Conn::default()));
+        let t0 = Instant::now();
+        let kept = |conn: &crate::wire::Conn, at| {
+            lock(&conn.history).insert(ghostty_vt::Terminal::new(10, 2, 0), Slot::take().unwrap(), at)
+        };
+        let old = kept(&idle, t0);
+        let fresh = kept(&busy, t0 + IDLE);
+        openers.note(&idle);
+        openers.note(&busy);
+        openers.note(&idle);
+        assert_eq!(lock(&openers.0).len(), 2, "each connection once");
+        openers.prune(t0 + IDLE + Duration::from_secs(1));
+        assert!(!lock(&idle.history).open.contains_key(&old), "unread for the idle time: dropped");
+        assert!(lock(&busy.history).open.contains_key(&fresh));
+        drop(idle);
+        openers.prune(t0);
+        assert_eq!(lock(&openers.0).len(), 1, "a connection gone is forgotten");
     }
 
     #[test]
