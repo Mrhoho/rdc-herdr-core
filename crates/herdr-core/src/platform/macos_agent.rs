@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -80,8 +80,9 @@ pub enum Exit {
     LockBusy = 71,
     /// Before the core's log is open (stage 1): no agent label compiled in or given.
     NoLabel = 72,
-    /// Stage 1: the private root could not be resolved.
-    NoRoot = 73,
+    /// Stage 1: the paths could not be resolved: no private root, or its
+    /// config missing, unparsable or naming an unsafe socket directory.
+    NoPaths = 73,
     /// Stage 1: the state directory could not be created.
     NoStateDir = 74,
     /// Stage 1: launchd named another agent.
@@ -102,7 +103,7 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
         return Err(not_launched());
     }
     let label = label().unwrap_or_else(|| fail(Exit::NoLabel));
-    let paths = crate::paths::Paths::from_env().unwrap_or_else(|_| fail(Exit::NoRoot));
+    let paths = crate::paths::Paths::from_env().unwrap_or_else(|_| fail(Exit::NoPaths));
     let installed = paths.root().join("bin/nhc");
     match via {
         None => {
@@ -144,7 +145,7 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
                 give_up("started under another label");
             }
             let own = std::env::current_exe().and_then(|p| p.canonicalize());
-            if own.ok() != installed.canonicalize().ok() {
+            if !same_path(own, installed.canonicalize()) {
                 give_up("not the installed core");
             }
             // Programs never see the agent's name. Still single-threaded here.
@@ -153,6 +154,11 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
             Ok(())
         }
     }
+}
+
+/// Both paths resolved and equal: two that cannot be resolved are not the same.
+fn same_path(a: std::io::Result<PathBuf>, b: std::io::Result<PathBuf>) -> bool {
+    matches!((a, b), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The installed core: `<root>/bin` a real directory and `nhc` in it a plain
@@ -398,6 +404,15 @@ mod tests {
         ] {
             assert!(signer_of(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn two_unresolved_paths_are_not_the_same() {
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!same_path(gone(), gone()));
+        assert!(!same_path(Ok("/a/nhc".into()), gone()));
+        assert!(!same_path(Ok("/a/nhc".into()), Ok("/b/nhc".into())));
+        assert!(same_path(Ok("/a/nhc".into()), Ok("/a/nhc".into())));
     }
 
     #[test]
