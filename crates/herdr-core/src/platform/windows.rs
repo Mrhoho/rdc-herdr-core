@@ -360,6 +360,11 @@ impl AsyncListener {
 /// Pipe names vanish with their last handle.
 pub fn remove_endpoint(_: &Path) {}
 
+/// Pipes are already the user's own (no managed build on Windows).
+pub fn peer_allowed<T>(_: &T) -> bool {
+    true
+}
+
 // --- Files -----------------------------------------------------------------
 
 /// Default homes for state and config (XDG_STATE_HOME / XDG_CONFIG_HOME win).

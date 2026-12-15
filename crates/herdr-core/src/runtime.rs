@@ -988,9 +988,17 @@ impl Core {
                 }
             }
         }
+        // Managed: one deadline for all holders, so a handover fits the launch
+        // agent's exit timeout however many holders there are.
+        let deadline = Instant::now() + Duration::from_secs(6);
         for rx in byes {
             // A holder told to shut down ends any unacknowledged programs first.
-            let _ = rx.recv_timeout(Duration::from_secs(6));
+            let wait = if cfg!(feature = "managed") {
+                deadline.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_secs(6)
+            };
+            let _ = rx.recv_timeout(wait);
         }
     }
 

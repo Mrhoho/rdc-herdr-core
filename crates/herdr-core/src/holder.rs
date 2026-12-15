@@ -118,6 +118,9 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     for stream in listener.incoming() {
         let holder = holder.clone();
         let stream = stream?;
+        if !platform::peer_allowed(&stream) {
+            continue;
+        }
         std::thread::spawn(move || {
             if let Err(e) = holder.serve(stream) {
                 let _ = writeln!(io::stderr(), "holder: core connection: {e}");
@@ -441,8 +444,8 @@ impl Holder {
             if st.terms.is_empty() {
                 self.exit();
             }
-            // Managed holders preserve PTYs for an owner to adopt; they never
-            // possess a token and must not silently launch a replacement core.
+            // Managed holders preserve PTYs for the next core to adopt: the
+            // launch agent starts it, never a holder.
             if cfg!(feature = "managed") {
                 continue;
             }

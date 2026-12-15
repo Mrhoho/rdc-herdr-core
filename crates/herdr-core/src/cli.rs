@@ -36,10 +36,6 @@ struct Cli {
     /// JSON output even in a terminal.
     #[arg(long, global = true)]
     json: bool,
-    /// Explicit owner capability for managed lifecycle commands.
-    #[cfg(feature = "managed")]
-    #[arg(long, global = true, hide = true)]
-    owner_token: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -166,7 +162,16 @@ enum Cmd {
         expect: String,
     },
     #[command(hide = true)]
-    Serve,
+    Serve {
+        /// Started by the core's launch agent (Nearshell).
+        #[cfg(feature = "managed")]
+        #[arg(long)]
+        launchd: bool,
+        /// The program launchd ran, which stepped over to the installed copy.
+        #[cfg(feature = "managed")]
+        #[arg(long, requires = "launchd")]
+        via: Option<std::path::PathBuf>,
+    },
     #[command(hide = true)]
     Hold {
         #[arg(long)]
@@ -260,11 +265,7 @@ pub fn main() -> i32 {
         }
     }
     let hold = matches!(&cmd, Some(Cmd::Machine { action }) if action.holds());
-    #[cfg(feature = "managed")]
-    let owner_token = cli.owner_token.as_deref();
-    #[cfg(not(feature = "managed"))]
-    let owner_token = None;
-    let code = match run(cmd, json, asked, owner_token) {
+    let code = match run(cmd, json, asked) {
         Ok(Some(out)) => {
             print(&out, json);
             0
@@ -423,7 +424,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
-fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) -> Result<Option<Out>, RpcError> {
+fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
     if matches!(cmd, Some(Cmd::BuildInfo)) {
         let value = serde_json::to_value(crate::api::build_info()).expect("build identity serializes");
         return Ok(Some(Out { human: value.to_string(), json: value }));
@@ -438,15 +439,20 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
     if matches!(cmd, Some(Cmd::Update { .. })) {
         crate::branding::upstream_distribution()?;
     }
+    // Launchd is a product core's only starter: refused before any path or lock.
+    #[cfg(feature = "managed")]
+    if let Some(Cmd::Serve { launchd, via }) = &cmd {
+        managed::enter_serve(*launchd, via.as_deref())?;
+    }
     let paths = Paths::from_env()?;
-    if !matches!(&cmd, Some(Cmd::Serve | Cmd::Hold { .. } | Cmd::Connect { .. })) {
+    if !matches!(&cmd, Some(Cmd::Serve { .. } | Cmd::Hold { .. } | Cmd::Connect { .. })) {
         crate::platform::legacy_bundle_notice(&paths.state);
     }
     let Some(cmd) = cmd else {
         return bare(&paths, json);
     };
     #[cfg(feature = "managed")]
-    if let Some(out) = managed::command(&paths, &cmd, _owner_token)? {
+    if let Some(out) = managed::command(&paths, &cmd)? {
         return Ok(Some(out));
     }
     let call = |method: &str, params: Value| call(&paths, method, params);
@@ -456,14 +462,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool, _owner_token: Option<&str>) ->
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
         Cmd::BuildInfo => unreachable!("handled before path resolution"),
-        Cmd::Serve => {
+        Cmd::Serve { .. } => {
             #[cfg(feature = "managed")]
-            {
-                crate::owner::authorize(&paths, _owner_token)?;
-                crate::owner::check_launch_env(&paths)?;
+            if let Err(e) = crate::owner::check_launch_env(&paths) {
+                managed::launch_failed(e)?;
             }
             crate::platform::prepare_core();
-            crate::server::serve_owned(_owner_token).map_err(|e| RpcError::internal(e.to_string()))?;
+            crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(None);
         }
         #[cfg(all(feature = "nearshell", not(feature = "managed")))]
@@ -1028,10 +1033,6 @@ pub const API_ONLY: &[&str] = &[
     "terminal.put_chunk",
     "terminal.put_finish",
     "terminal.put_abort",
-    #[cfg(feature = "managed")]
-    "server.authorize",
-    #[cfg(feature = "managed")]
-    "server.start",
 ];
 
 #[cfg(test)]

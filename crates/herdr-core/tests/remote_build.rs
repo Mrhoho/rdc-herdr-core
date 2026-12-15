@@ -309,7 +309,7 @@ fn a_users_own_hc_and_the_remote_core_cannot_see_each_other() {
             .env("XDG_STATE_HOME", user.join("state"))
             .env("XDG_RUNTIME_DIR", user.join("run"));
     };
-    let user_guardian = guardian::Guardian::new(&user, Path::new(&user_bin), None);
+    let user_guardian = guardian::Guardian::new(&user, Path::new(&user_bin), false);
     let user_nonce = user_guardian.nonce.clone();
     let hc = || {
         let mut cmd = Command::new(&user_bin);

@@ -22,6 +22,9 @@ pub fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path
     linux_login::apply(cmd, state);
 }
 
+/// The managed core's launch agent: launchd is its only starter.
+#[cfg(all(target_os = "macos", feature = "managed"))]
+pub mod macos_agent;
 #[cfg(target_os = "macos")]
 mod macos_appkit;
 #[cfg(target_os = "macos")]

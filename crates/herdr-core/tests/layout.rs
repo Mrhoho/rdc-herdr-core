@@ -40,7 +40,7 @@ impl Core {
         scratch::value(self.0.cmd().arg("--json").args(args).output().unwrap())
     }
     fn restart(&self) {
-        scratch::value(self.0.owner_cmd().args(["server", "restart"]).output().unwrap());
+        scratch::value(self.0.cmd().args(["server", "restart"]).output().unwrap());
     }
     fn command(&self) -> std::process::Command {
         self.0.cmd()

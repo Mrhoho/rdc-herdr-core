@@ -52,7 +52,7 @@ impl Session {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         // Sends don't wait for fake agents to settle unless a test asks.
-        let guardian = guardian::Guardian::new(&root, std::path::Path::new(BIN), None);
+        let guardian = guardian::Guardian::new(&root, std::path::Path::new(BIN), false);
         Session { root, env: vec![("HC_SETTLE_MS".into(), "0".into())], bin: BIN.into(), guardian }
     }
 

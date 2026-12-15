@@ -89,8 +89,7 @@ fn scratch_build_has_no_production_fallback_and_cannot_install_upstream() {
     assert_ne!(build["commit"], "runtime-must-not-change-identity");
     assert!(build["config"].as_str().unwrap().ends_with(":scratch-test"));
     s.config(&format!("socket = '{}'", s.socket().display()));
-    error(s.cmd().args(["update"]).output().unwrap(), "managed_by_owner");
-    error(s.owner_cmd().args(["update"]).output().unwrap(), "managed_distribution");
+    error(s.cmd().args(["update"]).output().unwrap(), "managed_distribution");
     let paths = herdr_core::paths::Paths {
         socket: s.socket(),
         holder_socket: s.0.join("h.sock"),
@@ -123,14 +122,14 @@ fn managed_owner_path_resolves_program_and_env_shebang_without_restart() {
     let bin = s.0.join("node bin");
     std::fs::create_dir(&bin).unwrap();
     // Deterministic node CLI stand-in: lookup and /usr/bin/env must both use
-    // the owner's PATH, never the RPC caller's environment.
+    // the launcher's PATH, never the RPC caller's environment.
     std::os::unix::fs::symlink("/bin/sh", bin.join("node")).unwrap();
     let program = bin.join("codex-path-fixture");
     std::fs::write(&program, "#!/usr/bin/env node\nprintf 'DONE=yes\\n' > \"$1\"\n").unwrap();
     herdr_core::platform::make_executable(&program).unwrap();
     let config = |path: &str| format!("socket = '{}'\n[programs.env]\nPATH = '{path}'", s.socket().display());
     s.config(&config("/usr/bin:/bin"));
-    let before = value(s.owner_cmd().env("PATH", "/usr/bin:/bin").args(["server", "start"]).output().unwrap());
+    let before = value(s.cmd().env("PATH", "/usr/bin:/bin").args(["server", "start"]).output().unwrap());
     error(s.cmd().env("PATH", &bin).args(["run", "--bg", "codex-path-fixture"]).output().unwrap(), "spawn_failed");
     let missing = rpc(&s, "machine.exec", json!({"argv":[program]})).unwrap();
     assert_eq!(missing["code"], 127);
@@ -285,29 +284,22 @@ NEARSHELL_HC = '{}'
 }
 
 #[test]
-fn owner_gates_cli_direct_rpc_and_orphaned_tokens_but_not_ordinary_calls() {
+fn only_an_explicit_start_starts_a_core_without_its_launch_agent_and_owner_methods_are_gone() {
     use serde_json::json;
-    let mut s = Scratch::new();
+    let s = Scratch::new();
     s.config(&format!("socket = '{}'", s.socket().display()));
-    let config_before = std::fs::read(s.0.join("config/herdr-core/config.toml")).unwrap();
-    for args in [
-        vec!["server", "status"],
-        vec!["ls"],
-        vec!["run", "--bg", "true"],
-        vec!["serve"],
-        vec!["server", "start"],
-        vec!["server", "stop"],
-        vec!["server", "restart"],
-        vec!["update", "--from", "/no/such/file"],
-        vec!["update", "--version", "0.1.13"],
-    ] {
-        error(s.cmd().args(args).output().unwrap(), "managed_by_owner");
+    // Without a launch agent, nothing starts a core on the side.
+    for args in [vec!["server", "status"], vec!["ls"], vec!["run", "--bg", "true"]] {
+        error(s.cmd().args(args).output().unwrap(), "agent_not_registered");
     }
+    for args in [vec!["update", "--from", "/no/such/file"], vec!["update", "--version", "0.1.13"], vec!["update"]] {
+        error(s.cmd().args(args).output().unwrap(), "managed_distribution");
+    }
+    error(s.cmd().args(["--owner-token", "00", "server", "start"]).output().unwrap(), "usage");
     assert!(!s.socket().exists());
-    assert_eq!(std::fs::read(s.0.join("config/herdr-core/config.toml")).unwrap(), config_before);
-    // Dirty calling environments are cleaned by the explicit owner launcher.
+    // Dirty calling environments are cleaned by the launcher.
     let first = value(
-        s.owner_cmd()
+        s.cmd()
             .env("HC_SECRET", "must-not-leak")
             .env("HC_TERMINAL_ID", "t99")
             .env("HC_SCOPE", "old")
@@ -317,67 +309,33 @@ fn owner_gates_cli_direct_rpc_and_orphaned_tokens_but_not_ordinary_calls() {
             .unwrap(),
     );
     let pid = first["pid"].clone();
-    error(s.owner_cmd().args(["server", "restart", "--fresh"]).output().unwrap(), "invalid_params");
+    assert_eq!(first["launchd"], Value::Null, "started directly, not by a launch agent");
+    assert_eq!(s.start()["pid"], pid, "a running core is kept");
+    error(s.cmd().args(["server", "restart", "--fresh"]).output().unwrap(), "invalid_params");
     assert_eq!(
-        rpc(&s, "server.restart", json!({"owner_token":s.1,"environment":{"PATH":"/usr/bin:/bin"}})).unwrap_err().kind,
+        rpc(&s, "server.restart", json!({"environment":{"PATH":"/usr/bin:/bin"}})).unwrap_err().kind,
         "invalid_params"
     );
     let hello = rpc(&s, "hello", json!({})).unwrap();
     assert!(!hello["features"].as_array().unwrap().iter().any(|f| f == "restart_environment"));
-    assert_eq!(value(s.cmd().args(["server", "status"]).output().unwrap())["pid"], pid);
-    for method in ["server.start", "server.stop", "server.restart", "server.authorize"] {
-        for token in [None, Some("bad"), Some("0000000000000000000000000000000000000000000000000000000000000000")] {
-            assert_eq!(rpc(&s, method, json!({"owner_token":token})).unwrap_err().kind, "managed_by_owner");
-        }
+    for method in ["server.start", "server.authorize"] {
+        assert_eq!(rpc(&s, method, json!({})).unwrap_err().kind, "unknown_method");
     }
-    for args in [["server", "start"], ["server", "stop"], ["server", "restart"]] {
-        error(s.cmd().args(args).output().unwrap(), "managed_by_owner");
-    }
-    assert_eq!(value(s.cmd().args(["server", "status"]).output().unwrap())["pid"], pid);
-    // A second App cannot acquire the same owner inode.
-    let other = std::fs::File::options().write(true).open(s.0.join("owner.lock")).unwrap();
-    assert!(!herdr_core::platform::try_lock(&other));
-    let old = s.1.clone();
-    drop(s.2.take()); // owner crash: ordinary commands keep working
-    value(s.cmd().args(["ls"]).output().unwrap());
     value(s.cmd().args(["run", "--bg", "/bin/sleep", "60"]).output().unwrap());
-    error(s.owner_cmd().args(["server", "restart"]).output().unwrap(), "managed_by_owner");
-    assert!(herdr_core::platform::try_lock(&other));
-    s.2 = Some(other);
-    s.1 = herdr_core::platform::random_hex() + &herdr_core::platform::random_hex();
-    s.config(&format!("socket = '{}'", s.socket().display()));
-    assert_eq!(rpc(&s, "server.restart", json!({"owner_token":old})).unwrap_err().kind, "managed_by_owner");
-    assert_eq!(s.start()["pid"], pid, "new owner adopts a live core without restarting");
-    let restarted = value(s.owner_cmd().env("HC_SECRET", "again").args(["server", "restart"]).output().unwrap());
+    let restarted = value(s.cmd().env("HC_SECRET", "again").args(["server", "restart"]).output().unwrap());
     assert_ne!(restarted["pid"], pid);
     let result = rpc(&s, "machine.exec", json!({"argv":["/usr/bin/env"]})).unwrap();
     let env = String::from_utf8(herdr_core::put::decode(result["stdout"].as_str().unwrap()).unwrap()).unwrap();
     assert!(!env.contains("HC_SECRET="));
     assert!(!env.contains("HC_TERMINAL_ID="));
     assert!(!env.contains("XDG_DATA_HOME="));
-    // Explicit local management and owner rotation share a lock.
-    let operation = herdr_core::owner::operation(
-        &herdr_core::paths::Paths {
-            socket: s.socket(),
-            holder_socket: s.0.join("h.sock"),
-            state: s.0.join("state"),
-            config: s.0.join("config/herdr-core/config.toml"),
-        },
-        Some(&s.1),
-    )
-    .unwrap();
-    error(s.owner_cmd().args(["server", "restart"]).output().unwrap(), "managed_by_owner");
-    let rotation = std::fs::File::options().write(true).open(s.0.join("management.lock")).unwrap();
-    assert!(!herdr_core::platform::try_lock(&rotation), "an authorized CLI operation fences verifier rotation");
-    rpc(&s, "server.authorize", json!({"owner_token":s.1})).unwrap();
-    drop(operation);
-    assert!(herdr_core::platform::try_lock(&rotation));
-    assert_eq!(rpc(&s, "server.authorize", json!({"owner_token":s.1})).unwrap_err().kind, "managed_by_owner");
-    drop(rotation);
+    assert_eq!(value(s.cmd().args(["server", "stop"]).output().unwrap())["stopped"], true);
+    assert!(!s.socket().exists());
+    error(s.cmd().args(["ls"]).output().unwrap(), "agent_not_registered");
 }
 
 #[test]
-fn framed_management_also_requires_an_explicit_owner_capability() {
+fn framed_connections_have_no_owner_methods() {
     use herdr_core::wire;
     use std::io::{Read, Write};
     let s = Scratch::new();
@@ -386,7 +344,7 @@ fn framed_management_also_requires_an_explicit_owner_capability() {
     let mut stream = herdr_core::platform::connect(&s.socket()).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     herdr_core::client::call(&stream, "hello", serde_json::json!({"framed":true})).unwrap();
-    for method in ["server.stop", "server.restart", "server.start", "server.authorize"] {
+    for method in ["server.start", "server.authorize"] {
         let payload =
             serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}})).unwrap();
         stream.write_all(&wire::encode(0, wire::DATA, &payload)).unwrap();
@@ -396,12 +354,12 @@ fn framed_management_also_requires_an_explicit_owner_capability() {
         let mut payload = vec![0; len];
         stream.read_exact(&mut payload).unwrap();
         let value: Value = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(value["error"]["data"]["kind"], "managed_by_owner", "{value}");
+        assert_eq!(value["error"]["data"]["kind"], "unknown_method", "{value}");
     }
 }
 
 #[test]
-fn managed_update_checks_owner_before_swap_and_preserves_ptys() {
+fn managed_update_is_the_apps_and_a_restart_runs_the_installed_copy_keeping_ptys() {
     use serde_json::json;
     let s = Scratch::new();
     let user = Scratch::new();
@@ -409,7 +367,7 @@ fn managed_update_checks_owner_before_swap_and_preserves_ptys() {
     std::fs::create_dir_all(s.0.join("bin")).unwrap();
     let dest = s.0.join("bin/nhc");
     std::fs::copy(env!("CARGO_BIN_EXE_nhc"), &dest).unwrap();
-    let cmd = |owner: bool| {
+    let cmd = || {
         let template = s.cmd();
         let mut c = Command::new(&dest);
         c.env_clear();
@@ -418,56 +376,30 @@ fn managed_update_checks_owner_before_swap_and_preserves_ptys() {
                 c.env(k, v);
             }
         }
-        if owner {
-            c.args(["--owner-token", &s.1]);
-        }
         c
     };
-    let first = value(cmd(true).args(["server", "start"]).output().unwrap());
+    let first = value(cmd().args(["server", "start"]).output().unwrap());
     let running = rpc(&s, "terminal.run", json!({"argv":["/bin/sleep","60"]})).unwrap();
     let before = std::fs::read(&dest).unwrap();
-    // Working executables with incompatible identity must also be refused.
-    let identity = value(s.cmd().args(["build-info", "--json"]).output().unwrap());
-    for field in ["config", "commit"] {
-        let mut wrong_identity = identity.clone();
-        wrong_identity[field] = json!("incompatible");
-        let fake = s.0.join(format!("wrong-{field}"));
-        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", wrong_identity)).unwrap();
-        herdr_core::platform::make_executable(&fake).unwrap();
-        error(
-            cmd(true).args(["update", "--from", fake.to_str().unwrap(), "--force"]).output().unwrap(),
-            "managed_build",
-        );
-        assert_eq!(std::fs::read(&dest).unwrap(), before);
-    }
-
-    let wrong = s.0.join("wrong-build");
-    std::fs::write(&wrong, b"not a core").unwrap();
     for args in [
         vec!["update"],
         vec!["update", "--version", "0.1.13"],
-        vec!["update", "--from", wrong.to_str().unwrap()],
+        vec!["update", "--from", env!("CARGO_BIN_EXE_nhc")],
         vec!["update", "--from", env!("CARGO_BIN_EXE_nhc"), "--force"],
     ] {
-        error(cmd(false).args(args).output().unwrap(), "managed_by_owner");
+        error(cmd().args(args).output().unwrap(), "managed_distribution");
         assert_eq!(std::fs::read(&dest).unwrap(), before);
     }
-    error(cmd(true).args(["update", "--from", wrong.to_str().unwrap()]).output().unwrap(), "managed_build");
-    assert_eq!(std::fs::read(&dest).unwrap(), before);
-    let update = cmd(true)
-        .args(["update", "--from", env!("CARGO_BIN_EXE_nhc")])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    error(cmd(false).args(["server", "restart"]).output().unwrap(), "managed_by_owner");
-    let updated = value(update.wait_with_output().unwrap());
-    assert_ne!(updated["pid"], first["pid"]);
-    let after = rpc(&s, "terminal.get", json!({"terminal":running["address"]})).unwrap();
-    assert_eq!(after["pid"], running["pid"]);
-    let after_env = s.0.join("after-update.env");
+    // The App replaces the installed file, then restarts the core.
+    let replaced = s.0.join("replacement");
+    std::fs::copy(env!("CARGO_BIN_EXE_nhc"), &replaced).unwrap();
+    std::fs::rename(replaced, &dest).unwrap();
+    let restarted = value(cmd().args(["server", "restart"]).output().unwrap());
+    assert_ne!(restarted["pid"], first["pid"]);
+    assert_eq!(rpc(&s, "terminal.get", json!({"terminal":running["address"]})).unwrap()["pid"], running["pid"]);
+    let after_env = s.0.join("after-restart.env");
     value(
-        cmd(false)
+        cmd()
             .args([
                 "run",
                 "--bg",
@@ -484,12 +416,6 @@ fn managed_update_checks_owner_before_swap_and_preserves_ptys() {
     }
     assert!(!env.lines().any(|l| l.starts_with("HC_SOCKET=") || l.starts_with("HC_SESSION=")));
     assert!(env.contains(&format!("HC_TERMINAL_SOCKET={}\n", s.socket().display())));
-    // The installed file may already have been replaced before an owner restart.
-    let replaced = s.0.join("replacement");
-    std::fs::copy(env!("CARGO_BIN_EXE_nhc"), &replaced).unwrap();
-    std::fs::rename(replaced, &dest).unwrap();
-    value(cmd(true).args(["server", "restart"]).output().unwrap());
-    assert_eq!(rpc(&s, "terminal.get", json!({"terminal":running["address"]})).unwrap()["pid"], running["pid"]);
 }
 
 #[test]
@@ -510,7 +436,7 @@ fn user_hc_in_a_second_scratch_root_stays_independent_inside_managed_terminals()
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &user.0)
-            .env("NEARSHELL_TEST_SESSION_ID", &user.3.nonce)
+            .env("NEARSHELL_TEST_SESSION_ID", &user.1.nonce)
             .env("XDG_CONFIG_HOME", user.0.join("config"))
             .env("XDG_STATE_HOME", user.0.join("state"))
             .env("XDG_DATA_HOME", user.0.join("data"))
@@ -519,7 +445,7 @@ fn user_hc_in_a_second_scratch_root_stays_independent_inside_managed_terminals()
         cmd
     };
     user.config(&format!("socket = '{}'", user.socket().display()));
-    guardian::Guardian::register(&user.0, std::path::Path::new(&user_bin), None);
+    guardian::Guardian::register(&user.0, std::path::Path::new(&user_bin), false);
     std::fs::create_dir_all(user.0.join("bin")).unwrap();
     std::os::unix::fs::symlink(&user_bin, user.0.join("bin/hc")).unwrap();
     s.config(&format!(
@@ -562,7 +488,7 @@ NEARSHELL_HC = '{}'
     assert_eq!(got_user["pid"], user_status["pid"]);
     assert_eq!(got_own["pid"], status["pid"]);
     assert!(value(user_cmd().args(["ls"]).output().unwrap())["terminals"].as_array().unwrap().is_empty());
-    value(s.owner_cmd().args(["server", "stop"]).output().unwrap());
+    value(s.cmd().args(["server", "stop"]).output().unwrap());
     assert_eq!(value(user_cmd().args(["server", "status"]).output().unwrap())["pid"], user_status["pid"]);
 }
 
@@ -579,7 +505,7 @@ fn a_managed_holder_preserves_ptys_without_autostarting_core() {
     // Holder's normal crash-restart grace is 3 seconds. Cross it before
     // observing the absence of an auto-start and the still-live program.
     std::thread::sleep(std::time::Duration::from_secs(4));
-    error(s.cmd().args(["server", "status"]).output().unwrap(), "managed_by_owner");
+    error(s.cmd().args(["server", "status"]).output().unwrap(), "agent_not_registered");
     assert_eq!(unsafe { libc::kill(terminal["pid"].as_i64().unwrap() as i32, 0) }, 0);
     let next = s.start();
     assert_ne!(next["pid"], status["pid"]);
@@ -587,13 +513,14 @@ fn a_managed_holder_preserves_ptys_without_autostarting_core() {
 }
 
 #[test]
-fn managed_schema_publishes_owner_parameters() {
+fn managed_schema_has_no_owner_capability_and_reports_the_launch_agent() {
     let schema = herdr_core::api::openrpc();
-    for method in ["server.stop", "server.restart", "server.start", "server.authorize"] {
-        let entry = schema["methods"].as_array().unwrap().iter().find(|m| m["name"] == method).unwrap();
-        let text = serde_json::to_string(entry).unwrap();
-        assert!(text.contains("owner_token"), "{text}");
-    }
+    let text = serde_json::to_string(&schema).unwrap();
+    assert!(!text.contains("owner_token"), "{text}");
+    let methods = schema["methods"].as_array().unwrap();
+    assert!(!methods.iter().any(|m| m["name"] == "server.start" || m["name"] == "server.authorize"));
+    let status = &schema["components"]["schemas"]["StatusResult"]["properties"]["launchd"];
+    assert!(!status.is_null(), "{}", schema["components"]["schemas"]["StatusResult"]);
 }
 
 #[test]
@@ -683,7 +610,7 @@ fn managed_marked_paint_negotiates_and_survives_split_and_coalesced_frames() {
 }
 
 #[test]
-fn previous_managed_holder_survives_a_new_binary_owner_restart() {
+fn previous_managed_holder_survives_a_new_binary_restart() {
     let Some(old) = std::env::var_os("NEARSHELL_HC_OLD_MANAGED_TEST_BIN") else {
         eprintln!("skipped: supply a previous managed-test binary in NEARSHELL_HC_OLD_MANAGED_TEST_BIN");
         return;
@@ -701,9 +628,9 @@ fn previous_managed_holder_survives_a_new_binary_owner_restart() {
                 command.env(key, value);
             }
         }
-        command.args(["--owner-token", &s.1]);
         command
     };
+    // The previous build must already start without an owner token.
     let before = value(cmd().args(["server", "start"]).output().unwrap());
     let terminal = rpc(
         &s,
@@ -738,11 +665,12 @@ fn previous_managed_holder_survives_a_new_binary_owner_restart() {
     assert_ne!(new["pid"], terminal["pid"]);
 }
 
-/// In the owning App's coalition, a Dock force quit of the App, or of any
-/// program run from a terminal, ends the core and every terminal with it.
+/// In the starting App's coalition, a Dock force quit of the App, or of any
+/// program run from a terminal, ends the core and every terminal with it. A
+/// test core started directly leaves it through a one-shot launchd job.
 #[cfg(target_os = "macos")]
 #[test]
-fn managed_core_leaves_the_owner_coalition_and_keeps_its_token_off_argv() {
+fn a_directly_started_managed_core_leaves_the_starters_coalition() {
     use serde_json::json;
     fn coalition(pid: i64) -> u64 {
         let mut info = [0u64; 5];
@@ -760,7 +688,7 @@ fn managed_core_leaves_the_owner_coalition_and_keeps_its_token_off_argv() {
     let s = Scratch::new();
     s.config(&format!("socket = '{}'", s.socket().display()));
     let core = s.start()["pid"].as_i64().unwrap();
-    s.3.observe(&[core]);
+    s.1.observe(&[core]);
     if coalition(core) == coalition(std::process::id() as i64) {
         let log = std::fs::read_to_string(s.0.join("state/herdr-core/default/core.log")).unwrap_or_default();
         if log.contains("launchctl bootstrap")
@@ -769,20 +697,17 @@ fn managed_core_leaves_the_owner_coalition_and_keeps_its_token_off_argv() {
             eprintln!("skipping: bootstrap denied by this environment");
             return;
         }
-        panic!("managed core did not leave the owner's coalition");
+        panic!("managed core did not leave the starter's coalition");
     }
-    let argv = Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &core.to_string()]).output().unwrap();
-    let argv = String::from_utf8(argv.stdout).unwrap();
-    assert!(!argv.is_empty() && !argv.contains(&s.1), "owner token visible in the core's arguments");
     let jobs = String::from_utf8(Command::new("/bin/launchctl").arg("list").output().unwrap().stdout).unwrap();
     assert!(!jobs.lines().any(|line| line.contains("com.nearshell.core.") && line.starts_with(&core.to_string())));
     assert!(!jobs.contains("dev.herdr.core."), "a Nearshell core never uses upstream job labels");
 
     let terminal = rpc(&s, "terminal.run", json!({"argv":["/bin/sleep","60"]})).unwrap();
     let program = terminal["pid"].as_i64().unwrap();
-    assert_eq!(coalition(program), coalition(core), "terminals belong to the core, not the owner");
+    assert_eq!(coalition(program), coalition(core), "terminals belong to the core, not the starter");
     // The holder is the coalition's registered app, never a Dock icon.
-    let holder = value(s.owner_cmd().args(["server", "status"]).output().unwrap())["holder"]["pid"].as_i64().unwrap();
+    let holder = value(s.cmd().args(["server", "status"]).output().unwrap())["holder"]["pid"].as_i64().unwrap();
     let asn = String::from_utf8(
         Command::new("/usr/bin/lsappinfo").arg("find").arg(format!("pid={holder}")).output().unwrap().stdout,
     )
@@ -793,6 +718,6 @@ fn managed_core_leaves_the_owner_coalition_and_keeps_its_token_off_argv() {
     assert!(kind.contains("UIElement"), "holder registration: {asn} {kind}");
     // Starting at all proves the launcher's own environment stayed behind: the
     // scratch launcher carries XDG_RUNTIME_DIR, which check_launch_env refuses.
-    let status = value(s.owner_cmd().args(["server", "status"]).output().unwrap());
+    let status = value(s.cmd().args(["server", "status"]).output().unwrap());
     assert_eq!(status["pid"].as_i64(), Some(core));
 }

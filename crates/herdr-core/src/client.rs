@@ -196,13 +196,16 @@ fn the_build_is_named_by_the_linkers_build_id() {
 }
 
 pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
-    if cfg!(feature = "managed") {
-        return Err(RpcError::new(
-            "managed_by_owner",
-            "this core is managed by Nearshell",
-            "open Nearshell to start its core",
-        ));
-    }
+    // A managed core is its launch agent's to start. A test build without one
+    // starts only on an explicit `server start` (as fixtures do), never here.
+    #[cfg(feature = "managed")]
+    let _ = paths;
+    #[cfg(feature = "managed")]
+    return match crate::platform::macos_agent::label() {
+        Some(label) => crate::platform::macos_agent::kickstart(&label, false),
+        None => Err(crate::platform::macos_agent::not_registered()),
+    };
+    #[cfg(not(feature = "managed"))]
     spawn_detached(paths, &["serve"], "core.log").map_err(|e| unavailable(format!("cannot start core: {e}")))
 }
 
@@ -220,9 +223,7 @@ pub fn spawn_detached(paths: &Paths, args: &[&str], log: &str) -> std::io::Resul
     }
     #[cfg(feature = "managed")]
     if args.first() == Some(&"serve") {
-        let token = args.windows(2).find(|pair| pair[0] == "--owner-token").map(|pair| pair[1]);
-        crate::owner::authorize(paths, token).map_err(|_| std::io::Error::other("managed_by_owner"))?;
-        cmd.env_clear().envs(crate::owner::launch_env(paths).map_err(|_| std::io::Error::other("managed_by_owner"))?);
+        cmd.env_clear().envs(crate::owner::launch_env(paths).map_err(|e| std::io::Error::other(e.kind))?);
     }
     // Remote: nothing of the user's hc, a login profile's or a terminal's.
     #[cfg(all(feature = "nearshell", not(feature = "managed")))]

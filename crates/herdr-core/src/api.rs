@@ -95,12 +95,6 @@ methods! { Ctx<'_>;
     "hello" => hello, HelloParams => HelloResult,
         "Handshake: protocol generation, core identity, methods and features. `framed: true` switches the connection to framed mode.",
         errors ["unsupported_generation"];
-    #[cfg(feature = "managed")]
-    "server.authorize" => server_authorize, ManagementParams => Empty,
-        "Check the explicit owner capability before management or a binary swap.", errors ["managed_by_owner"];
-    #[cfg(feature = "managed")]
-    "server.start" => server_start, ManagementParams => StatusResult,
-        "Authorize an explicit start against an already running managed core.", errors ["managed_by_owner"];
     #[cfg(feature = "nearshell")]
     "connection.declare" => connection_declare, Declared => Declared,
         "Say which device this connection acts for: only as its first request, and only once. A connection that declares none acts for this machine's own user.",
@@ -337,12 +331,12 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         installed_by: crate::client::installed_by().map(String::from),
         keeps_running_after_logout,
         logout_linger_user,
+        #[cfg(feature = "managed")]
+        launchd: crate::platform::macos_agent::info(),
     })
 }
 
 async fn server_stop(core: Ctx<'_>, _p: ManagementParams) -> Result<StopResult, RpcError> {
-    #[cfg(feature = "managed")]
-    let _owner_lease = crate::owner::authorize(&core.paths, _p.owner_token.as_deref())?;
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(RpcError::new("unavailable", "the core is restarting", "run it again once it has restarted"));
     }
@@ -354,12 +348,15 @@ async fn server_stop(core: Ctx<'_>, _p: ManagementParams) -> Result<StopResult, 
 }
 
 async fn server_restart(core: Ctx<'_>, p: RestartParams) -> Result<StopResult, RpcError> {
-    #[cfg(feature = "managed")]
-    let _owner_lease = crate::owner::authorize(&core.paths, p.owner_token.as_deref())?;
+    // A product core's restarts are its launch agent's (`server restart` is a
+    // kickstart): a core it did not start would be a second one.
     #[cfg(feature = "managed")]
     {
+        if !cfg!(feature = "nearshell-test") {
+            return Err(crate::platform::macos_agent::not_launched());
+        }
         if p.environment.is_some() {
-            return Err(RpcError::invalid_params("managed restart environment comes from owner"));
+            return Err(RpcError::invalid_params("a managed core's environment comes from its launcher"));
         }
         let st = core.lock();
         if st.stopping || core.restart.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -890,15 +887,4 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
 
 async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {
     Ok(openrpc())
-}
-
-#[cfg(feature = "managed")]
-async fn server_authorize(core: Ctx<'_>, p: ManagementParams) -> Result<Empty, RpcError> {
-    let _owner_lease = crate::owner::authorize(&core.paths, p.owner_token.as_deref())?;
-    Ok(Empty {})
-}
-#[cfg(feature = "managed")]
-async fn server_start(core: Ctx<'_>, p: ManagementParams) -> Result<StatusResult, RpcError> {
-    let _owner_lease = crate::owner::authorize(&core.paths, p.owner_token.as_deref())?;
-    server_status(core, Empty {}).await
 }

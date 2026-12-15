@@ -42,18 +42,11 @@ type Reader = BufReader<platform::AsyncRead>;
 type Writer = platform::AsyncWrite;
 
 pub fn serve() -> io::Result<()> {
-    serve_owned(None)
-}
-
-pub fn serve_owned(_owner_token: Option<&str>) -> io::Result<()> {
     platform::raise_nofile_limit();
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     #[cfg(feature = "managed")]
-    let startup_lease =
-        crate::owner::authorize(&paths, _owner_token).map_err(|_| io::Error::other("managed_by_owner"))?;
-    #[cfg(feature = "managed")]
     {
-        crate::owner::check_launch_env(&paths).map_err(|_| io::Error::other("managed_by_owner"))?;
+        crate::owner::check_launch_env(&paths).map_err(|e| io::Error::other(e.kind))?;
     }
     paths.create_dirs()?;
     let mut lock =
@@ -66,6 +59,11 @@ pub fn serve_owned(_owner_token: Option<&str>) -> io::Result<()> {
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
     // adopting would take its holders and end their programs.
     if crate::client::connect_existing(&paths).is_some() {
+        // Under launchd, trying again would only find it again.
+        #[cfg(feature = "managed")]
+        if platform::macos_agent::info().is_some() {
+            platform::macos_agent::give_up("another core already listens at this socket");
+        }
         return Err(io::Error::other(format!("another core already listens at {}", paths.socket.display())));
     }
     // Where we listen, for clients whose env points elsewhere.
@@ -80,8 +78,6 @@ pub fn serve_owned(_owner_token: Option<&str>) -> io::Result<()> {
     // Adopt the holder's terminals before anyone can talk to us.
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
-    #[cfg(feature = "managed")]
-    drop(startup_lease);
 
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;

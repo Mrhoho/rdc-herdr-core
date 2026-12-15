@@ -7,14 +7,13 @@ installs from HEAD of this checkout.
 Round a: a product remote build as the hub, in one container, reaches a far
 account in another with plain `ssh far` (the hub account's own ssh config,
 key and known_hosts, all generated here).
-Round b (macOS): a managed-test hub on this Mac, started by a scripted owner,
+Round b (macOS): a managed-test hub on this Mac, started by the script,
 reaches a Linux container through /usr/bin/ssh with a config of its own; the
 user's ~/.ssh, agent and keychain are never used.
 
 Every container, network and core it starts is removed again (images stay,
 `--remove-images` drops them)."""
 import argparse
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -22,7 +21,6 @@ import os
 import pathlib
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import subprocess
@@ -95,7 +93,7 @@ def check(cond, what):
 
 
 def run(args, check_rc=True, input=None, env=None, timeout=900):
-    shown = ["<token>" if i and str(args[i - 1]) == "--owner-token" else str(a) for i, a in enumerate(args)]
+    shown = [str(a) for a in args]
     LOG.raw("$ " + " ".join(shlex.quote(a) for a in shown))
     out = subprocess.run([str(a) for a in args], input=input, capture_output=True, env=env, timeout=timeout)
     stdout, stderr = out.stdout.decode(errors="replace"), out.stderr.decode(errors="replace")
@@ -422,25 +420,21 @@ class LinuxHub(Hub):
 class MacHub(Hub):
     def __init__(self, root, shim, binary):
         self.root, self.binary, self.socket = root, binary, str(root / "run/c.sock")
-        self.token = secrets.token_hex(32)
         self.env = {"PATH": f"{shim}:/usr/bin:/bin:/usr/sbin:/sbin", "NEARSHELL_HC_TEST_ROOT": str(root),
                     "HOME": str(root / "wrong-home"), "LANG": "en_US.UTF-8", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
         (root / "config/herdr-core").mkdir(parents=True, mode=0o700)
         os.chmod(root, 0o700)
-        # The owner's lock, held by this process for the hub's lifetime.
-        self.lock = (root / "owner.lock").open("a")
-        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def configure(self, payloads):
-        verifier = hashlib.sha256(self.token.encode()).hexdigest()
         (self.root / "config/herdr-core/config.toml").write_text(
-            f"socket = '{self.root}/run/c.sock'\nowner_token_sha256 = '{verifier}'\nremote_payloads = '{payloads}'\n")
+            f"socket = '{self.root}/run/c.sock'\nremote_payloads = '{payloads}'\n")
 
     def nhc(self, *args, check_rc=True):
         return run([self.binary, *args], check_rc=check_rc, env=self.env)
 
     def owner(self, *args):
-        return run([self.binary, "--owner-token", self.token, *args], env=self.env)
+        """Lifecycle commands: a scratch hub without a launch agent starts directly."""
+        return run([self.binary, *args], env=self.env)
 
     def python(self, code, *args):
         return run([sys.executable, "-I", "-c", code, *args])[1]
@@ -747,7 +741,7 @@ def round_b(work, builds, arch, keys):
             flows.agent_scenario(hub, box, b, port, keys, label)
         finally:
             if (root / "run/c.sock").exists():
-                run([hub.binary, "--owner-token", hub.token, "server", "stop"], env=hub.env, check_rc=False)
+                run([hub.binary, "server", "stop"], env=hub.env, check_rc=False)
             for m in (root / "run").glob("ssh-*"):
                 run(["/usr/bin/ssh", "-F", b / "ssh_config", "-S", m, "-O", "exit", "far"], check_rc=False)
             hubs = str(builds / "hub-")

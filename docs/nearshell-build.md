@@ -8,7 +8,7 @@
 
 默认 `cargo build --bin herdr-core` 保持 `hc` 命令名称及 HC_SESSION、HC_SOCKET、XDG 规则。
 
-Nearshell 使用 `cargo build --locked --features managed --bin nhc`（只支持 macOS）。`managed` 隐含 `nearshell`：`nearshell` 负责身份隔离（`nhc` 命名、私有寻址、拒绝地址覆盖、禁用上游分发、构建身份必填与 `config` 后缀，`nhc` 目标也只要求它）；`managed` 再加 owner 生命周期与 `[programs]` 程序环境。只开 `nearshell` 不开 `managed` 的是[远端构建](#远端构建linux)，`build.rs` 只允许 Linux 目标，其他目标构建失败。必须在构建环境指定：
+Nearshell 使用 `cargo build --locked --features managed --bin nhc`（只支持 macOS）。`managed` 隐含 `nearshell`：`nearshell` 负责身份隔离（`nhc` 命名、私有寻址、拒绝地址覆盖、禁用上游分发、构建身份必填与 `config` 后缀，`nhc` 目标也只要求它）；`managed` 再加 launchd 生命周期（[下文](#managed-lifecycle-launch-agent)）与 `[programs]` 程序环境。只开 `nearshell` 不开 `managed` 的是[远端构建](#远端构建linux)，`build.rs` 只允许 Linux 目标，其他目标构建失败。必须在构建环境指定：
 
 | 变量 | 契约 |
 |---|---|
@@ -38,7 +38,7 @@ HC_SESSION、HC_SOCKET 只要存在（包括空值）就返回 `managed_address_
 
 ## 命名与隔离
 
-Nearshell CLI 的版本前缀、help、skill、固定提示与内置模板说明使用 `nhc`。用户模板、程序输出、协议标签与数据键保持原值。远端拨号只用[绝对路径](#机器拨号与版本校验)，不回退 `hc` 或 `herdr-core`；上游下载器及向上游安装目录复制二进制的功能返回 `managed_distribution`，防止写入用户自装副本；`update` 不带 `--from` 在任何动作之前就返回它（上游会先重启较旧的 core）。远端构建的 `update`（带不带 `--from` 都一样）同样在任何动作之前返回 `managed_distribution`：远端 core 只经 hub 的[安装](#机器安装与更新)替换。A2 的 owner 鉴权、禁止自启及程序环境契约见下文。
+Nearshell CLI 的版本前缀、help、skill、固定提示与内置模板说明使用 `nhc`。用户模板、程序输出、协议标签与数据键保持原值。远端拨号只用[绝对路径](#机器拨号与版本校验)，不回退 `hc` 或 `herdr-core`；上游下载器及向上游安装目录复制二进制的功能返回 `managed_distribution`，防止写入用户自装副本；`update` 不带 `--from` 在任何动作之前就返回它（上游会先重启较旧的 core）。远端构建的 `update`（带不带 `--from` 都一样）同样在任何动作之前返回 `managed_distribution`：远端 core 只经 hub 的[安装](#机器安装与更新)替换。managed 的 launchd 生命周期及程序环境契约见下文。
 
 所有 Nearshell 构建使用自己的名字：systemd 单元 `nearshell-<serve|hold>-<随机>` 与关机守护单元 `nearshell-shutdown-<hash>.service`，“没有 systemd 用户管理器”的提示以 `nhc:` 开头，替换二进制的临时文件为 `.nhc.new.<pid>`，远端“未安装”标记为 `the Nearshell remote core is not installed here`，`hc_missing` 的提示指向在 Nearshell 里添加机器。默认构建保持 `hc-…`、`.herdr-core.new.*` 与上游文案。
 
@@ -70,7 +70,7 @@ home 取自账户数据库（`getpwuid_r`），不读 `HOME`；XDG 变量不改�
 
 ### 生命周期
 
-与上游相同：`connect` 及其他普通命令在 core 未运行时启动它（Linux 有 systemd 用户管理器时作为用户服务，否则作为独立进程），holder 在 core 崩溃后把它拉起；`server restart`、`server stop` 不需要 token，重启期间 PTY 由 holder 保留；linger 处理与 `keeps_running_after_logout` 照上游；`restart --fresh` 与重启环境可用。
+与上游相同：`connect` 及其他普通命令在 core 未运行时启动它（Linux 有 systemd 用户管理器时作为用户服务，否则作为独立进程），holder 在 core 崩溃后把它拉起；`server restart`、`server stop` 不需要任何凭据，重启期间 PTY 由 holder 保留；linger 处理与 `keeps_running_after_logout` 照上游；`restart --fresh` 与重启环境可用。
 
 core 与 holder 的启动环境不继承任何 `HC_*`（只保留 core 自己设置的 `HC_RUNTIME`），包括 SSH 首次启动时从登录 shell 导入的变量；`HC_SESSION`、`HC_SOCKET` 始终列入 systemd 的 `UnsetEnvironment`，用户管理器里的同名变量也进不了服务。重启恢复的环境同样去掉 `HC_*`。
 
@@ -322,56 +322,69 @@ Keep re-reads configuration, re-computes terminal identity, and persists only th
 per-call override in `restart_env`. Invalid new configuration leaves recovery
 pending rather than spawning with private/default environment values.
 
-## Managed owner lifecycle (P4)
+## Managed lifecycle: launch agent
 
 Managed is a build feature, not a runtime flag that a CLI caller can disable.
-Default builds keep upstream auto-start and management behavior. Managed ordinary
-commands work while core is alive; they never auto-start it. Holders keep PTYs
-alive after core loss, but wait for an owner to start a new core.
+Default builds keep upstream auto-start and management behavior. A managed core
+has exactly one starter: its launch agent, `<bundle id>.core`, which the App
+bundle carries (`Contents/Library/LaunchAgents/<bundle id>.core.plist`) and
+registers. There is no owner capability: any process of the same user may start,
+stop or restart the core, as with upstream.
 
-The App launcher must implement this contract (all files under the compiled
-AppSupport root, not its socket cleanup directory):
+- **Agent.** The plist runs the bundle's `Contents/Resources/HerdrCore/nhc`
+  (`BundleProgram`) as `serve --launchd` with `RunAtLoad`, `KeepAlive {SuccessfulExit:
+  false}`, `ProcessType Interactive`, `AbandonProcessGroup`, `Umask 18`,
+  `ExitTimeOut 60` and standard streams on `/dev/null`.
+- **Step over.** `serve --launchd` accepts only a child of launchd whose
+  `XPC_SERVICE_NAME` is the agent's label. Before any thread it resolves the
+  compiled root and `exec`s `<root>/bin/nhc serve --launchd --via <bundle nhc>`
+  (same pid) with launchd's environment minus `HC_*`, `XDG_*`, `XPC_FLAGS` and
+  terminal identity, `XPC_SERVICE_NAME=0`, the two private XDG roots and
+  `HC_RUNTIME=1`; its stderr goes to `state/.../core.log`. The installed copy
+  checks it is `<root>/bin/nhc`, so the core and every holder run the copy the
+  App installed. `server.status` reports `launchd: {label, via}` (null for a
+  core started otherwise).
+- **Refusals.** A product `serve` that is not `serve --launchd`, or is from anything
+  but launchd, returns `managed_launch` before resolving any path. A
+  launchd-started core exits 0 on a permanent failure (wrong label, missing
+  config or installed copy, launch environment, another core already listening
+  at its socket, core.lock held by another core), so the agent does not loop.
+  The `server.restart` RPC returns `managed_launch` in product builds (a
+  restart is the agent's).
+- **Lifecycle commands.** A command finding no core asks launchd to start the
+  agent (`launchctl kickstart gui/<uid>/<label>`); if launchd does not know it,
+  `agent_not_registered`. `server start` does the same and returns the status.
+  `server restart` is `kickstart -k`: SIGTERM is the core's planned handover,
+  so holders keep every PTY and screen; it returns the new core's status.
+  `server stop` is the `server.stop` RPC with the completion barrier below; the
+  core exits 0 and stays down until the next start. `update` returns
+  `managed_distribution`: the App replaces `<root>/bin/nhc` and restarts.
+  Holders never start a core.
+- **Handover time.** On SIGTERM all holders share one 6 s goodbye deadline (plus
+  at most two 6 s sweep waits), well inside `ExitTimeOut`.
+- **Peers.** The core and holder sockets accept only connections from the same
+  user (`getpeereid`), besides the private socket directory.
+- **Old configs.** A config's `owner_token_sha256` from an older App is ignored.
+- **Test builds.** `nearshell-test` builds (`managed-test`) may also run `serve`
+  directly. Without an agent label a test core starts only on an explicit
+  `server start`/`server restart` (through a one-shot launchd job that leaves the
+  starter's coalition, as before); ordinary commands then return
+  `agent_not_registered`. A test may give its core an agent with
+  `NEARSHELL_HC_TEST_LAUNCHD_LABEL=<bundle id>.core.<suffix>` in the agent's and
+  the CLI's environment; the lifecycle commands then go through launchd as in a
+  product build.
 
-1. Open `owner.lock` without replacing its inode; acquire exclusive nonblocking
-   flock and hold it for the App lifetime. A second App is a client only.
-2. Before replacing a verifier, acquire exclusive `management.lock` (never
-   replace its inode). Every accepted management operation holds a shared lease
-   on this lock, including server validation; rotation waits for those operations.
-   CLI lifecycle commands additionally acquire exclusive `lifecycle.lock` to
-   serialize start/stop/restart/update. Direct App lifecycle RPCs must similarly
-   hold a shared management lease and exclusive lifecycle lock through the reply
-   and service EOF plus release of the existing core.lock inode. Release both before invoking a CLI lifecycle command, which
-   acquires them itself. A new owner begins work only after verifier publication.
-3. Generate 32 random bytes, encode as 64 hex characters, keep this token in
-   owner memory only. Atomically write its lowercase SHA-256 hex digest into
-   top-level `owner_token_sha256` in private config.toml. This is a verifier,
-   not a token file. Rotate it on every owner takeover, including a surviving
-   core; old tokens then fail. Release management.lock after config publication.
-4. Invoke `nhc server start|stop|restart --owner-token TOKEN` or
-   `nhc update --from FILE --owner-token TOKEN`. The option is explicit,
-   never read from environment/config/token files. Do not log commands containing
-   it. The server requires the same `owner_token` parameter on stop/restart,
-   start (against an existing core), and `server.authorize` (pre-swap check).
-
-Authorization requires both a matching verifier and a currently locked
-owner.lock. Missing/invalid capability, orphaned verifier, or conflicting CLI
-management returns `managed_by_owner`, with fixed text. Plain and framed RPC use
-identical checks before lifecycle side effects. Each CLI operation checks the
-live server as well as local config. `server.status` remains public.
-
-Managed CLI stop/restart prepares its read timeout before sending the request:
+Managed CLI stop prepares its read timeout before sending the request:
 on macOS, setting SO_RCVTIMEO after the peer closes can return EINVAL even for a
 clean EOF. A successful response acknowledges the operation; it does not alone
 prove service departure. The CLI then observes EOF and acquires the existing
-`state/herdr-core/default/core.lock` inode, opened before the request. It releases
-that lease before owner start. With no reachable listener, `stopped:false` is
+`state/herdr-core/default/core.lock` inode, opened before the request. With no
+reachable listener, `stopped:false` is
 returned only if core.lock is absent or available; an unreachable service still
 holding the lock is unconfirmed, not evidence of completed departure.
 The request/response read and the completion wait
 are each bounded by 30 seconds; waiting for completion never resends the request.
 
-- `managed_by_owner` still means the owner capability/lease check rejected an
-  operation; no IO failure in shutdown completion is reclassified as denial.
 - `managed_shutdown_unconfirmed` means preparation failed or no successful
   acknowledgement was confirmed. The effect can be unknown; inspect state first.
 - `managed_shutdown_incomplete` means acknowledgement was received but the pinned
@@ -379,44 +392,23 @@ are each bounded by 30 seconds; waiting for completion never resends the request
   files; a disconnected client socket is not a cleanup barrier.
 - `managed_shutdown_transport` means acknowledgement and service-lock release
   were both observed, but the transport ended abnormally (or sent extra bytes).
-  This is a completed service departure with a transport error, not a permission
-  rejection; do not resend shutdown. A restart/update reports this state without
-  automatically starting another core, leaving the next step to owner recovery.
+  This is a completed service departure with a transport error; do not resend
+  shutdown.
 
 These completion codes are CLI observations; direct RPC still acknowledges the
 server operation and its caller must enforce the departure barrier itself.
 
-Owner start/restart strips all inherited HC_* and XDG_* plus terminal identity,
-then sets only the private XDG_CONFIG_HOME/XDG_STATE_HOME (HC_RUNTIME is added
-internally for the daemon). Other launcher environment values form the program
-base. Programs receive their user XDG via P3. Direct hidden `serve` requires both
-explicit authorization and this clean environment. The owner token is never in
-program/holder environments or restart_env. `server::serve()` without a token
-cannot start a managed core.
+The launch environment strips all inherited HC_* and XDG_* plus terminal
+identity, then sets only the private XDG_CONFIG_HOME/XDG_STATE_HOME (and
+HC_RUNTIME). Other launcher values form the program base. Programs receive
+their user XDG via P3. Hidden `serve` refuses any other environment
+(`managed_launch`).
 
-**替换受管副本后必须 owner restart 才能新建终端。** 受管路径统一为
+**替换受管副本后必须重启才能新建终端。** 受管路径统一为
 `<root>/bin/nhc`。即使 R 与 B 的 P8 身份和 hash 完全相同，只要 D 不同或损坏，
-也必须先原子复制可信 B 为 D，再由 owner 计划内 restart；待确认新 core 身份后才能
+也必须先原子复制可信 B 为 D，再计划内重启（launch agent 的 `kickstart -k`）；待确认新 core 身份后才能
 继续新建终端。已有 PTY 由 holder 保留，不修改 holder 的构建身份校验。
 不要把“旧终端仍存活”视为新 core/holder 已可接收新任务。
-
-Managed update only replaces `<root>/bin/nhc`. It rejects other config
-identities, lower releaseSeq, or unequal identities at equal releaseSeq, even
-with --force. It reads candidate, installed and running identities; checks the
-staged candidate and installed identity again; then revalidates local and live
-server authorization immediately before the atomic rename. Refused authorization
-or incompatible build leaves installed bytes unchanged. Already-replaced copies
-must be restarted explicitly before creating new terminals; PTYs remain in holders. A failure after rename is
-reported (it is not rolled back); the App's three-party recovery decision in the
-design handles that state. Only --from is supported; upstream distribution paths
-remain disabled. Build identity is not a signature/hash check: the App must
-validate its bundled artifact before passing it to update (A5).
-
-This is a cooperative same-user owner capability, not a sandbox against arbitrary
-code running as the same OS user. The owner must follow the shared/exclusive lease and
-lifecycle lock ordering above; a command authorized before owner death may
-finish, and the next owner waits for that operation before rotating the verifier.
-Group B must implement the lock lifetime and atomic config publication above.
 
 Run `just managed-check` on macOS with the same Zig as `just check`. It freezes a
 default-build hc in scratch before compiling managed-test; the cross-distribution
@@ -478,6 +470,6 @@ entire replay. Unmarked viewers keep upstream behavior.
 
 ## nhc 命令与环境
 
-managed命令为nhc，不提供旧名或hc别名；NEARSHELL_HC仍是绝对命令入口。App owner负责在programs.env里前置私有bin并写入NEARSHELL_HC。run/exec/keep均重新读取config，新程序采用新环境，已有PTY进程不受追溯修改。改名时App先验签安装nhc、按既有owner restart保留旧PTY，再删除其私有bin旧入口。
+managed命令为nhc，不提供旧名或hc别名；NEARSHELL_HC仍是绝对命令入口。App负责在programs.env里前置私有bin并写入NEARSHELL_HC。run/exec/keep均重新读取config，新程序采用新环境，已有PTY进程不受追溯修改。改名时App先验签安装nhc、按计划内restart保留旧PTY，再删除其私有bin旧入口。
 
 Nearshell 机器连接只拨对端远端构建的绝对路径（见[机器：拨号与版本校验](#机器拨号与版本校验)），不依赖对端 PATH，不回退 upstream hc/herdr-core。via 字符串只负责传输，远端命令行仍由 core 生成。默认构建的安装与远端行为保持上游。

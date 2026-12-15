@@ -426,17 +426,11 @@ def main():
         if not ok:
             raise ValueError('stop_failed')
     elif action == 'managed-stop':
-        root, binary, token = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-        lease = locked(root / 'owner.lock', private_file=False)
-        if lease is None:
-            raise ValueError('owner_still_holds_lease')
-        try:
-            env = dict(PATH='/usr/bin:/bin', HOME=str(root), NEARSHELL_HC_TEST_ROOT=str(root))
-            if (root / 'config/herdr-core/config.toml').exists():
-                if not invoke([binary, '--owner-token', token, 'server', 'stop'], env, STOP_SECONDS):
-                    raise ValueError('stop_failed')
-        finally:
-            os.close(lease)
+        root, binary = Path(sys.argv[2]), sys.argv[3]
+        env = dict(PATH='/usr/bin:/bin', HOME=str(root), NEARSHELL_HC_TEST_ROOT=str(root))
+        if (root / 'config/herdr-core/config.toml').exists():
+            if not invoke([binary, 'server', 'stop'], env, STOP_SECONDS):
+                raise ValueError('stop_failed')
     elif action == 'sweep':
         directory(BASE)
         sweep()

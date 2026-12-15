@@ -10,22 +10,20 @@ pub struct Guardian {
     pub nonce: String,
 }
 impl Guardian {
-    pub fn new(root: &Path, binary: &Path, token: Option<&str>) -> Self {
-        let nonce = Self::register(root, binary, token);
+    /// `managed`: stop the core as a managed one (`server stop` with its scratch root).
+    pub fn new(root: &Path, binary: &Path, managed: bool) -> Self {
+        let nonce = Self::register(root, binary, managed);
         Self { root: root.into(), nonce }
     }
-    pub fn register(root: &Path, binary: &Path, token: Option<&str>) -> String {
+    pub fn register(root: &Path, binary: &Path, managed: bool) -> String {
         let python = "/usr/bin/python3";
-        let mut cleanup = vec![
+        let cleanup = vec![
             python.to_string(),
             SCRIPT.into(),
-            if token.is_some() { "managed-stop".into() } else { "upstream-stop".into() },
+            if managed { "managed-stop".into() } else { "upstream-stop".into() },
             root.display().to_string(),
             binary.display().to_string(),
         ];
-        if let Some(token) = token {
-            cleanup.push(token.into());
-        }
         Self::register_spec(root, cleanup, serde_json::json!({"PATH":std::env::var("PATH").unwrap_or_default()}))
     }
     /// A cleanup command of the caller's own, run with exactly `environment`

@@ -13,7 +13,7 @@ path = "src/main.rs"
 # Identity isolation: nhc naming, private addressing, no upstream distribution.
 # Alone (Linux only) it is the remote build: upstream lifecycle, private root.
 nearshell = ["dep:sha2", "dep:unicode-segmentation"]
-# The App-owned hub core: nearshell plus owner lifecycle and [programs].
+# The App-installed hub core: nearshell plus its launch agent and [programs].
 managed = ["nearshell"]
 # Never distribute these builds: path overrides are deliberately test-only.
 nearshell-test = ["nearshell"]

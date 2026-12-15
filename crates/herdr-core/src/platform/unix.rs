@@ -102,9 +102,24 @@ impl AsyncListener {
     }
 
     pub async fn accept(&mut self) -> io::Result<(AsyncRead, AsyncWrite)> {
-        let (stream, _) = self.0.accept().await?;
-        Ok(stream.into_split())
+        loop {
+            let (stream, _) = self.0.accept().await?;
+            if peer_allowed(&stream) {
+                return Ok(stream.into_split());
+            }
+        }
     }
+}
+
+/// A managed core and its holders talk only to their own user: the socket
+/// directory's mode is not the only check (Nearshell). Elsewhere, as upstream.
+pub fn peer_allowed(stream: &impl AsRawFd) -> bool {
+    !cfg!(feature = "managed") || same_user(stream.as_raw_fd())
+}
+
+fn same_user(fd: std::os::fd::RawFd) -> bool {
+    let (mut uid, mut gid) = (0, 0);
+    unsafe { libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == libc::geteuid() }
 }
 
 pub fn remove_endpoint(path: &Path) {

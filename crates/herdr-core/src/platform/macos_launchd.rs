@@ -29,8 +29,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 struct Inherited {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     limits: Vec<(libc::c_int, libc::rlim_t, libc::rlim_t)>,
-    /// The serve arguments. They travel here, never in the job plist: a managed
-    /// core's owner token must not reach disk or `launchctl print`.
+    /// The serve arguments. They travel here, never in the job plist, which
+    /// reaches disk and `launchctl print`.
     #[serde(default)]
     args: Vec<Vec<u8>>,
 }
@@ -623,14 +623,14 @@ mod tests {
 
     #[test]
     fn serve_arguments_travel_over_the_socket_and_never_in_the_plist() {
-        let token = "ab".repeat(32);
+        let secret = "ab".repeat(32);
         let mut cmd = Command::new("/bin/nhc");
-        cmd.args(["serve", "--owner-token", &token]);
+        cmd.args(["serve", "--private", &secret]);
         let job = plist(&cmd, Path::new("/state/core.log"), "test", Path::new("/private/job"), 0o077).unwrap();
-        assert!(!job.contains(&token) && !job.contains("--owner-token"));
+        assert!(!job.contains(&secret) && !job.contains("--private"));
         let captured = Inherited::capture(&cmd).unwrap();
         let received: Inherited = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
-        assert_eq!(received.args, vec![b"serve".to_vec(), b"--owner-token".to_vec(), token.into_bytes()]);
+        assert_eq!(received.args, vec![b"serve".to_vec(), b"--private".to_vec(), secret.into_bytes()]);
     }
 
     #[test]
