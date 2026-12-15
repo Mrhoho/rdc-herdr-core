@@ -114,9 +114,19 @@ impl AsyncListener {
 /// A managed core and its holders talk only to their own user: the socket
 /// directory's mode is not the only check (Nearshell). Elsewhere, as upstream.
 pub fn peer_allowed(stream: &impl AsRawFd) -> bool {
-    !cfg!(feature = "managed") || same_user(stream.as_raw_fd())
+    #[cfg(feature = "managed")]
+    {
+        same_user(stream.as_raw_fd())
+    }
+    #[cfg(not(feature = "managed"))]
+    {
+        let _ = stream;
+        true
+    }
 }
 
+/// Managed builds are macOS only (build.rs).
+#[cfg(feature = "managed")]
 fn same_user(fd: std::os::fd::RawFd) -> bool {
     let (mut uid, mut gid) = (0, 0);
     unsafe { libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == libc::geteuid() }
