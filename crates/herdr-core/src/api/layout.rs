@@ -765,6 +765,13 @@ fn done_closing(core: &Core, identity: &Identity) {
 pub(crate) fn owners_changed(core: &Core, st: &mut State) {
     if save_owned(core, st, st.layout.clone(), true).is_err() {
         let _ = writeln!(io::stderr(), "core: cannot save the layout");
+        // Owners are not saved anyway: clients still hear of the change, or
+        // one that may no longer type would go on typing into nothing. The
+        // saved version stays behind until a later save writes a newer one.
+        if let Some(version) = st.layout.version.checked_add(1) {
+            st.layout.version = version;
+            core.layout_event(st, version);
+        }
         resize_for_owners(core, st);
     }
 }

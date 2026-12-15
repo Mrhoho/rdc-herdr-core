@@ -62,6 +62,33 @@ impl Framed {
         reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32
     }
 
+    /// The next mark on a marked viewer's `channel` that `want` accepts,
+    /// crediting the bytes it reads on the way.
+    pub fn mark(&mut self, channel: u32, want: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let mut header = [0; herdr_core::wire::HEADER];
+            self.0.read_exact(&mut header).unwrap();
+            let (ch, kind, len) = herdr_core::wire::decode_header(&header).unwrap();
+            let mut payload = vec![0; len];
+            self.0.read_exact(&mut payload).unwrap();
+            if ch != channel {
+                continue;
+            }
+            match kind {
+                herdr_core::wire::DATA => {
+                    self.send(ch, herdr_core::wire::CREDIT, &(payload.len() as u32).to_le_bytes());
+                }
+                herdr_core::wire::MARK => {
+                    let mark: Value = serde_json::from_slice(&payload).unwrap();
+                    if want(&mark) {
+                        return mark;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn resize(&mut self, channel: u32, cols: u16, rows: u16) {
         self.send(channel, herdr_core::wire::RESIZE, &[cols.to_le_bytes(), rows.to_le_bytes()].concat());
     }

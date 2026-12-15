@@ -475,6 +475,91 @@ fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
     assert_eq!(mac.call("layout.release", json!({"device": DEVICE}))["result"]["owners"], json!({}));
 }
 
+#[test]
+fn a_viewer_that_may_not_size_its_terminal_is_painted_at_the_size_it_has() {
+    let s = Core::start();
+    s.cli(&["run", "--bg", "cat"]);
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let t = identity["address"].as_str().unwrap().to_string();
+    phone.call("layout.apply", json!({"edits": [new_space(&identity)]}));
+    phone.attach(&t, 91, 21);
+    soon("the device's size", || {
+        let got = s.cli(&["get", &t]);
+        (got["cols"] == 91 && got["rows"] == 21).then_some(())
+    });
+
+    // This machine's user watches with marks, at the size the terminal has.
+    let mut mac = Framed::new(&s.socket(), None);
+    let on_mac = mac.attach_with(&t, 101, 31, json!({"marks": true}));
+    let painted = |m: &Value| m["type"] == "paint_begin";
+    let first = mac.mark(on_mac, painted);
+    assert_eq!((first["cols"].as_u64(), first["rows"].as_u64()), (Some(91), Some(21)), "{first}");
+
+    // A viewer that resized its own screen waits for a paint at its new
+    // size; the terminal keeps its size, so it is painted at that one.
+    mac.resize(on_mac, 120, 40);
+    let again = mac.mark(on_mac, painted);
+    assert_eq!(again["reason"], "resync", "{again}");
+    assert_eq!((again["cols"].as_u64(), again["rows"].as_u64()), (Some(91), Some(21)), "{again}");
+    assert!(again["paintGen"].as_u64() > first["paintGen"].as_u64());
+    let got = s.cli(&["get", &t]);
+    assert_eq!((got["cols"].as_u64(), got["rows"].as_u64()), (Some(91), Some(21)));
+}
+
+#[test]
+fn an_owner_change_that_cannot_be_saved_still_reaches_clients() {
+    let s = Core::start();
+    s.cli(&["run", "--bg", "cat"]);
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
+    let mut layout = Conn::new(&s);
+    layout.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
+
+    // The layout can no longer be written.
+    let saved = layout_file(&s);
+    let blocked = saved.with_extension("tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let before = std::fs::read(&saved).unwrap();
+    let mut mac = Conn::new(&s);
+    let back = mac.call(1, "layout.takeover", json!({"space": SPACE}))["result"].clone();
+    assert_eq!(back["owners"], json!({}));
+    let version = back["version"].as_u64().unwrap();
+    assert!(version > placed["version"].as_u64().unwrap(), "{back}");
+    layout.event(|m| m["params"]["type"] == "layout" && m["params"]["data"]["version"] == version);
+    assert_eq!(std::fs::read(&saved).unwrap(), before, "nothing was saved");
+    assert_eq!(mac.call(2, "layout.get", json!({}))["result"]["version"].as_u64(), Some(version));
+
+    // Saved again, the next change is newer than what clients heard.
+    std::fs::remove_dir(&blocked).unwrap();
+    let taken = phone.call("layout.takeover", json!({"space": SPACE}))["result"].clone();
+    assert!(taken["version"].as_u64().unwrap() > version, "{taken}");
+    let file: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(file["version"], taken["version"]);
+}
+
+/// The layout file of the core under test.
+fn layout_file(s: &Core) -> PathBuf {
+    fn find(dir: &std::path::Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "layout.json") {
+                return Some(path);
+            }
+            if entry.file_type().ok()?.is_dir()
+                && let Some(found) = find(&path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let root = s.socket().parent().unwrap().parent().unwrap().to_path_buf();
+    find(&root).expect("the core saved its layout")
+}
+
 fn soon(what: &str, f: impl FnMut() -> Option<()>) {
     let mut f = f;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

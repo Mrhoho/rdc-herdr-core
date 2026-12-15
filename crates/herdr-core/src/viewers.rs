@@ -455,8 +455,15 @@ impl Core {
         let mut st = self.lock();
         // Kept for when it may size the terminal.
         if !self.typing(&st, conn, channel) {
-            if let Some((_, v)) = Self::viewer(&mut st, conn, channel) {
-                v.size = (cols, rows);
+            let Some((id, v)) = Self::viewer(&mut st, conn, channel) else { return };
+            v.size = (cols, rows);
+            // A marked viewer may already have resized its own screen and
+            // wait for a paint at the new size. The terminal keeps the size
+            // it has, so a paint at that size is what this viewer gets.
+            let marked = v.marks && !v.observe;
+            let other = st.reg.terminals.get(&id).is_some_and(|t| (t.cols, t.rows) != (cols, rows));
+            if marked && other && st.screens.contains_key(&id) {
+                self.enqueue_paint(&st, id, conn, channel, 0, crate::paint::Reason::Resync, true, 0);
             }
             return;
         }
