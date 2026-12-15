@@ -103,10 +103,10 @@ methods! { Ctx<'_>;
         "This core's identity, version, pid, uptime, holder and terminal counts.",
         errors [];
     "server.stop" => server_stop, ManagementParams => StopResult,
-        "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device.",
+        "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device or a peer machine's core.",
         errors ["local_only"];
     "server.restart" => server_restart, RestartParams => StopResult,
-        "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device.",
+        "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device or a peer machine's core.",
         errors ["invalid_params", "local_only"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",

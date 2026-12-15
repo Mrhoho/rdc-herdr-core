@@ -1882,7 +1882,7 @@
       }
     },
     {
-      "description": "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device.",
+      "description": "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device or a peer machine's core.",
       "errors": [
         {
           "code": -32000,
@@ -1903,7 +1903,7 @@
       }
     },
     {
-      "description": "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device.",
+      "description": "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device or a peer machine's core.",
       "errors": [
         {
           "code": -32602,
