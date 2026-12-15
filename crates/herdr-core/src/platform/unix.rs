@@ -219,12 +219,6 @@ pub fn process_gone(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Managed verifier readers share a lease; the owner rotates it exclusively.
-#[cfg(feature = "managed")]
-pub fn try_shared_lock(file: &File) -> bool {
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
-}
-
 /// Releases this open file's lock now. Closing alone releases it only when the
 /// last descriptor goes, and a child forked by another thread holds a copy
 /// until its exec.
@@ -438,6 +432,13 @@ pub fn shell_line(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_of_the_same_user_is_allowed() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(peer_allowed(&a));
+        assert!(peer_allowed(&b));
+    }
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hc-{name}-{}", std::process::id()));

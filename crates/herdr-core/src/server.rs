@@ -54,6 +54,13 @@ pub fn serve() -> io::Result<()> {
     // Someone else holds the lock: they serve (or are handing over to whoever
     // starts the next core). Waiting here would start an unwanted core after a stop.
     if !platform::try_lock(&lock) {
+        #[cfg(feature = "managed")]
+        if platform::macos_agent::info().is_some() {
+            launchd_lock_busy(&paths, &lock);
+        } else {
+            return Ok(());
+        }
+        #[cfg(not(feature = "managed"))]
         return Ok(());
     }
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
@@ -102,6 +109,7 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(core.clone().expire_image_answers());
         let term = platform::termination();
         tokio::pin!(term);
+        let mut terminated = false;
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -112,13 +120,43 @@ pub fn serve() -> io::Result<()> {
                 // Keep programs/screens, but only an explicit restart preserves environment.
                 _ = &mut term => {
                     crate::restart::on_sigterm(&core);
+                    terminated = true;
                     break;
                 }
             }
         }
         platform::remove_endpoint(&socket);
-        finish(&core).await
+        finish(&core).await?;
+        // Under launchd a SIGTERM (a quit, a kill, `kickstart -k`) handed the
+        // terminals over: exit non-zero so the agent starts the next core. Only
+        // `server.stop` exits 0 and stays down. Bootout and logout remove the
+        // job, so the code does not restart those.
+        #[cfg(feature = "managed")]
+        if terminated && platform::macos_agent::info().is_some() {
+            platform::macos_agent::fail(platform::macos_agent::Exit::Handover);
+        }
+        let _ = terminated;
+        Ok(())
     })
+}
+
+/// A launchd-started core found core.lock held: usually a short probe (a
+/// client checking the lock, a cleanup barrier), sometimes a live core. Wait
+/// briefly; exit 0 only when a core answers, else non-zero so launchd tries
+/// again after its throttle interval.
+#[cfg(feature = "managed")]
+fn launchd_lock_busy(paths: &Paths, lock: &std::fs::File) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if platform::try_lock(lock) {
+            return;
+        }
+    }
+    if crate::client::connect_existing(paths).is_some() {
+        platform::macos_agent::give_up("another core already serves");
+    }
+    platform::macos_agent::fail(platform::macos_agent::Exit::LockBusy)
 }
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).

@@ -60,12 +60,36 @@ pub fn info() -> Option<LaunchdInfo> {
     LAUNCHD.get().cloned()
 }
 
-/// A permanent launch failure: no point in launchd trying again. Exit 0
-/// keeps the agent (`KeepAlive {SuccessfulExit: false}`) down until it is
-/// started again, instead of a relaunch loop.
+/// A permanent launch failure the core's log already explains: no point in
+/// launchd trying again. Exit 0 keeps the agent (`KeepAlive {SuccessfulExit:
+/// false}`) down until it is started again, instead of a relaunch loop.
 pub fn give_up(why: &str) -> ! {
     eprintln!("core: launch agent: {why}; not starting");
     std::process::exit(0)
+}
+
+/// Non-zero exits of a launchd-started core: launchd starts it again (after
+/// its throttle interval) and `launchctl print` shows which one. Only an
+/// explicit `server.stop`, or another core already answering, exits 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Exit {
+    /// SIGTERM (a quit, kill, `kickstart -k`): terminals handed over; start again.
+    Handover = 70,
+    /// core.lock stayed held and no core answers: someone was probing it.
+    LockBusy = 71,
+    /// Before the core's log is open (stage 1): no agent label compiled in or given.
+    NoLabel = 72,
+    /// Stage 1: the private root could not be resolved.
+    NoRoot = 73,
+    /// Stage 1: the state directory could not be created.
+    NoStateDir = 74,
+    /// Stage 1: launchd named another agent.
+    WrongLabel = 75,
+}
+
+pub fn fail(exit: Exit) -> ! {
+    std::process::exit(exit as i32)
 }
 
 /// `serve --launchd`, before any thread: the first process steps over to the
@@ -77,25 +101,32 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
     if parent != 1 {
         return Err(not_launched());
     }
-    let label = label().unwrap_or_else(|| give_up("no agent label"));
-    let paths = crate::paths::Paths::from_env().unwrap_or_else(|e| give_up(&e.message));
+    let label = label().unwrap_or_else(|| fail(Exit::NoLabel));
+    let paths = crate::paths::Paths::from_env().unwrap_or_else(|_| fail(Exit::NoRoot));
     let installed = paths.root().join("bin/nhc");
     match via {
         None => {
             let service = std::env::var("XPC_SERVICE_NAME").ok();
             if !launched(true, parent, service.as_deref(), Some(&label)) {
-                give_up("started under another label");
+                fail(Exit::WrongLabel);
             }
             if paths.create_dirs().is_err() {
-                give_up("cannot create the state directory");
+                fail(Exit::NoStateDir);
             }
             log_to(&paths.state.join("core.log"));
             let bundle =
                 std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|_| give_up("no own path"));
+            if let Err(why) = check_installed(&bundle, &installed) {
+                give_up(&format!("the installed core {why}"));
+            }
+            // The core's programs and machine dialing (`--via` commands, ssh
+            // proxies) need the user's login PATH, which the App writes into
+            // the config; launchd's own PATH is minimal.
+            let login_path = crate::config::load(&paths.config).ok().and_then(|c| c.programs.env.get("PATH").cloned());
             let error = Command::new(&installed)
                 .args([OsString::from("serve"), "--launchd".into(), "--via".into(), bundle.into()])
                 .env_clear()
-                .envs(clean_env(std::env::vars_os(), paths.root()))
+                .envs(clean_env(std::env::vars_os(), paths.root(), login_path))
                 .exec();
             give_up(&format!("cannot run the installed core: {error}"))
         }
@@ -110,9 +141,47 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
     }
 }
 
+/// The installed core must be a plain file (never a link to elsewhere) and,
+/// when this bundle's program carries a Team ID, be validly signed by that
+/// team. Ad-hoc (local) builds skip the team check.
+fn check_installed(bundle: &Path, installed: &Path) -> Result<(), &'static str> {
+    let meta = std::fs::symlink_metadata(installed).map_err(|_| "is missing")?;
+    if !meta.file_type().is_file() {
+        return Err("is not a plain file");
+    }
+    let Some(team) = team_id(bundle) else { return Ok(()) };
+    let requirement = format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
+    let verified = Command::new("/usr/bin/codesign")
+        .args([OsString::from("--verify"), "--strict".into(), "-R".into(), requirement.into(), installed.into()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if verified { Ok(()) } else { Err("is not signed by this build's team") }
+}
+
+/// The Team ID a program is signed with, if any (none when ad-hoc).
+fn team_id(program: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign").arg("-dv").arg(program).output().ok()?;
+    team_line(&String::from_utf8_lossy(&out.stderr))
+}
+
+fn team_line(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .filter(|team| !team.is_empty() && *team != "not set")
+        .map(String::from)
+}
+
 /// launchd's environment minus what a managed launcher never passes on
-/// (`owner::check_launch_env`), plus the private XDG roots.
-fn clean_env(vars: impl Iterator<Item = (OsString, OsString)>, root: &Path) -> Vec<(OsString, OsString)> {
+/// (`owner::check_launch_env`), plus the private XDG roots and, when the
+/// config names one, the login PATH.
+fn clean_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    root: &Path,
+    path: Option<String>,
+) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = vars
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
@@ -120,9 +189,13 @@ fn clean_env(vars: impl Iterator<Item = (OsString, OsString)>, root: &Path) -> V
                 && !key.starts_with("XDG_")
                 && key != "XPC_FLAGS"
                 && key != "XPC_SERVICE_NAME"
+                && !(path.is_some() && key == "PATH")
                 && !crate::api::IDENTITY_VARS.contains(&key.as_ref())
         })
         .collect();
+    if let Some(path) = path {
+        env.push(("PATH".into(), path.into()));
+    }
     env.push(("XPC_SERVICE_NAME".into(), "0".into()));
     env.push(("XDG_CONFIG_HOME".into(), root.join("config").into()));
     env.push(("XDG_STATE_HOME".into(), root.join("state").into()));
@@ -212,7 +285,8 @@ mod tests {
             ("TERM", "xterm"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        let env: std::collections::BTreeMap<_, _> = clean_env(vars.into_iter(), root).into_iter().collect();
+        let env: std::collections::BTreeMap<_, _> =
+            clean_env(vars.clone().into_iter(), root, None).into_iter().collect();
         let get = |k: &str| env.get(&OsString::from(k)).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(get("HOME").as_deref(), Some("/h"));
         assert_eq!(get("PATH").as_deref(), Some("/usr/bin:/bin"));
@@ -223,5 +297,27 @@ mod tests {
         assert_eq!(get("XDG_CONFIG_HOME").as_deref(), Some("/r/config"));
         assert_eq!(get("XDG_STATE_HOME").as_deref(), Some("/r/state"));
         assert_eq!(get(crate::sweep::RUNTIME).as_deref(), Some("1"));
+        // The config's login PATH replaces launchd's minimal one.
+        let login = "/opt/homebrew/bin:/usr/bin:/bin".to_string();
+        let env: std::collections::BTreeMap<_, _> =
+            clean_env(vars.into_iter(), root, Some(login.clone())).into_iter().collect();
+        let paths: Vec<_> = env.iter().filter(|(k, _)| *k == "PATH").collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(env.get(&OsString::from("PATH")).map(|v| v.to_string_lossy().into_owned()), Some(login));
+    }
+
+    #[test]
+    fn a_team_id_is_read_only_when_one_is_set() {
+        assert_eq!(team_line("Identifier=nhc\nTeamIdentifier=ABCDE12345\n").as_deref(), Some("ABCDE12345"));
+        assert_eq!(team_line("Signature=adhoc\nTeamIdentifier=not set\n"), None);
+        assert_eq!(team_line("Identifier=nhc\n"), None);
+    }
+
+    #[test]
+    fn exit_codes_are_distinct_and_never_zero() {
+        let all = [Exit::Handover, Exit::LockBusy, Exit::NoLabel, Exit::NoRoot, Exit::NoStateDir, Exit::WrongLabel];
+        let codes: std::collections::BTreeSet<i32> = all.iter().map(|e| *e as i32).collect();
+        assert_eq!(codes.len(), all.len());
+        assert!(!codes.contains(&0));
     }
 }

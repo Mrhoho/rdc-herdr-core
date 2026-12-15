@@ -74,9 +74,20 @@ fn start(paths: &Paths) -> Result<(), RpcError> {
 /// goodbye, sweeps) and the new one adopting the terminals.
 const RESTART_WAIT: Duration = Duration::from_secs(60);
 
+/// A core started since the restart was asked: another pid than before, and
+/// when the old pid could not be read, one whose uptime fits in that time.
+fn restarted(status: &Value, before: Option<u64>, since: Duration) -> bool {
+    let Some(pid) = status["pid"].as_u64() else { return false };
+    match before {
+        Some(old) => pid != old,
+        None => status["uptime_ms"].as_u64().is_some_and(|up| u128::from(up) <= since.as_millis()),
+    }
+}
+
 /// Under the launch agent: `launchctl kickstart -k`, then the new core's status.
 /// A test core started directly hands over and is started again directly.
 fn restart(paths: &Paths) -> Result<Value, RpcError> {
+    let asked = Instant::now();
     let before = client::connect_existing(paths)
         .and_then(|stream| client::call(&stream, "server.status", json!({})).ok())
         .and_then(|status| status["pid"].as_u64());
@@ -93,7 +104,7 @@ fn restart(paths: &Paths) -> Result<Value, RpcError> {
     loop {
         if let Some(stream) = client::connect_existing(paths)
             && let Ok(status) = client::call(&stream, "server.status", json!({}))
-            && status["pid"].as_u64() != before
+            && restarted(&status, before, asked.elapsed())
         {
             return Ok(status);
         }
@@ -105,5 +116,21 @@ fn restart(paths: &Paths) -> Result<Value, RpcError> {
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_old_core_is_not_taken_for_the_restarted_one() {
+        let old = json!({"pid": 10, "uptime_ms": 600_000});
+        let new = json!({"pid": 11, "uptime_ms": 200});
+        assert!(!restarted(&old, Some(10), Duration::from_secs(5)));
+        assert!(restarted(&new, Some(10), Duration::from_secs(5)));
+        // The old pid was not read: only a core younger than the restart counts.
+        assert!(!restarted(&old, None, Duration::from_secs(5)));
+        assert!(restarted(&new, None, Duration::from_secs(5)));
     }
 }

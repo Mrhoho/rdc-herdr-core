@@ -103,11 +103,11 @@ methods! { Ctx<'_>;
         "This core's identity, version, pid, uptime, holder and terminal counts.",
         errors [];
     "server.stop" => server_stop, ManagementParams => StopResult,
-        "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts.",
-        errors [];
+        "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device.",
+        errors ["local_only"];
     "server.restart" => server_restart, RestartParams => StopResult,
-        "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
-        errors ["invalid_params"];
+        "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device.",
+        errors ["invalid_params", "local_only"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
         errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config", "managed_program_env"];
@@ -336,7 +336,22 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
     })
 }
 
+/// Ending the core is this machine's own user's: a connection that declared
+/// another device (a phone, a peer) may not stop or restart it.
+fn local_only(_call: Ctx<'_>) -> Result<(), RpcError> {
+    #[cfg(feature = "nearshell")]
+    if _call.declared().is_some() {
+        return Err(RpcError::new(
+            "local_only",
+            "only this machine's own user can stop or restart the core",
+            "run it on this machine",
+        ));
+    }
+    Ok(())
+}
+
 async fn server_stop(core: Ctx<'_>, _p: ManagementParams) -> Result<StopResult, RpcError> {
+    local_only(core)?;
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(RpcError::new("unavailable", "the core is restarting", "run it again once it has restarted"));
     }
@@ -348,6 +363,7 @@ async fn server_stop(core: Ctx<'_>, _p: ManagementParams) -> Result<StopResult, 
 }
 
 async fn server_restart(core: Ctx<'_>, p: RestartParams) -> Result<StopResult, RpcError> {
+    local_only(core)?;
     // A product core's restarts are its launch agent's (`server restart` is a
     // kickstart): a core it did not start would be a second one.
     #[cfg(feature = "managed")]

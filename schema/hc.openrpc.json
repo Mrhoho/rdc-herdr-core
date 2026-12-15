@@ -1882,8 +1882,16 @@
       }
     },
     {
-      "description": "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts.",
-      "errors": [],
+      "description": "Stop the core and its programs. Kept terminals remain pending and get new shells when the core next starts. Not for a connection that declared a device.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "local_only"
+          },
+          "message": "local_only"
+        }
+      ],
       "name": "server.stop",
       "paramStructure": "by-name",
       "params": [],
@@ -1895,7 +1903,7 @@
       }
     },
     {
-      "description": "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
+      "description": "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them. Not for a connection that declared a device.",
       "errors": [
         {
           "code": -32602,
@@ -1903,6 +1911,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "local_only"
+          },
+          "message": "local_only"
         }
       ],
       "name": "server.restart",

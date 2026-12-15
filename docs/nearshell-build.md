@@ -339,25 +339,42 @@ stop or restart the core, as with upstream.
   `XPC_SERVICE_NAME` is the agent's label. Before any thread it resolves the
   compiled root and `exec`s `<root>/bin/nhc serve --launchd --via <bundle nhc>`
   (same pid) with launchd's environment minus `HC_*`, `XDG_*`, `XPC_FLAGS` and
-  terminal identity, `XPC_SERVICE_NAME=0`, the two private XDG roots and
-  `HC_RUNTIME=1`; its stderr goes to `state/.../core.log`. The installed copy
-  checks it is `<root>/bin/nhc`, so the core and every holder run the copy the
-  App installed. `server.status` reports `launchd: {label, via}` (null for a
+  terminal identity, `XPC_SERVICE_NAME=0`, the two private XDG roots,
+  `HC_RUNTIME=1` and, when the config's `[programs.env]` has one, its `PATH`
+  (the App writes the login PATH there; launchd's is minimal, and machine
+  dialing runs `--via` commands and ssh proxies with the core's PATH); its
+  stderr goes to `state/.../core.log`. Before the step over, the installed copy
+  must be a plain file (not a link) and, when the bundle's nhc carries a Team
+  ID, be validly signed by that team (ad-hoc builds skip this). The installed
+  copy checks it is `<root>/bin/nhc`, so the core and every holder run the copy
+  the App installed. `server.status` reports `launchd: {label, via}` (null for a
   core started otherwise).
 - **Refusals.** A product `serve` that is not `serve --launchd`, or is from anything
   but launchd, returns `managed_launch` before resolving any path. A
-  launchd-started core exits 0 on a permanent failure (wrong label, missing
-  config or installed copy, launch environment, another core already listening
-  at its socket, core.lock held by another core), so the agent does not loop.
-  The `server.restart` RPC returns `managed_launch` in product builds (a
-  restart is the agent's).
+  launchd-started core exits 0 after an explicit `server.stop`, when another
+  core already answers at its socket, and on a permanent failure its log
+  explains (config, launch environment, an installed core that is missing, a
+  link, not signed by this build's team or cannot run), so the agent stays
+  down. It exits non-zero, and launchd starts it again after its throttle
+  interval, on: 70 SIGTERM handover (a quit, a kill, `kickstart -k`; bootout and
+  logout remove the job instead), 71 core.lock still held after 2 s with no core
+  answering (a probe), and, before its log is open, 72 no agent label, 73 no
+  private root, 74 no state directory, 75 launchd named another agent.
+  `launchctl print` shows the last code. The
+  `server.restart` RPC returns `managed_launch` in product builds (a restart is
+  the agent's).
+- **Local only.** `server.stop` and `server.restart` return `local_only` on a
+  connection that declared a device (`connection.declare`): only this
+  machine's own user ends the core.
 - **Lifecycle commands.** A command finding no core asks launchd to start the
   agent (`launchctl kickstart gui/<uid>/<label>`); if launchd does not know it,
   `agent_not_registered`. `server start` does the same and returns the status.
   `server restart` is `kickstart -k`: SIGTERM is the core's planned handover,
   so holders keep every PTY and screen; it returns the new core's status.
   `server stop` is the `server.stop` RPC with the completion barrier below; the
-  core exits 0 and stays down until the next start. `update` returns
+  core exits 0 and stays down until the next start. A restart counts the core
+  as restarted once its pid differs or, when the old pid could not be read,
+  once its uptime is shorter than the wait. `update` returns
   `managed_distribution`: the App replaces `<root>/bin/nhc` and restarts.
   Holders never start a core.
 - **Handover time.** On SIGTERM all holders share one 6 s goodbye deadline (plus

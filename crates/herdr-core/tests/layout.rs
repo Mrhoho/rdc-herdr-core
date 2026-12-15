@@ -354,6 +354,20 @@ fn panes_follow_their_terminals() {
 const DEVICE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[test]
+fn a_declared_device_cannot_stop_or_restart_the_core() {
+    let s = Core::start();
+    let kind = |reply: &Value| reply["error"]["data"]["kind"].clone();
+    let declare = json!({"device": DEVICE, "role": "admin"});
+    for method in ["server.stop", "server.restart"] {
+        let mut c = Conn::new(&s);
+        c.call(1, "connection.declare", declare.clone());
+        assert_eq!(kind(&c.call(2, method, json!({}))), "local_only", "{method}");
+    }
+    // The core still answers this machine's own user.
+    assert!(Conn::new(&s).call(1, "server.status", json!({}))["result"]["pid"].is_u64());
+}
+
+#[test]
 fn a_connection_declares_who_it_acts_for_first_and_once() {
     let s = Core::start();
     let kind = |reply: &Value| reply["error"]["data"]["kind"].clone();

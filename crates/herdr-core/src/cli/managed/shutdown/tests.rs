@@ -100,7 +100,7 @@ fn transport_failure_after_ack_distinguishes_departed_from_still_running() {
 #[test]
 fn permission_rejection_and_unconfirmed_reply_are_not_completed_or_retried() {
     for (reply, expected) in [
-        (json!({"error":{"code":-32000,"message":"denied","data":{"kind":"managed_by_owner"}}}), "managed_by_owner"),
+        (json!({"error":{"code":-32000,"message":"denied","data":{"kind":"local_only"}}}), "local_only"),
         (json!({"result":{"stopped":false}}), "managed_shutdown_unconfirmed"),
         (json!(null), "managed_shutdown_unconfirmed"),
     ] {
