@@ -78,10 +78,13 @@ pub enum Exit {
     Handover = 70,
     /// core.lock stayed held and no core answers: someone was probing it.
     LockBusy = 71,
-    /// Before the core's log is open (stage 1): no agent label compiled in or given.
+    /// Before the core's log is open (either stage): no agent label compiled
+    /// in or given.
     NoLabel = 72,
-    /// Stage 1: the paths could not be resolved: no private root, or its
-    /// config missing, unparsable or naming an unsafe socket directory.
+    /// Before the log is open (either stage): the paths could not be resolved:
+    /// no private root, an `HC_SOCKET`/`HC_SESSION` override in the agent's
+    /// environment, or the config missing, unparsable or naming an unsafe
+    /// socket directory.
     NoPaths = 73,
     /// Stage 1: the state directory could not be created.
     NoStateDir = 74,

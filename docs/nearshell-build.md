@@ -362,12 +362,16 @@ stop or restart the core, as with upstream.
   core already answers at its socket, and on a permanent failure its log
   explains (launch environment, an installed core that is missing, a link,
   not signed by this build's team or cannot run), so the agent stays down. A
-  config the PATH step cannot read only logs a line and keeps launchd's PATH. It exits non-zero, and launchd starts it again after its throttle
+  config the PATH step cannot read only logs a line and keeps launchd's PATH.
+  It exits non-zero, and launchd starts it again after its throttle
   interval, on: 70 SIGTERM handover (a quit, a kill, `kickstart -k`; bootout and
   logout remove the job instead), 71 core.lock still held after 2 s with no core
-  answering (a probe), and, before its log is open, 72 no agent label, 73 no
-  usable paths (no private root, or its config missing, unparsable or naming
-  an unsafe socket directory: the App rewrites it), 74 no state directory, 75 launchd named another agent.
+  answering (a probe), and, before its log is open (in either stage), 72 no
+  agent label, 73 no usable paths (no private root, an `HC_SOCKET` or
+  `HC_SESSION` override, or the config missing, unparsable or naming an unsafe
+  socket directory; the App writes the config when it launches and
+  reconciles, so a broken one is retried until then), 74 no state directory,
+  75 launchd named another agent.
   `launchctl print` shows the last code. The
   `server.restart` RPC returns `managed_launch` in product builds (a restart is
   the agent's).
