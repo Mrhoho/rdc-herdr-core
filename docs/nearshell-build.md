@@ -339,15 +339,22 @@ stop or restart the core, as with upstream.
   `XPC_SERVICE_NAME` is the agent's label. Before any thread it resolves the
   compiled root and `exec`s `<root>/bin/nhc serve --launchd --via <bundle nhc>`
   (same pid) with launchd's environment minus `HC_*`, `XDG_*`, `XPC_FLAGS` and
-  terminal identity, `XPC_SERVICE_NAME=0`, the two private XDG roots,
-  `HC_RUNTIME=1` and, when the config's `[programs.env]` has one, its `PATH`
-  (the App writes the login PATH there; launchd's is minimal, and machine
-  dialing runs `--via` commands and ssh proxies with the core's PATH); its
-  stderr goes to `state/.../core.log`. Before the step over, the installed copy
-  must be a plain file (not a link) and, when the bundle's nhc carries a Team
-  ID, be validly signed by that team (ad-hoc builds skip this). The installed
-  copy checks it is `<root>/bin/nhc`, so the core and every holder run the copy
-  the App installed. `server.status` reports `launchd: {label, via}` (null for a
+  terminal identity, the two private XDG roots, `HC_RUNTIME=1` and, when the
+  config's `[programs.env]` has one, its `PATH` (the App writes the login PATH
+  there; launchd's is minimal, and machine dialing runs `--via` commands and
+  ssh proxies with the core's PATH; a config that cannot be read keeps
+  launchd's PATH and says so in core.log); its stderr goes to
+  `state/.../core.log`. Before the step over, `<root>/bin` must be a directory
+  and `nhc` in it a plain file (neither a link), and, unless the bundle's nhc is
+  ad-hoc signed, the installed copy must satisfy `identifier "<the bundle nhc's
+  identifier>" and anchor apple generic and certificate leaf[subject.OU] =
+  "<its team>"`; a signed bundle nhc whose Team ID or identifier cannot be read
+  (or is malformed) fails closed. These are path checks: another process of
+  the same user could swap the file between the check and the exec (it could
+  equally replace the bundle). The installed copy checks it is
+  `<root>/bin/nhc` and that `XPC_SERVICE_NAME` (passed on by the step over) is
+  the agent's label, then sets it to `0` for everything it starts, so the core
+  and every holder run the copy the App installed. `server.status` reports `launchd: {label, via}` (null for a
   core started otherwise).
 - **Refusals.** A product `serve` that is not `serve --launchd`, or is from anything
   but launchd, returns `managed_launch` before resolving any path. A
@@ -364,11 +371,14 @@ stop or restart the core, as with upstream.
   `server.restart` RPC returns `managed_launch` in product builds (a restart is
   the agent's).
 - **Local only.** `server.stop` and `server.restart` return `local_only` on a
-  connection that declared a device (`connection.declare`): only this
-  machine's own user ends the core.
-- **Lifecycle commands.** A command finding no core asks launchd to start the
-  agent (`launchctl kickstart gui/<uid>/<label>`); if launchd does not know it,
-  `agent_not_registered`. `server start` does the same and returns the status.
+  connection that declared a device (`connection.declare`) and on a peer
+  machine's core that dialed in. This guards against accidents, not against
+  a device: one allowed `terminal.run` can run `nhc server stop` here.
+- **Lifecycle commands.** Any managed `nhc` command finding no core asks
+  launchd to start the agent (`launchctl kickstart gui/<uid>/<label>`), so a
+  stopped core stays down only until the next CLI call (or the App's
+  recovery); if launchd has no such job (launchctl's status 113),
+  `agent_not_registered`; any other launchctl failure is `unavailable`. `server start` does the same and returns the status.
   `server restart` is `kickstart -k`: SIGTERM is the core's planned handover,
   so holders keep every PTY and screen; it returns the new core's status.
   `server stop` is the `server.stop` RPC with the completion barrier below; the

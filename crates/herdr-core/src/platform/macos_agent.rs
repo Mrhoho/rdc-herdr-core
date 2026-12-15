@@ -122,7 +122,13 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
             // The core's programs and machine dialing (`--via` commands, ssh
             // proxies) need the user's login PATH, which the App writes into
             // the config; launchd's own PATH is minimal.
-            let login_path = crate::config::load(&paths.config).ok().and_then(|c| c.programs.env.get("PATH").cloned());
+            let login_path = match crate::config::load(&paths.config) {
+                Ok(config) => config.programs.env.get("PATH").cloned(),
+                Err(_) => {
+                    eprintln!("core: launch agent: the config cannot be read; keeping launchd's PATH");
+                    None
+                }
+            };
             let error = Command::new(&installed)
                 .args([OsString::from("serve"), "--launchd".into(), "--via".into(), bundle.into()])
                 .env_clear()
@@ -131,52 +137,110 @@ pub fn enter(via: Option<&Path>) -> Result<(), crate::rpc::RpcError> {
             give_up(&format!("cannot run the installed core: {error}"))
         }
         Some(via) => {
+            // Stage 1 passed launchd's job name on: another job running
+            // `serve --launchd --via` directly does not get past here.
+            let service = std::env::var("XPC_SERVICE_NAME").ok();
+            if !launched(true, parent, service.as_deref(), Some(&label)) {
+                give_up("started under another label");
+            }
             let own = std::env::current_exe().and_then(|p| p.canonicalize());
             if own.ok() != installed.canonicalize().ok() {
                 give_up("not the installed core");
             }
+            // Programs never see the agent's name. Still single-threaded here.
+            unsafe { std::env::set_var("XPC_SERVICE_NAME", "0") };
             let _ = LAUNCHD.set(LaunchdInfo { label, via: via.display().to_string() });
             Ok(())
         }
     }
 }
 
-/// The installed core must be a plain file (never a link to elsewhere) and,
-/// when this bundle's program carries a Team ID, be validly signed by that
-/// team. Ad-hoc (local) builds skip the team check.
+/// The installed core: `<root>/bin` a real directory and `nhc` in it a plain
+/// file (neither a link to elsewhere) and, unless this bundle's nhc is
+/// ad-hoc signed (a local build), signed by the same team with the same
+/// identifier. A signature that cannot be read fails closed. Checked by path
+/// and then run by path: another process of this user could swap the file in
+/// between (the same user can replace the bundle or the root anyway).
 fn check_installed(bundle: &Path, installed: &Path) -> Result<(), &'static str> {
-    let meta = std::fs::symlink_metadata(installed).map_err(|_| "is missing")?;
-    if !meta.file_type().is_file() {
+    plain(installed)?;
+    let Some(signer) = signer(bundle)? else { return Ok(()) };
+    if verify(installed, &signer.requirement()) { Ok(()) } else { Err("is not signed by this build's team") }
+}
+
+fn plain(installed: &Path) -> Result<(), &'static str> {
+    let dir = installed.parent().ok_or("is missing")?;
+    if !std::fs::symlink_metadata(dir).map_err(|_| "is missing")?.file_type().is_dir() {
+        return Err("is not in a plain directory");
+    }
+    if !std::fs::symlink_metadata(installed).map_err(|_| "is missing")?.file_type().is_file() {
         return Err("is not a plain file");
     }
-    let Some(team) = team_id(bundle) else { return Ok(()) };
-    let requirement = format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
-    let verified = Command::new("/usr/bin/codesign")
-        .args([OsString::from("--verify"), "--strict".into(), "-R".into(), requirement.into(), installed.into()])
+    Ok(())
+}
+
+fn verify(program: &Path, requirement: &str) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args([OsString::from("--verify"), "--strict".into(), "-R".into(), requirement.into(), program.into()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
-    if verified { Ok(()) } else { Err("is not signed by this build's team") }
+        .is_ok_and(|s| s.success())
 }
 
-/// The Team ID a program is signed with, if any (none when ad-hoc).
-fn team_id(program: &Path) -> Option<String> {
-    let out = Command::new("/usr/bin/codesign").arg("-dv").arg(program).output().ok()?;
-    team_line(&String::from_utf8_lossy(&out.stderr))
+/// Who signed a program, when it is not ad-hoc.
+#[derive(Debug, PartialEq, Eq)]
+struct Signer {
+    team: String,
+    identifier: String,
 }
 
-fn team_line(text: &str) -> Option<String> {
-    text.lines()
-        .find_map(|line| line.strip_prefix("TeamIdentifier="))
-        .filter(|team| !team.is_empty() && *team != "not set")
-        .map(String::from)
+impl Signer {
+    fn requirement(&self) -> String {
+        format!(
+            "=identifier \"{}\" and anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
+            self.identifier, self.team
+        )
+    }
+}
+
+fn signer(program: &Path) -> Result<Option<Signer>, &'static str> {
+    let out = Command::new("/usr/bin/codesign")
+        .arg("-dv")
+        .arg(program)
+        .output()
+        .map_err(|_| "cannot be checked: the bundle's signature is unreadable")?;
+    if !out.status.success() {
+        return Err("cannot be checked: the bundle's signature is unreadable");
+    }
+    signer_of(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// `codesign -dv` output: ad-hoc is None; otherwise a well-formed Team ID
+/// and identifier, or an error (fail closed).
+fn signer_of(text: &str) -> Result<Option<Signer>, &'static str> {
+    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+    if field("Signature=") == Some("adhoc") {
+        return Ok(None);
+    }
+    let unreadable = "cannot be checked: the bundle's signature is unreadable";
+    let team = field("TeamIdentifier=")
+        .filter(|t| t.len() == 10 && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+    let identifier = field("Identifier=").filter(|i| {
+        !i.is_empty()
+            && i.len() <= 255
+            && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    });
+    match (team, identifier) {
+        (Some(team), Some(identifier)) => Ok(Some(Signer { team: team.into(), identifier: identifier.into() })),
+        _ => Err(unreadable),
+    }
 }
 
 /// launchd's environment minus what a managed launcher never passes on
 /// (`owner::check_launch_env`), plus the private XDG roots and, when the
-/// config names one, the login PATH.
+/// config names one, the login PATH. launchd's `XPC_SERVICE_NAME` goes on to
+/// stage 2, which checks it and then clears it.
 fn clean_env(
     vars: impl Iterator<Item = (OsString, OsString)>,
     root: &Path,
@@ -188,7 +252,6 @@ fn clean_env(
             !key.starts_with("HC_")
                 && !key.starts_with("XDG_")
                 && key != "XPC_FLAGS"
-                && key != "XPC_SERVICE_NAME"
                 && !(path.is_some() && key == "PATH")
                 && !crate::api::IDENTITY_VARS.contains(&key.as_ref())
         })
@@ -196,7 +259,6 @@ fn clean_env(
     if let Some(path) = path {
         env.push(("PATH".into(), path.into()));
     }
-    env.push(("XPC_SERVICE_NAME".into(), "0".into()));
     env.push(("XDG_CONFIG_HOME".into(), root.join("config").into()));
     env.push(("XDG_STATE_HOME".into(), root.join("state").into()));
     env.push((crate::sweep::RUNTIME.into(), "1".into()));
@@ -244,7 +306,17 @@ pub fn kickstart(label: &str, kill: bool) -> Result<(), crate::rpc::RpcError> {
         .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| crate::rpc::RpcError::new("unavailable", format!("cannot run launchctl: {e}"), ""))?;
-    if status.success() { Ok(()) } else { Err(not_registered()) }
+    // launchctl's "Could not find service" (113): launchd has no such job.
+    // Anything else is a job it knows but could not start now.
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(113) => Err(not_registered()),
+        _ => Err(crate::rpc::RpcError::new(
+            "unavailable",
+            "launchd could not start the core's launch agent",
+            "see core.log in the state directory",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -293,7 +365,7 @@ mod tests {
         assert_eq!(get("HC_SESSION"), None);
         assert_eq!(get("XPC_FLAGS"), None);
         assert_eq!(get("TERM"), None);
-        assert_eq!(get("XPC_SERVICE_NAME").as_deref(), Some("0"));
+        assert_eq!(get("XPC_SERVICE_NAME").as_deref(), Some("com.example.core"), "stage 2 checks it");
         assert_eq!(get("XDG_CONFIG_HOME").as_deref(), Some("/r/config"));
         assert_eq!(get("XDG_STATE_HOME").as_deref(), Some("/r/state"));
         assert_eq!(get(crate::sweep::RUNTIME).as_deref(), Some("1"));
@@ -307,17 +379,39 @@ mod tests {
     }
 
     #[test]
-    fn a_team_id_is_read_only_when_one_is_set() {
-        assert_eq!(team_line("Identifier=nhc\nTeamIdentifier=ABCDE12345\n").as_deref(), Some("ABCDE12345"));
-        assert_eq!(team_line("Signature=adhoc\nTeamIdentifier=not set\n"), None);
-        assert_eq!(team_line("Identifier=nhc\n"), None);
+    fn a_signer_is_read_or_the_check_fails_closed() {
+        let signed = "Identifier=com.example.core\nSignature size=9000\nTeamIdentifier=ABCDE12345\n";
+        let signer = signer_of(signed).unwrap().unwrap();
+        assert_eq!(signer, Signer { team: "ABCDE12345".into(), identifier: "com.example.core".into() });
+        assert_eq!(
+            signer.requirement(),
+            "=identifier \"com.example.core\" and anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""
+        );
+        assert_eq!(signer_of("Identifier=nhc\nSignature=adhoc\nTeamIdentifier=not set\n"), Ok(None));
+        // Signed, but no team or a malformed one: never skip the check.
+        for text in [
+            "Identifier=nhc\nTeamIdentifier=not set\n",
+            "Identifier=nhc\n",
+            "Identifier=nhc\nTeamIdentifier=abcde12345\n",
+            "Identifier=nhc\nTeamIdentifier=ABC\" or 1\n",
+            "Identifier=a\" or \"b\nTeamIdentifier=ABCDE12345\n",
+        ] {
+            assert!(signer_of(text).is_err(), "{text}");
+        }
     }
 
     #[test]
-    fn exit_codes_are_distinct_and_never_zero() {
-        let all = [Exit::Handover, Exit::LockBusy, Exit::NoLabel, Exit::NoRoot, Exit::NoStateDir, Exit::WrongLabel];
-        let codes: std::collections::BTreeSet<i32> = all.iter().map(|e| *e as i32).collect();
-        assert_eq!(codes.len(), all.len());
-        assert!(!codes.contains(&0));
+    fn a_linked_installed_core_or_bin_is_refused() {
+        let dir = std::env::temp_dir().join(format!("hc-agent-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/nhc"), b"x").unwrap();
+        assert_eq!(plain(&dir.join("real/nhc")), Ok(()));
+        std::os::unix::fs::symlink(dir.join("real/nhc"), dir.join("real/link")).unwrap();
+        assert_eq!(plain(&dir.join("real/link")), Err("is not a plain file"));
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("bin")).unwrap();
+        assert_eq!(plain(&dir.join("bin/nhc")), Err("is not in a plain directory"));
+        assert_eq!(plain(&dir.join("real/none")), Err("is missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

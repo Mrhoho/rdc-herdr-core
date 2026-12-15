@@ -187,7 +187,6 @@ def clean(record, allow_live=False):
         return False
     started = time.monotonic()
     signals = 0
-    owner_lease = None
     try:
         if not record.exists():
             return True
@@ -229,10 +228,6 @@ def clean(record, allow_live=False):
         while ok and remaining and time.monotonic() < deadline:
             time.sleep(.02)
             remaining = [i for i in remaining if alive(i)]
-        if remaining and (root / 'owner.lock').exists():
-            owner_lease = locked(root / 'owner.lock', private_file=False)
-            if owner_lease is None:
-                raise ValueError('successor_owner_active')
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if not remaining:
                 break
@@ -258,8 +253,6 @@ def clean(record, allow_live=False):
         print('test_guardian_cleanup_unconfirmed', file=sys.stderr)
         return False
     finally:
-        if owner_lease is not None:
-            os.close(owner_lease)
         os.close(lease)
 
 

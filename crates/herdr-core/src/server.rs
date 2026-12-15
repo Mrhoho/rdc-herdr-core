@@ -41,7 +41,11 @@ pub(crate) async fn send_cancelled() -> RpcError {
 type Reader = BufReader<platform::AsyncRead>;
 type Writer = platform::AsyncWrite;
 
-pub fn serve() -> io::Result<()> {
+/// Serves until stopped. Returns the process exit code: non-zero only for a
+/// launchd-started core that handed over on SIGTERM (see `macos_agent::Exit`),
+/// so launchd starts the next one. The caller exits after everything here
+/// was dropped (registry writers flushed).
+pub fn serve() -> io::Result<i32> {
     platform::raise_nofile_limit();
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     #[cfg(feature = "managed")]
@@ -58,10 +62,10 @@ pub fn serve() -> io::Result<()> {
         if platform::macos_agent::info().is_some() {
             launchd_lock_busy(&paths, &lock);
         } else {
-            return Ok(());
+            return Ok(0);
         }
         #[cfg(not(feature = "managed"))]
-        return Ok(());
+        return Ok(0);
     }
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
     // adopting would take its holders and end their programs.
@@ -133,10 +137,10 @@ pub fn serve() -> io::Result<()> {
         // job, so the code does not restart those.
         #[cfg(feature = "managed")]
         if terminated && platform::macos_agent::info().is_some() {
-            platform::macos_agent::fail(platform::macos_agent::Exit::Handover);
+            return Ok(platform::macos_agent::Exit::Handover as i32);
         }
         let _ = terminated;
-        Ok(())
+        Ok(0)
     })
 }
 

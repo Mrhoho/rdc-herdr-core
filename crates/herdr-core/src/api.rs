@@ -337,10 +337,15 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
 }
 
 /// Ending the core is this machine's own user's: a connection that declared
-/// another device (a phone, a peer) may not stop or restart it.
-fn local_only(_call: Ctx<'_>) -> Result<(), RpcError> {
+/// a device (a phone through the host node) or a peer machine's core that
+/// dialed in may not stop or restart it. An accident guard, not a boundary:
+/// a device allowed `terminal.run` can still run `nhc server stop` there.
+fn local_only(call: Ctx<'_>) -> Result<(), RpcError> {
     #[cfg(feature = "nearshell")]
-    if _call.declared().is_some() {
+    let declared = call.declared().is_some();
+    #[cfg(not(feature = "nearshell"))]
+    let declared = false;
+    if declared || from_afar(call) {
         return Err(RpcError::new(
             "local_only",
             "only this machine's own user can stop or restart the core",

@@ -468,7 +468,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 managed::launch_failed(e)?;
             }
             crate::platform::prepare_core();
-            crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
+            let code = crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
+            // serve() has returned: its runtime, core and registry writers are gone.
+            if code != 0 {
+                std::process::exit(code);
+            }
             return Ok(None);
         }
         #[cfg(all(feature = "nearshell", not(feature = "managed")))]
