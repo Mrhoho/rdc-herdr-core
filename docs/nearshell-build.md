@@ -500,6 +500,34 @@ history, so leaving the alternate screen reveals the original primary content.
 CREDIT and shared pending budgets still apply to the
 entire replay. Unmarked viewers keep upstream behavior.
 
+## Agent naming
+
+Nearshell builds (`nearshell`) name the coding agent running in a terminal's
+foreground group and advertise the hello feature `agents`. The terminal
+record's `foreground` gains two optional fields, both present or both absent:
+
+- `agent`: the catalog key (`crates/herdr-core/src/agents.rs`, `CATALOG`) of
+  the first process of the foreground group, owned by the core's user, whose
+  name, executable path or script (for `node`, `bun`, `deno` and `python*`,
+  the first non-flag argument) the catalog names. The walk starts at the
+  group leader and reads at most 64 processes.
+- `instance`: `<pid>@<start>`, that process's id and start time (macOS:
+  microseconds since the epoch; Linux: clock ticks since boot). An exec keeps
+  the instance, so an exec into another agent changes only `agent`.
+
+A shell at its prompt, a stopped terminal and a group with no agent have
+neither. Status still comes only from OSC 7501; naming never changes it.
+
+The sampler keeps each terminal's last walk while nothing in the group
+changed. macOS watches the walked processes with one kqueue (`EVFILT_PROC`)
+read by one blocked thread: an exec or exit walks again at the next sample, a
+fork after four samples. Linux keeps a found agent's `/proc/<pid>/stat` open
+and re-reads it each sample; with no agent it compares the leader's children
+and walks again after four samples (without `CONFIG_PROC_CHILDREN`, a `/proc`
+scan at most every 5 s). `tests/agents.rs` covers wrappers, script runtimes,
+exec and the prompt on both (managed-test on macOS, `check-remote.sh` on
+Linux).
+
 ## nhc 命令与环境
 
 managed命令为nhc，不提供旧名或hc别名；NEARSHELL_HC仍是绝对命令入口。App负责在programs.env里前置私有bin并写入NEARSHELL_HC。run/exec/keep均重新读取config，新程序采用新环境，已有PTY进程不受追溯修改。改名时App先验签安装nhc、按计划内restart保留旧PTY，再删除其私有bin旧入口。

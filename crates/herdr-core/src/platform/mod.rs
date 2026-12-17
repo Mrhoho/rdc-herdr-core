@@ -15,6 +15,16 @@ mod linux_login;
 #[cfg(target_os = "linux")]
 pub mod systemd;
 
+/// Nearshell (macOS hub, Linux machines): the processes an agent walk reads,
+/// and when a kept walk is stale.
+#[cfg(all(feature = "nearshell", target_os = "macos"))]
+mod macos_procs;
+#[cfg(all(feature = "nearshell", target_os = "macos"))]
+pub use macos_procs::AgentProcs;
+#[cfg(all(feature = "nearshell", target_os = "linux"))]
+mod linux_procs;
+#[cfg(all(feature = "nearshell", target_os = "linux"))]
+pub use linux_procs::AgentProcs;
 /// Only a new SSH-started Linux core imports login settings; holders inherit the core.
 #[allow(unused_variables)]
 pub fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path) {

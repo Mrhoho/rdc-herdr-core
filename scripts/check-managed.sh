@@ -10,3 +10,5 @@ cp "${CARGO_TARGET_DIR:-target}/debug/herdr-core" "$scratch/hc"
 cargo clippy --locked -p herdr-core --features managed-test --all-targets -- -D warnings
 cargo test --locked -p herdr-core --features managed-test --lib
 NEARSHELL_HC_UPSTREAM_TEST_BIN="$scratch/hc" cargo test --locked -p herdr-core --features managed-test --test managed --test managed_machines -- --include-ignored
+# Agent naming in the hub build: real PTYs.
+cargo test --locked -p herdr-core --features managed-test --test agents

@@ -33,7 +33,9 @@ layout or a workspace to return to, it does not belong here.
   vendored copy.
 - Status comes only from OSC 7501. No screen detection, no agent registry,
   no vendor-specific logic. This is the one most likely to be helpfully
-  added; don't.
+  added; don't. The one exception is Nearshell's: the `nearshell` feature
+  names the coding agent in a terminal's foreground (`agents.rs`); it never
+  sets or changes status.
 - Every action reports what was observed, never what was assumed.
 - One API; the CLI is one call per command. The schema is generated from one
   method table, so params and results in `api/types.rs` are also CLI args and

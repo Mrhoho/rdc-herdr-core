@@ -1,6 +1,7 @@
 //! What runs in a terminal right now: its foreground process and that
 //! process's folder. Raw facts, read about twice a second; clients name and
-//! draw programs themselves.
+//! draw programs themselves. A Nearshell build also names the coding agent
+//! running in the foreground group (`crate::agents`).
 
 use crate::runtime::Core;
 use schemars::JsonSchema;
@@ -17,6 +18,31 @@ pub struct Foreground {
     pub argv: Vec<String>,
     /// Its working directory now (resolved by the OS).
     pub cwd: String,
+    /// Nearshell: the coding agent running in this foreground group, by its
+    /// catalog key (`claude`, `codex`), found among the group's processes.
+    #[cfg(feature = "nearshell")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Nearshell: that agent's process, `<pid>@<start time>`: the same from
+    /// any connection and across core restarts, new for a new process.
+    #[cfg(feature = "nearshell")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+impl Foreground {
+    fn new(pid: i32, name: String, argv: Vec<String>, cwd: String) -> Foreground {
+        Foreground {
+            pid,
+            name,
+            argv,
+            cwd,
+            #[cfg(feature = "nearshell")]
+            agent: None,
+            #[cfg(feature = "nearshell")]
+            instance: None,
+        }
+    }
 }
 
 /// The facts about `pid`, if it is still there to read.
@@ -27,7 +53,7 @@ pub fn about(pid: i32) -> Option<Foreground> {
     let argv =
         cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.display().to_string();
-    Some(Foreground { pid, name, argv, cwd })
+    Some(Foreground::new(pid, name, argv, cwd))
 }
 
 /// A pseudo console has no foreground group: this is the program the
@@ -89,7 +115,7 @@ pub fn about(pid: i32) -> Option<Foreground> {
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    Some(Foreground { pid, name, argv, cwd })
+    Some(Foreground::new(pid, name, argv, cwd))
 }
 
 #[cfg(target_os = "macos")]
@@ -104,7 +130,7 @@ pub fn about(pid: i32) -> Option<Foreground> {
     }
     let path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
     let (argv, _) = procargs(pid)?;
-    Some(Foreground { pid, name, argv, cwd: path.to_string_lossy().into_owned() })
+    Some(Foreground::new(pid, name, argv, path.to_string_lossy().into_owned()))
 }
 
 /// KERN_PROCARGS2: argc, the executable path, the arguments, then the
@@ -159,12 +185,29 @@ impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = crate::tuning::ms("HC_FOREGROUND_MS", 500);
+        #[cfg(feature = "nearshell")]
+        let mut agents = crate::agents::Detector::new(crate::platform::AgentProcs::default());
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
-            for id in live {
+            let live: Vec<(u32, Option<u32>)> =
+                self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| (t.id(), t.pid)).collect();
+            #[cfg(feature = "nearshell")]
+            agents.round(&live.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            for (id, _program) in live {
                 let pgid = self.foreground(id).await;
-                let now = (pgid > 0).then(|| about(pgid)).flatten();
+                #[cfg_attr(not(feature = "nearshell"), allow(unused_mut))]
+                let mut now = (pgid > 0).then(|| about(pgid)).flatten();
+                // Outside the lock, as `about` is: the walk reads processes.
+                #[cfg(feature = "nearshell")]
+                {
+                    let at_shell = crate::platform::foreground_tracks_jobs()
+                        && now.as_ref().is_some_and(|n| Some(n.pid as u32) == _program && shell_root(n));
+                    let found = agents.detect(id, if now.is_some() { pgid } else { -1 }, at_shell);
+                    if let (Some(f), Some(found)) = (now.as_mut(), found) {
+                        f.instance = Some(found.instance());
+                        f.agent = Some(found.key.into());
+                    }
+                }
                 let mut st = self.lock();
                 let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
                     continue;
@@ -201,7 +244,7 @@ mod tests {
     #[test]
     fn command_flags_keep_shell_roots_from_clearing_live_status() {
         for shell in ["sh", "bash", "zsh", "fish", "nu", "dash", "ksh", "tcsh"] {
-            let mut root = Foreground { pid: 1, name: shell.into(), argv: vec![shell.into()], cwd: "/".into() };
+            let mut root = Foreground::new(1, shell.into(), vec![shell.into()], "/".into());
             assert!(shell_root(&root), "{shell}");
             for arg in ["-i", "-li", "--login", "--no-config"] {
                 root.argv = vec![shell.into(), arg.into()];

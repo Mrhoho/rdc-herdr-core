@@ -1,0 +1,401 @@
+//! Nearshell: which coding agent runs in a terminal. The catalog of agents
+//! Nearshell knows by their process names, and a bounded walk of the
+//! terminal's foreground process group to find one: from the group's leader
+//! through its children in the same group and user, at most 64 processes,
+//! the first whose name, executable or leading argv words name an agent.
+//!
+//! A walk is kept per terminal and done again only when the platform says
+//! its answer may have gone stale (`Watch`), so an unchanged terminal costs
+//! next to nothing each round. Clients read the result from the terminal's
+//! `foreground` (`agent`, `instance`) and keep their own table for display.
+
+use std::collections::HashMap;
+
+/// Agent keys and the process names that launch them. A key never changes
+/// once shipped; the Nearshell App's catalog has the same keys and names.
+/// Only names that launch the agent's CLI itself are here: IDE launchers
+/// (`cursor`, `kiro`, `qoder`) are not.
+pub const CATALOG: &[(&str, &[&str])] = &[
+    ("claude", &["claude", "claude-code"]),
+    ("codex", &["codex"]),
+    ("gemini", &["gemini"]),
+    ("opencode", &["opencode", "opencode2", "open-code"]),
+    ("cursor", &["cursor-agent"]),
+    ("copilot", &["copilot", "github-copilot", "ghcs"]),
+    ("amp", &["amp", "amp-local"]),
+    ("grok", &["grok", "grok-build"]),
+    ("antigravity", &["agy", "antigravity", "antigravity-cli"]),
+    ("kimi", &["kimi", "kimi-code"]),
+    ("kiro", &["kiro-cli"]),
+    ("qoder", &["qodercli", "qoderclicn"]),
+    ("qwen", &["qwen", "qwen-code"]),
+    ("pi", &["pi"]),
+    ("hermes", &["hermes", "hermes-agent"]),
+    ("mastracode", &["mastracode", "mastra-code"]),
+    ("devin", &["devin", "devin-cli"]),
+    ("cline", &["cline"]),
+    ("kilo", &["kilo", "kilo-code"]),
+    ("droid", &["droid"]),
+    ("crush", &["crush"]),
+    ("command-code", &["command-code"]),
+    ("omp", &["omp"]),
+    ("maki", &["maki"]),
+    ("muse", &["muse", "muse-code", "muse-cli"]),
+];
+
+/// Processes a walk visits at most.
+const WALK_LIMIT: usize = 64;
+/// Rounds a walk's answer is trusted when nothing but forks says otherwise
+/// (a busy group, a build, must not be walked every round).
+pub const SETTLE_ROUNDS: u64 = 4;
+
+/// Basename, lowercased, without a runtime or script suffix.
+fn normalized(value: &str) -> String {
+    let mut name = value.rsplit('/').next().unwrap_or(value).trim().to_lowercase();
+    if let Some(suffix) = [".exe", ".cmd", ".js", ".mjs", ".cjs"].iter().find(|s| name.ends_with(*s)) {
+        name.truncate(name.len() - suffix.len());
+    }
+    name
+}
+
+/// The agent an executable name, path or argv[0] launches.
+pub fn by_name(value: &str) -> Option<&'static str> {
+    let name = normalized(value);
+    if let Some((key, _)) = CATALOG.iter().find(|(_, names)| names.contains(&name.as_str())) {
+        return Some(key);
+    }
+    // Muse's launcher execs `muse-bin-<version>`; a bare `muse-bin` is not it.
+    let rest = name.strip_prefix("muse-bin-")?;
+    rest.starts_with(|c: char| c.is_ascii_digit()).then_some("muse")
+}
+
+/// `node …/bin/gemini`, `python3 …/bin/hermes`: a script runtime's first
+/// operand names the agent. Flags are skipped; nothing after it is read.
+pub fn by_argv(words: &[String]) -> Option<&'static str> {
+    let first = words.first()?;
+    if let Some(agent) = by_name(first) {
+        return Some(agent);
+    }
+    let runtime = normalized(first);
+    if !(matches!(runtime.as_str(), "node" | "bun" | "deno") || runtime.starts_with("python")) {
+        return None;
+    }
+    words.iter().skip(1).find(|w| !w.starts_with('-')).and_then(|w| by_name(w))
+}
+
+/// An agent found in a terminal: its key and its process.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub key: &'static str,
+    pub pid: i32,
+    /// The process's start time as the OS keeps it (macOS µs since the
+    /// epoch, Linux clock ticks since boot): unchanged by exec.
+    pub start: u64,
+}
+
+impl Found {
+    /// `<pid>@<start>`: this process, the same from any connection and
+    /// across core restarts. An exec into another agent keeps it; the key
+    /// tells them apart.
+    pub fn instance(&self) -> String {
+        format!("{}@{}", self.pid, self.start)
+    }
+}
+
+/// A process as a walk needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proc {
+    pub pgid: i32,
+    /// Run by the user this core runs as.
+    pub mine: bool,
+    pub start: u64,
+}
+
+/// What a walk reads about processes. `visiting` comes before a group
+/// member's names are read and `children` after, so a platform can watch it
+/// first: a change after that is an event, one before it is in what it reads.
+pub trait Procs {
+    fn stat(&mut self, pid: i32) -> Option<Proc>;
+    /// Its name as the OS has it and its executable's path (either may be empty).
+    fn names(&mut self, pid: i32) -> [String; 2];
+    /// Its leading argv words (at most 8).
+    fn argv(&mut self, pid: i32) -> Vec<String>;
+    /// Appends its children's pids (at most 64).
+    fn children(&mut self, pid: i32, out: &mut Vec<i32>);
+    /// Terminal `id`'s walk visits `pid`, a member of its group.
+    fn visiting(&mut self, _id: u32, _pid: i32) {}
+    /// `pid` is the agent found: only its exec or exit matters from now on.
+    fn found(&mut self, _id: u32, _pid: i32) {}
+}
+
+/// When a terminal's last walk may have gone stale.
+pub trait Watch: Procs {
+    /// Once a round, before any terminal: take what changed since the last.
+    fn round(&mut self) {}
+    /// Whether terminal `id`'s last walk still holds, `since` rounds after it.
+    fn holds(&mut self, id: u32, found: Option<&Found>, since: u64) -> bool;
+    /// Terminal `id` was walked again.
+    fn walked(&mut self, _id: u32, _group: i32, _found: Option<&Found>) {}
+    /// Its walk is no longer kept.
+    fn forget(&mut self, id: u32);
+}
+
+/// The walk: from the group's leader `group`, through children in the same
+/// group and user, at most `WALK_LIMIT` processes; the first hit wins.
+pub fn walk(procs: &mut impl Procs, id: u32, group: i32) -> Option<Found> {
+    let mut pending = vec![group];
+    let mut visited: Vec<i32> = Vec::with_capacity(8);
+    while let Some(pid) = pending.pop() {
+        if visited.len() >= WALK_LIMIT {
+            break;
+        }
+        if visited.contains(&pid) {
+            continue;
+        }
+        visited.push(pid);
+        let Some(p) = procs.stat(pid) else { continue };
+        if p.pgid != group || !p.mine {
+            continue;
+        }
+        procs.visiting(id, pid);
+        let key = procs.names(pid).iter().find_map(|n| by_name(n)).or_else(|| by_argv(&procs.argv(pid)));
+        if let Some(key) = key {
+            procs.found(id, pid);
+            return Some(Found { key, pid, start: p.start });
+        }
+        procs.children(pid, &mut pending);
+    }
+    None
+}
+
+struct Walked {
+    group: i32,
+    found: Option<Found>,
+    round: u64,
+}
+
+/// Each live terminal's agent, walked again only when its group changed or
+/// the platform says the last walk may be stale.
+pub struct Detector<W: Watch> {
+    watch: W,
+    walked: HashMap<u32, Walked>,
+    round: u64,
+}
+
+impl<W: Watch> Detector<W> {
+    pub fn new(watch: W) -> Self {
+        Detector { watch, walked: HashMap::new(), round: 0 }
+    }
+
+    /// A new round over `live`, the terminals still running: the others' walks go.
+    pub fn round(&mut self, live: &[u32]) {
+        self.round += 1;
+        let gone: Vec<u32> = self.walked.keys().filter(|id| !live.contains(id)).copied().collect();
+        for id in gone {
+            self.forget(id);
+        }
+        self.watch.round();
+    }
+
+    /// The agent in terminal `id`, whose foreground group is `group` (≤ 0:
+    /// none). Nothing at a shell's prompt: its own shell is in front.
+    pub fn detect(&mut self, id: u32, group: i32, at_shell: bool) -> Option<Found> {
+        if group <= 0 || at_shell {
+            self.forget(id);
+            return None;
+        }
+        if let Some(w) = self.walked.get(&id)
+            && w.group == group
+            && self.watch.holds(id, w.found.as_ref(), self.round - w.round)
+        {
+            return w.found.clone();
+        }
+        self.watch.forget(id);
+        let found = walk(&mut self.watch, id, group);
+        self.watch.walked(id, group, found.as_ref());
+        self.walked.insert(id, Walked { group, found: found.clone(), round: self.round });
+        found
+    }
+
+    fn forget(&mut self, id: u32) {
+        if self.walked.remove(&id).is_some() {
+            self.watch.forget(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn names_paths_and_runtime_scripts_name_agents() {
+        assert_eq!(by_name("/usr/local/bin/claude"), Some("claude"));
+        assert_eq!(by_name("Claude-Code"), Some("claude"));
+        assert_eq!(by_name("codex.js"), Some("codex"));
+        assert_eq!(by_name("qodercli"), Some("qoder"));
+        assert_eq!(by_name("muse-bin-2"), Some("muse"));
+        for not in ["muse-bin", "muse-bin-x", "zsh", "cursor", "kiro", "qoder", "node", ""] {
+            assert_eq!(by_name(not), None, "{not}");
+        }
+        assert_eq!(by_argv(&words(&["claude", "--resume"])), Some("claude"));
+        assert_eq!(by_argv(&words(&["node", "/opt/homebrew/bin/gemini", "-p", "x"])), Some("gemini"));
+        assert_eq!(by_argv(&words(&["node", "--no-warnings", "/x/@openai/codex/bin/codex.js"])), Some("codex"));
+        assert_eq!(by_argv(&words(&["/usr/bin/python3.12", "/x/bin/hermes"])), Some("hermes"));
+        assert_eq!(by_argv(&words(&["bun", "/x/bin/opencode"])), Some("opencode"));
+        assert_eq!(by_argv(&words(&["node", "/x/server.js", "claude"])), None);
+        assert_eq!(by_argv(&words(&["vim", "claude"])), None);
+        assert_eq!(by_argv(&words(&["node"])), None);
+        assert_eq!(by_argv(&[]), None);
+    }
+
+    #[test]
+    fn the_catalog_has_unique_keys_and_names() {
+        let mut keys: Vec<_> = CATALOG.iter().map(|(k, _)| *k).collect();
+        let mut names: Vec<_> = CATALOG.iter().flat_map(|(_, n)| n.iter().copied()).collect();
+        let (k, n) = (keys.len(), names.len());
+        keys.sort_unstable();
+        keys.dedup();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!((keys.len(), names.len()), (k, n));
+        assert_eq!(k, 25);
+        for (key, names) in CATALOG {
+            assert!(names.iter().all(|n| by_name(n) == Some(*key) && normalized(n) == *n), "{key}");
+        }
+    }
+
+    /// pid → (pgid, mine, name, argv, children).
+    type Rows = HashMap<i32, (i32, bool, &'static str, Vec<String>, Vec<i32>)>;
+
+    /// A process table.
+    #[derive(Default)]
+    struct Table {
+        procs: Rows,
+        reads: usize,
+        visited: Vec<i32>,
+        stale: bool,
+        forks_only: bool,
+        forgotten: Vec<u32>,
+    }
+
+    impl Table {
+        fn add(&mut self, pid: i32, pgid: i32, name: &'static str, argv: &[&str], kids: &[i32]) {
+            self.procs.insert(pid, (pgid, true, name, words(argv), kids.to_vec()));
+        }
+    }
+
+    impl Procs for Table {
+        fn stat(&mut self, pid: i32) -> Option<Proc> {
+            self.reads += 1;
+            self.procs.get(&pid).map(|p| Proc { pgid: p.0, mine: p.1, start: pid as u64 * 10 })
+        }
+        fn names(&mut self, pid: i32) -> [String; 2] {
+            [self.procs[&pid].2.into(), String::new()]
+        }
+        fn argv(&mut self, pid: i32) -> Vec<String> {
+            self.procs[&pid].3.clone()
+        }
+        fn children(&mut self, pid: i32, out: &mut Vec<i32>) {
+            out.extend(&self.procs[&pid].4);
+        }
+        fn visiting(&mut self, _id: u32, pid: i32) {
+            self.visited.push(pid);
+        }
+    }
+
+    impl Watch for Table {
+        fn holds(&mut self, _id: u32, _found: Option<&Found>, since: u64) -> bool {
+            !self.stale && (!self.forks_only || since < SETTLE_ROUNDS)
+        }
+        fn forget(&mut self, id: u32) {
+            self.forgotten.push(id);
+        }
+    }
+
+    #[test]
+    fn a_walk_stays_in_the_group_and_the_users_processes() {
+        let mut t = Table::default();
+        // npx (10) → sh (11) → node …/bin/gemini (12); a job in another group (20) runs claude.
+        t.add(10, 10, "npm", &["npm", "exec", "x"], &[11, 20]);
+        t.add(11, 10, "sh", &["sh", "-c", "gemini"], &[12]);
+        t.add(12, 10, "node", &["node", "/x/bin/gemini"], &[]);
+        t.add(20, 20, "claude", &["claude"], &[]);
+        let found = walk(&mut t, 1, 10).unwrap();
+        assert_eq!((found.key, found.pid, found.instance()), ("gemini", 12, "12@120".into()));
+        assert!(!t.visited.contains(&20), "{:?}", t.visited);
+        t.procs.get_mut(&12).unwrap().1 = false;
+        assert_eq!(walk(&mut t, 1, 10), None, "another user's process");
+    }
+
+    #[test]
+    fn a_walk_is_bounded() {
+        let mut t = Table::default();
+        let kids: Vec<i32> = (2..200).collect();
+        t.add(1, 1, "make", &["make"], &kids);
+        for pid in 2..200 {
+            t.add(pid, 1, if pid == 199 { "codex" } else { "cc" }, &["cc"], &[]);
+        }
+        // Children are visited from the last: 199 is found among the first 64.
+        assert_eq!(walk(&mut t, 1, 1).map(|f| f.key), Some("codex"));
+        t.procs.get_mut(&199).unwrap().2 = "cc";
+        t.procs.get_mut(&2).unwrap().2 = "codex";
+        t.reads = 0;
+        assert_eq!(walk(&mut t, 1, 1), None, "past the limit");
+        assert_eq!(t.reads, WALK_LIMIT);
+    }
+
+    #[test]
+    fn a_kept_walk_is_used_until_the_group_or_the_watch_says_otherwise() {
+        let mut d = Detector::new(Table::default());
+        d.watch.add(10, 10, "claude", &["claude"], &[]);
+        d.watch.add(30, 30, "vim", &["vim"], &[]);
+        d.round(&[1]);
+        assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("claude"));
+        let reads = d.watch.reads;
+        d.round(&[1]);
+        assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("claude"));
+        assert_eq!(d.watch.reads, reads, "kept");
+        // The agent exec'd into another: the watch says stale.
+        d.watch.procs.get_mut(&10).unwrap().2 = "codex";
+        d.watch.stale = true;
+        d.round(&[1]);
+        assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("codex"));
+        d.watch.stale = false;
+        // Another job in front.
+        assert_eq!(d.detect(1, 30, false), None);
+        // Only forks: walked again after SETTLE_ROUNDS.
+        d.watch.forks_only = true;
+        let reads = d.watch.reads;
+        for _ in 1..SETTLE_ROUNDS {
+            d.round(&[1]);
+            assert_eq!(d.detect(1, 30, false), None);
+        }
+        assert_eq!(d.watch.reads, reads);
+        d.round(&[1]);
+        d.detect(1, 30, false);
+        assert!(d.watch.reads > reads);
+    }
+
+    #[test]
+    fn prompts_no_group_and_ended_terminals_drop_their_walks() {
+        let mut d = Detector::new(Table::default());
+        d.watch.add(10, 10, "claude", &["claude"], &[]);
+        d.round(&[1, 2, 3]);
+        for id in [1, 2, 3] {
+            assert!(d.detect(id, 10, false).is_some());
+        }
+        assert_eq!(d.detect(1, 10, true), None, "at its shell's prompt");
+        assert_eq!(d.detect(2, -1, false), None, "no foreground group");
+        d.round(&[]);
+        let mut forgotten = d.watch.forgotten.clone();
+        forgotten.sort_unstable();
+        // Each walk is forgotten once before its first walk, and once more when dropped.
+        assert_eq!(forgotten, vec![1, 1, 2, 2, 3, 3]);
+        assert!(d.walked.is_empty());
+    }
+}
