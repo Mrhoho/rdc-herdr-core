@@ -25,6 +25,8 @@ pub mod layout;
 pub mod locale;
 pub mod machines;
 pub mod notes;
+#[cfg(feature = "nearshell")]
+pub mod notify;
 pub mod paint;
 pub mod paths;
 pub mod picker;

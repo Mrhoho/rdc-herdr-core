@@ -860,8 +860,8 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
     }
     let now = crate::platform::clock_ms();
     // Taking over is something its user just did there.
-    if let Some(d) = call.declared() {
-        st.owners.presence(d.seat, true, now);
+    if let Some(seat) = call.declared().and_then(|d| d.seat) {
+        st.owners.presence(seat, true, now);
     }
     if st.owners.take(&space, device.as_deref(), now) {
         owners_changed(call, &mut st);
@@ -870,8 +870,8 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
 }
 
 pub(super) async fn layout_presence(call: Ctx<'_>, p: LayoutPresenceParams) -> Result<Empty, RpcError> {
-    if let Some(d) = call.declared() {
-        call.lock().owners.presence(d.seat, p.foreground, crate::platform::clock_ms());
+    if let Some(seat) = call.declared().and_then(|d| d.seat) {
+        call.lock().owners.presence(seat, p.foreground, crate::platform::clock_ms());
         call.layout_due.notify_one();
     }
     Ok(Empty {})

@@ -34,6 +34,8 @@ pub const FEATURES: &[&str] = &[
     "history-segments",
     #[cfg(feature = "nearshell")]
     "agents",
+    #[cfg(feature = "nearshell")]
+    "notify",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -45,6 +47,8 @@ mod doc;
 mod history;
 #[cfg(feature = "nearshell")]
 pub(crate) mod layout;
+#[cfg(feature = "nearshell")]
+mod notify;
 mod put;
 mod run;
 mod types;
@@ -52,11 +56,15 @@ mod types;
 pub(crate) use connection::Seated;
 #[cfg(feature = "nearshell")]
 use connection::*;
+#[cfg(feature = "nearshell")]
+pub(crate) use connection::{watch_refuses, watch_replaced};
 use doc::*;
 pub use history::HistorySnapshots;
 use history::*;
 #[cfg(feature = "nearshell")]
 use layout::*;
+#[cfg(feature = "nearshell")]
+use notify::*;
 use put::*;
 pub use put::{begin_read, forget_puts};
 mod waiting;
@@ -225,6 +233,18 @@ methods! { Ctx<'_>;
     "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
         "Take panes, tabs or Spaces out of the layout and end their terminals, or end terminals no pane shows (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed. With expected tab generations, a tab changed since fails the whole call (conflict).",
         errors ["invalid_params", "conflict", "following", "internal"];
+    #[cfg(feature = "nearshell")]
+    "notify.read" => notify_read, NotifyReadParams => NotifyReadResult,
+        "Agent notifications on this core, by revision: the records changed after `after` (all, with `reset`, when it is none or too old), the ids removed since, and on the last page (`more` false) every agent's activity and, unless the reader has it, the mute policy. At most 64 records a page.",
+        errors ["invalid_params"];
+    #[cfg(feature = "nearshell")]
+    "notify.apply" => notify_apply, NotifyApplyParams => NotifyApplyResult,
+        "Mark records read (by event id, as often as you like) and mute or unmute terminals, if the policy is still `expect_policy`; answers once saved, with the policy now.",
+        errors ["invalid_params", "unavailable"];
+    #[cfg(feature = "nearshell")]
+    "notify.subscribe" => notify_subscribe, Empty => NotifySubscribed,
+        "A framed channel of `notify` notifications: the records' epoch and revision and the activity's count, the latest only, whenever they change.",
+        errors ["needs_framed", "connection_closed"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
         "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown", "connection_closed"];

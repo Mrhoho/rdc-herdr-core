@@ -1,0 +1,96 @@
+{
+  "about": "OSC 7501 sequences run through the core's notifier and the Nearshell App's reducer and journal. Each step changes one fact of one terminal (as one core event does) and then two seconds pass, unless it says within (less than the one-second delivery delay). start is what the first look sees. records: every record at the end, oldest first; alerts: the records that became ready to alert, in order. A swift entry, if any, says where the App differs.",
+  "cases": [
+    {
+      "name": "working_then_idle",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "idle"}],
+      "records": [{"kind": "turnEnded", "state": "completed", "can_alert": true}],
+      "alerts": ["turnEnded"]
+    },
+    {
+      "name": "working_blocked_working",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "blocked"}, {"state": "working"}, {"state": "done"}],
+      "records": [
+        {"kind": "needsInput", "state": "resolved", "can_alert": true},
+        {"kind": "turnEnded", "state": "completed", "can_alert": true}
+      ],
+      "alerts": ["needsInput", "turnEnded"]
+    },
+    {
+      "name": "error_then_idle",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "error"}, {"state": "idle"}],
+      "records": [{"kind": "needsInput", "state": "resolved", "can_alert": true}],
+      "alerts": ["needsInput"]
+    },
+    {
+      "name": "back_to_shell",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "blocked"}, {"clear": true}, {"agent": null}],
+      "records": [{"kind": "needsInput", "state": "ended", "can_alert": true}],
+      "alerts": ["needsInput"]
+    },
+    {
+      "name": "back_to_shell_after_a_turn",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "idle"}, {"clear": true}, {"agent": null}],
+      "records": [{"kind": "turnEnded", "state": "completed", "can_alert": false}],
+      "alerts": ["turnEnded"]
+    },
+    {
+      "name": "app_conflict",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [
+        {"state": "working", "app": "codex"},
+        {"state": "blocked", "app": "codex"},
+        {"state": "idle", "app": "codex"},
+        {"state": "working", "app": "Claude Code"},
+        {"state": "idle", "app": "claude"}
+      ],
+      "records": [{"kind": "turnEnded", "state": "completed", "can_alert": true}],
+      "alerts": ["turnEnded"]
+    },
+    {
+      "name": "blocked_at_the_first_look",
+      "start": {"agent": "claude", "instance": "1@1", "state": "blocked"},
+      "steps": [{"state": "working"}, {"state": "idle"}],
+      "records": [
+        {"kind": "needsInput", "state": "resolved", "can_alert": false},
+        {"kind": "turnEnded", "state": "completed", "can_alert": true}
+      ],
+      "alerts": ["turnEnded"]
+    },
+    {
+      "name": "replaced_process",
+      "start": {"agent": "claude", "instance": "1@1", "state": "idle"},
+      "steps": [{"state": "working"}, {"state": "blocked"}, {"instance": "2@2"}],
+      "records": [
+        {"kind": "needsInput", "state": "ended", "can_alert": true},
+        {"kind": "needsInput", "state": "pending", "can_alert": true}
+      ],
+      "alerts": ["needsInput", "needsInput"]
+    },
+    {
+      "name": "answered_within_a_second",
+      "start": {"agent": "claude", "instance": "1@1", "state": "working"},
+      "steps": [{"state": "blocked"}, {"state": "working", "within": true}, {"state": "idle", "within": true}],
+      "records": [
+        {"kind": "needsInput", "state": "resolved", "can_alert": true},
+        {"kind": "turnEnded", "state": "completed", "can_alert": true}
+      ],
+      "alerts": ["turnEnded"]
+    },
+    {
+      "name": "agent_starts_blocked",
+      "start": {"agent": null},
+      "steps": [{"agent": "claude", "instance": "1@1", "state": "blocked"}, {"state": "idle"}],
+      "records": [
+        {"kind": "needsInput", "state": "resolved", "can_alert": true},
+        {"kind": "turnEnded", "state": "completed", "can_alert": true}
+      ],
+      "alerts": ["needsInput", "turnEnded"]
+    }
+  ]
+}

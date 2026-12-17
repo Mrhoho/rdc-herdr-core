@@ -778,3 +778,46 @@ fn adopting_a_holder_whose_tail_repeats_the_status_announces_nothing() {
     let events = status_events_on_crash_adoption(b"\x1b]7501;state=working\x1b\\");
     assert!(events.is_empty(), "a replay of what subscribers already heard: {events:?}");
 }
+
+/// Output alone (no title, status or lifecycle) sends the notifier nothing.
+#[cfg(feature = "nearshell")]
+#[tokio::test]
+async fn output_to_an_attached_viewer_never_reaches_the_notifier() {
+    use crate::viewers::{AttachRequest, Display};
+    let (core, root) = test_core();
+    let (writer, _frames) = mpsc::channel();
+    let (bye, _) = mpsc::channel();
+    let (feed_tx, mut feed) = tokio::sync::mpsc::channel(4096);
+    let behind: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let id = {
+        let mut st = core.lock();
+        let filter = crate::events::Filter { here_only: true, ..Default::default() };
+        core.subscribe(&mut st, filter, crate::events::Sink::Notify { tx: feed_tx, behind: behind.clone() });
+        let id =
+            st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
+        id
+    };
+    let viewer = Arc::new(crate::wire::Conn::default());
+    let request = AttachRequest {
+        marks: false,
+        observe: false,
+        resize_notifications: false,
+        history: 0,
+        size: (80, 24),
+        display: Display::default(),
+        resumed: false,
+    };
+    core.attach(&viewer, id, request).unwrap();
+    while feed.try_recv().is_ok() {}
+    for i in 0..1000 {
+        core.output(&mut core.lock(), id, format!("line {i}\r\n").as_bytes());
+    }
+    assert!(feed.try_recv().is_err(), "output alone is nothing the notifier reads");
+    assert!(!behind.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(core.notify.events.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -536,6 +536,60 @@ Argument words are read up to 8, from at most 256 KiB (macOS) or 16 KiB
 runtimes, exec, an agent ending under its wrapper and the prompt on both
 (managed-test on macOS, `check-remote.sh` on Linux).
 
+## Agent notifications
+
+Nearshell builds keep agent notifications and advertise the hello feature
+`notify`. One task (`crates/herdr-core/src/notify/`) reads the core's own
+terminal events (`status`, `foreground`, `title`, `created`, `restarted`,
+`finished`, `lost`, `removed`) from a bounded queue; if it falls behind it
+reads every terminal again. Output alone never reaches it, and the viewers'
+path does not call it. Each terminal with an agent in front has an activity:
+
+- `target`: base64 of SHA-256 over `NEARSHELL-CORE-NOTIFICATION-TARGET-V1\0`,
+  the core id, the address and `created_ms` (each followed by `\0`), the
+  App's digest for the same terminal; it is also the mute scope.
+- `terminal`, `agent`, `instance` (from `foreground`), `title` (the
+  terminal's title, else the agent key) and `project` (the last folder of the
+  foreground's working directory, else of the record's `cwd`), at most 128
+  bytes, no control or format characters.
+- `status`: the program's root OSC 7501 state; `unknown` when it never
+  reported, after a reset, or when its `app` names another agent.
+
+Changes become records the way the App's reducer and journal made them:
+`needsInput` (blocked or error; then `resolved`, `ended` or `unknown`) and
+`turnEnded` (`completed`, after working or blocked), at most 1000, closed
+ones for 30 days. A record becomes `alert_ready` once its state held for a
+second, unless it is read, muted or from the first look. Records, reads and
+mutes are written to `<state>/notifications.json` (0600, atomic, outside
+every lock, at most once a second, never for activity alone). A clean stop
+marks the file clean; any other start gives the records a new `epoch`, and
+an unreadable file is set aside as `notifications.json.invalid`.
+
+- `notify.read {after?: {epoch, revision}, limit?, policy?: {epoch, revision}}`
+  pages records by revision (at most 64 a page). `reset` when `after` is
+  absent, of another epoch, older than what removals are remembered for, or
+  ahead of the core. The last page (`more` false) carries every activity and,
+  unless the reader's `policy` is the current one, the mute policy.
+- `notify.apply {reads?, mute?, expect_policy?}` marks records read by event
+  id (idempotent; unknown ids ignored) and changes mutes, all or none, only
+  if the policy is still `expect_policy` (`rejection: "conflict"` otherwise,
+  `scope_limit` past 4096 scopes); it answers once the file holds the change
+  (`unavailable` if it cannot be saved).
+- `notify.subscribe` (framed) opens a channel of `notify` lines
+  `{epoch, revision, activity}`: the latest only, sent once the channel's
+  queue is empty (looked at again every 100 ms while it is not).
+
+`connection.declare {device, role, watch: true}` (`nhc connect --watch`)
+makes a watch connection: it may call only `hello`, `notify.read`,
+`notify.apply` and `notify.subscribe`; anything else is refused before
+routing with `watch_only`. It takes no owner seat. A device has at most one:
+a newer watch connection ends the older. Log lines are
+`core: notify event=<code>` with counts and fixed codes only.
+`tests/notify.rs` covers reading, reading again, restarts, mutes, the
+subscription and watch connections (managed-test on macOS, `check-remote.sh`
+on Linux); `src/notify/testdata/sequences.json` is shared with the App's
+comparison test.
+
 ## nhc 命令与环境
 
 managed命令为nhc，不提供旧名或hc别名；NEARSHELL_HC仍是绝对命令入口。App负责在programs.env里前置私有bin并写入NEARSHELL_HC。run/exec/keep均重新读取config，新程序采用新环境，已有PTY进程不受追溯修改。改名时App先验签安装nhc、按计划内restart保留旧PTY，再删除其私有bin旧入口。

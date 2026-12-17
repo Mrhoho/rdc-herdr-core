@@ -114,6 +114,13 @@ pub enum Sink {
     },
     /// The core's own waits: every event, unbounded (they live for one call).
     Waiter(mpsc::UnboundedSender<Value>),
+    /// Nearshell's notifier (`crate::notify`): the terminal events it reads,
+    /// bounded; past that it reads every terminal again.
+    #[cfg(feature = "nearshell")]
+    Notify {
+        tx: mpsc::Sender<Value>,
+        behind: Arc<AtomicBool>,
+    },
 }
 
 pub(crate) struct Sub {
@@ -235,6 +242,8 @@ impl Core {
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
                 },
                 Sink::Waiter(_) => true,
+                #[cfg(feature = "nearshell")]
+                Sink::Notify { .. } => true,
             }
         });
         st.events.subs = subs;
@@ -302,6 +311,17 @@ impl Core {
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
                 },
                 Sink::Waiter(tx) => tx.send(params.clone()).is_ok(),
+                #[cfg(feature = "nearshell")]
+                Sink::Notify { tx, behind } => {
+                    if params["type"].as_str().is_some_and(|kind| crate::notify::KINDS.contains(&kind)) {
+                        match tx.try_send(params.clone()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => behind.store(true, Ordering::SeqCst),
+                            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                        }
+                    }
+                    true
+                }
             }
         });
         st.events.subs = subs;
@@ -341,6 +361,8 @@ impl Core {
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
                 },
                 Sink::Waiter(_) => true,
+                #[cfg(feature = "nearshell")]
+                Sink::Notify { .. } => true,
             }
         });
         st.events.subs = subs;

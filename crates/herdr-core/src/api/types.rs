@@ -548,6 +548,11 @@ pub struct Declared {
     pub device: String,
     /// `admin` or `member`.
     pub role: String,
+    /// Only to watch notifications: `hello`, `notify.read`, `notify.apply`
+    /// and `notify.subscribe`, nothing else. One per device: a new one ends
+    /// the device's previous one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
 }
 
 /// A declaration as the connection keeps it: with its seat among the owners.
@@ -556,7 +561,11 @@ pub struct Declared {
 pub struct Declaration {
     pub device: String,
     pub role: String,
-    pub seat: u64,
+    /// Its seat among the owners; a watch connection takes none (it types
+    /// nowhere and is no sign its device is using this machine).
+    pub seat: Option<u64>,
+    /// A watch connection: its id among the device's watches and what ends it.
+    pub watch: Option<(u64, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

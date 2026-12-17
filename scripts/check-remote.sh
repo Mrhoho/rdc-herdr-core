@@ -26,4 +26,4 @@ variant other 2 1 com.nearshell.remote-test-other
 cargo clippy --locked -p herdr-core --features nearshell-test --all-targets -- -D warnings
 cargo test --locked -p herdr-core --features nearshell-test --lib
 NEARSHELL_HC_UPSTREAM_TEST_BIN="$scratch/hc" NEARSHELL_REMOTE_TEST_BINS="$scratch" \
-  cargo test --locked -p herdr-core --features nearshell-test --test remote_build --test remote_machines --test remote_install --test agents -- --include-ignored
+  cargo test --locked -p herdr-core --features nearshell-test --test remote_build --test remote_machines --test remote_install --test agents --test notify -- --include-ignored

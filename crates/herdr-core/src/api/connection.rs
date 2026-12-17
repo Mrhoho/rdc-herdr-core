@@ -30,9 +30,20 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
     if plain.answered.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(too_late());
     }
+    if p.watch {
+        let watch = call.notify.watch(&p.device);
+        let declaration =
+            Declaration { device: p.device.clone(), role: p.role.clone(), seat: None, watch: Some(watch) };
+        if let Err(declaration) = plain.declared.set(declaration) {
+            let (id, _) = declaration.watch.expect("a watch");
+            call.notify.unwatch(&p.device, id);
+            return Err(too_late());
+        }
+        return Ok(p);
+    }
     let mut st = call.lock();
     let seat = st.owners.seat(&p.device, crate::platform::clock_ms());
-    let declaration = Declaration { device: p.device.clone(), role: p.role.clone(), seat };
+    let declaration = Declaration { device: p.device.clone(), role: p.role.clone(), seat: Some(seat), watch: None };
     if plain.declared.set(declaration).is_err() {
         st.owners.leave(seat, crate::platform::clock_ms());
         return Err(too_late());
@@ -43,15 +54,40 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
     Ok(p)
 }
 
+/// What a watch connection may call: nothing that reaches a terminal.
+const WATCH_METHODS: &[&str] = &["hello", "notify.read", "notify.apply", "notify.subscribe"];
+
+/// A watch connection's call to anything else, refused before it is routed.
+pub(crate) fn watch_refuses(call: &Call<'_>, method: &str) -> Option<RpcError> {
+    let watch = call.declared().is_some_and(|d| d.watch.is_some());
+    (watch && !WATCH_METHODS.contains(&method)).then(|| {
+        crate::notify::log("watch_refused", &[]);
+        RpcError::new("watch_only", "this connection only watches notifications", "open another connection")
+    })
+}
+
+/// Ends when a watch connection is replaced by its device's newer one;
+/// never for any other connection.
+pub(crate) async fn watch_replaced(declared: Option<&Declaration>) {
+    match declared.and_then(|d| d.watch.as_ref()) {
+        Some((_, end)) => end.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Ends a connection's seat among the owners when the connection ends,
 /// however it ends.
 pub(crate) struct Seated<'a>(pub &'a Arc<Core>, pub &'a Plain);
 
 impl Drop for Seated<'_> {
     fn drop(&mut self) {
-        if let Some(d) = self.1.declared.get() {
-            self.0.lock().owners.leave(d.seat, crate::platform::clock_ms());
+        let Some(d) = self.1.declared.get() else { return };
+        if let Some(seat) = d.seat {
+            self.0.lock().owners.leave(seat, crate::platform::clock_ms());
             self.0.layout_due.notify_one();
+        }
+        if let Some((id, _)) = &d.watch {
+            self.0.notify.unwatch(&d.device, *id);
         }
     }
 }

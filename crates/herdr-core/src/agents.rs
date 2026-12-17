@@ -69,6 +69,38 @@ pub fn by_name(value: &str) -> Option<&'static str> {
     rest.starts_with(|c: char| c.is_ascii_digit()).then_some("muse")
 }
 
+/// Other spellings a program may report as its OSC 7501 `app`: the App's
+/// display names and report names, by key.
+const REPORTED: &[(&str, &[&str])] = &[
+    ("claude", &["claude code"]),
+    ("gemini", &["gemini-cli", "gemini cli"]),
+    ("cursor", &["cursor"]),
+    ("copilot", &["github copilot"]),
+    ("kimi", &["kimi code"]),
+    ("kiro", &["kiro"]),
+    ("qoder", &["qoder", "qodercn"]),
+    ("qwen", &["qwen code"]),
+    ("mastracode", &["mastra code"]),
+    ("devin", &["devin cli"]),
+    ("kilo", &["kilo code"]),
+    ("command-code", &["command code"]),
+];
+
+/// The agent a program's own 7501 `app` names: a process name, a catalog
+/// key, or one of its other spellings (`Claude Code`), as the App reads it.
+pub fn by_report(app: &str) -> Option<&'static str> {
+    let name = app.trim().to_lowercase();
+    let process = CATALOG.iter().find(|(_, names)| names.contains(&name.as_str())).map(|(key, _)| *key);
+    let reported = || {
+        CATALOG
+            .iter()
+            .map(|(key, _)| *key)
+            .find(|key| *key == name)
+            .or_else(|| REPORTED.iter().find(|(_, names)| names.contains(&name.as_str())).map(|(key, _)| *key))
+    };
+    process.or_else(reported).or_else(|| by_name(&name))
+}
+
 /// `node …/bin/gemini`, `python3 …/bin/hermes`: a script runtime's first
 /// operand names the agent. Flags are skipped; nothing after it is read.
 pub fn by_argv(words: &[String]) -> Option<&'static str> {

@@ -109,6 +109,8 @@ pub fn serve() -> io::Result<i32> {
         #[cfg(feature = "nearshell")]
         crate::api::layout::start_upkeep(&core);
         tokio::spawn(core.clone().watch_foreground());
+        #[cfg(feature = "nearshell")]
+        tokio::spawn(core.clone().watch_notify());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
         let term = platform::termination();
@@ -170,6 +172,11 @@ pub(crate) async fn finish(core: &Core) -> io::Result<()> {
     }
     if let Err(e) = core.flush_saved().await {
         let _ = writeln!(io::stderr(), "core: final registry flush failed: {}", e.message);
+    }
+    // What clients were shown is all in the file: the next start keeps its epoch.
+    #[cfg(feature = "nearshell")]
+    if core.notify.save_now(true).is_err() {
+        crate::notify::log("save_failed", &[("stage", crate::notify::F::C("final"))]);
     }
     Ok(())
 }
@@ -241,7 +248,14 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         match ahead.iter().position(|b| *b == b'\n') {
             Some(at) => line = String::from_utf8_lossy(&ahead.drain(..=at).collect::<Vec<u8>>()).into_owned(),
             None => {
-                if read.read_line(&mut line).await? == 0 && ahead.is_empty() {
+                #[cfg(feature = "nearshell")]
+                let n = tokio::select! {
+                    n = read.read_line(&mut line) => n?,
+                    () = api::watch_replaced(plain.declared.get()) => return Ok(()),
+                };
+                #[cfg(not(feature = "nearshell"))]
+                let n = read.read_line(&mut line).await?;
+                if n == 0 && ahead.is_empty() {
                     return Ok(());
                 }
                 line.insert_str(0, &String::from_utf8_lossy(&std::mem::take(&mut ahead)));
@@ -326,6 +340,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         result = read_frames(&core, &conn, &mut read) => result,
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
+        () = watch_replaced(&plain) => Ok(()),
         () = conn.overflowed.notified() => {
             let _ = writeln!(io::stderr(), "core: a client stopped reading its replies: disconnected");
             Ok(())
@@ -340,6 +355,17 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     conn.history.lock().unwrap_or_else(|e| e.into_inner()).clear();
     writer.abort();
     result
+}
+
+/// Ends when a watch connection is replaced by its device's newer one.
+async fn watch_replaced(plain: &api::Plain) {
+    #[cfg(feature = "nearshell")]
+    api::watch_replaced(plain.declared.get()).await;
+    #[cfg(not(feature = "nearshell"))]
+    {
+        let _ = plain;
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Returns once a plain connection is closed; what it sends meanwhile is
@@ -598,6 +624,12 @@ async fn handle(core: &Arc<Core>, conn: Option<&Arc<Conn>>, plain: Option<&api::
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
     let call = api::Call { core, conn, plain };
+    // A watch connection reaches notifications only: refused before routing.
+    #[cfg(feature = "nearshell")]
+    if let Some(refused) = api::watch_refuses(&call, method) {
+        let reply = request.get("id").map(|id| rpc::response(id.clone(), Err(refused)));
+        return Handled { reply, framed: false, stop: false };
+    }
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let result = match crate::remote::route(core, method, &params) {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,

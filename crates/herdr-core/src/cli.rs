@@ -149,6 +149,10 @@ enum Cmd {
         #[cfg(feature = "nearshell")]
         #[arg(long, requires = "device", hide = true)]
         role: Option<String>,
+        /// The other side only watches notifications (`connection.declare` `watch`).
+        #[cfg(feature = "nearshell")]
+        #[arg(long, requires = "device", hide = true)]
+        watch: bool,
     },
     /// Puts this copy of the remote core in place: a hub's install line runs
     /// it on the copy it sent (`--from`, under `<root>/bin`).
@@ -653,6 +657,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             device,
             #[cfg(feature = "nearshell")]
             role,
+            #[cfg(feature = "nearshell")]
+            watch,
         } => {
             let paths = match session {
                 Some(s) => {
@@ -663,7 +669,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 None => paths,
             };
             #[cfg(feature = "nearshell")]
-            let declare = device.zip(role).map(|(device, role)| json!({"device": device, "role": role}));
+            let declare =
+                device.zip(role).map(|(device, role)| json!({"device": device, "role": role, "watch": watch}));
             #[cfg(not(feature = "nearshell"))]
             let declare = None;
             connect(&paths, declare)?;
@@ -1033,6 +1040,12 @@ pub const API_ONLY: &[&str] = &[
     "layout.presence",
     #[cfg(feature = "nearshell")]
     "layout.release",
+    #[cfg(feature = "nearshell")]
+    "notify.read",
+    #[cfg(feature = "nearshell")]
+    "notify.apply",
+    #[cfg(feature = "nearshell")]
+    "notify.subscribe",
     "terminal.put_begin",
     "terminal.put_chunk",
     "terminal.put_finish",

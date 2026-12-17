@@ -47,6 +47,9 @@ pub struct Core {
     /// The layout has closes to finish or terminals to check.
     #[cfg(feature = "nearshell")]
     pub(crate) layout_due: Notify,
+    /// Agent notifications: records, reads and mutes (`crate::notify`).
+    #[cfg(feature = "nearshell")]
+    pub notify: crate::notify::Hub,
     registry_writer: RegistryWriter,
 }
 
@@ -211,6 +214,8 @@ impl Core {
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let paint_limit = crate::config::load(&paths.config).unwrap_or_default().viewer_pending_bytes();
+        #[cfg(feature = "nearshell")]
+        let paths_state = paths.state.clone();
         let core = Arc::new(Core {
             paint_budget: ghostty_vt::budget::Budget::new(paint_limit),
             paint_metrics: Default::default(),
@@ -240,6 +245,8 @@ impl Core {
             image_due: Notify::new(),
             #[cfg(feature = "nearshell")]
             layout_due: Notify::new(),
+            #[cfg(feature = "nearshell")]
+            notify: crate::notify::Hub::load(&paths_state),
         });
         core.attach_all()?;
         Ok(core)
