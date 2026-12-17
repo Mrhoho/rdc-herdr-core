@@ -518,15 +518,23 @@ record's `foreground` gains two optional fields, both present or both absent:
 A shell at its prompt, a stopped terminal and a group with no agent have
 neither. Status still comes only from OSC 7501; naming never changes it.
 
-The sampler keeps each terminal's last walk while nothing in the group
-changed. macOS watches the walked processes with one kqueue (`EVFILT_PROC`)
-read by one blocked thread: an exec or exit walks again at the next sample, a
-fork after four samples. Linux keeps a found agent's `/proc/<pid>/stat` open
-and re-reads it each sample; with no agent it compares the leader's children
-and walks again after four samples (without `CONFIG_PROC_CHILDREN`, a `/proc`
-scan at most every 5 s). `tests/agents.rs` covers wrappers, script runtimes,
-exec and the prompt on both (managed-test on macOS, `check-remote.sh` on
-Linux).
+The sampler answers from each terminal's last walk while nothing in the group
+changed; the walks it cannot answer run on a blocking thread, never on the
+core's event loop, which also writes every client's output. A group new in
+front is walked the next sample if it is still there, so a build's short
+jobs are not walked at all and an agent is named one sample after it came to
+the front. macOS watches the walked processes with one kqueue
+(`EVFILT_PROC`) read by one blocked thread: the agent's exec or exit, or the
+leader's exec, walks again at the next sample; other members' forks and
+execs after four samples; their exits never. Without that thread or a watch,
+a kept walk is trusted for four samples. Linux keeps a found agent's
+`/proc/<pid>/stat` open and re-reads it each sample; a group with no agent
+is walked again after four samples (children from
+`/proc/<pid>/task/<tid>/children`, else a `/proc` scan at most every 5 s).
+Argument words are read up to 8, from at most 256 KiB (macOS) or 16 KiB
+(Linux), the environment never. `tests/agents.rs` covers wrappers, script
+runtimes, exec, an agent ending under its wrapper and the prompt on both
+(managed-test on macOS, `check-remote.sh` on Linux).
 
 ## nhc 命令与环境
 

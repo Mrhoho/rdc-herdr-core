@@ -166,6 +166,48 @@ pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
     Some((argv, rest.to_vec()))
 }
 
+/// The leading `words` arguments from KERN_PROCARGS2, for naming an agent:
+/// nothing when the area is over 256 KiB; the environment is never read.
+#[cfg(all(target_os = "macos", feature = "nearshell"))]
+pub fn procargs_head(pid: i32, words: usize) -> Vec<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    let call = |buf: *mut libc::c_void, size: &mut libc::size_t, mib: &mut [i32; 3]| unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 3, buf, size, std::ptr::null_mut(), 0)
+    };
+    if call(std::ptr::null_mut(), &mut size, &mut mib) != 0 || !(5..=256 << 10).contains(&size) {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size];
+    if call(buf.as_mut_ptr().cast(), &mut size, &mut mib) != 0 {
+        return Vec::new();
+    }
+    buf.truncate(size);
+    leading_words(&buf, words)
+}
+
+/// argc, the executable path and its padding, then NUL-terminated words:
+/// at most `words` of them, each whole (a malformed rest is not read).
+#[cfg(all(target_os = "macos", feature = "nearshell"))]
+fn leading_words(buf: &[u8], words: usize) -> Vec<String> {
+    let Some(argc) = buf.get(..4).and_then(|b| b.try_into().ok()).map(i32::from_ne_bytes) else {
+        return Vec::new();
+    };
+    let mut rest = &buf[4..];
+    let Some(end) = rest.iter().position(|b| *b == 0) else { return Vec::new() };
+    rest = &rest[end..]; // the executable path
+    while rest.first() == Some(&0) {
+        rest = &rest[1..]; // its padding
+    }
+    let mut out = Vec::new();
+    while out.len() < words.min(argc.max(0) as usize) {
+        let Some(end) = rest.iter().position(|b| *b == 0) else { break };
+        out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
 fn shell_root(root: &Foreground) -> bool {
     // Command and script wrappers can share their foreground group with a live agent.
     if root.argv.iter().skip(1).any(|arg| {
@@ -186,53 +228,108 @@ impl Core {
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = crate::tuning::ms("HC_FOREGROUND_MS", 500);
         #[cfg(feature = "nearshell")]
-        let mut agents = crate::agents::Detector::new(crate::platform::AgentProcs::default());
+        let mut agents = Some(crate::agents::Detector::new(crate::platform::AgentProcs::default()));
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             let live: Vec<(u32, Option<u32>)> =
                 self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| (t.id(), t.pid)).collect();
-            #[cfg(feature = "nearshell")]
-            agents.round(&live.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let mut samples = Vec::with_capacity(live.len());
             for (id, _program) in live {
                 let pgid = self.foreground(id).await;
-                #[cfg_attr(not(feature = "nearshell"), allow(unused_mut))]
-                let mut now = (pgid > 0).then(|| about(pgid)).flatten();
-                // Outside the lock, as `about` is: the walk reads processes.
-                #[cfg(feature = "nearshell")]
-                {
-                    let at_shell = crate::platform::foreground_tracks_jobs()
-                        && now.as_ref().is_some_and(|n| Some(n.pid as u32) == _program && shell_root(n));
-                    let found = agents.detect(id, if now.is_some() { pgid } else { -1 }, at_shell);
-                    if let (Some(f), Some(found)) = (now.as_mut(), found) {
-                        f.instance = Some(found.instance());
-                        f.agent = Some(found.key.into());
-                    }
-                }
-                let mut st = self.lock();
-                let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
-                    continue;
-                };
-                let at_shell = crate::platform::foreground_tracks_jobs()
-                    && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
-                let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
-                    t.first_task_turn = None;
-                    crate::status::reset(t)
-                });
-                let foreground_changed = t.foreground != now;
-                if let Some(f) = &now {
-                    t.last_cwd = Some(f.cwd.clone());
-                }
-                t.foreground = now.clone();
-                if change.is_some() || foreground_changed {
-                    self.save_soon();
-                }
-                if let Some(change) = change {
-                    self.status_changed(&mut st, id, change);
-                }
-                if foreground_changed {
-                    self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
+                samples.push((id, pgid, (pgid > 0).then(|| about(pgid)).flatten()));
+            }
+            #[cfg(feature = "nearshell")]
+            {
+                agents = self.name_agents(agents.take(), &mut samples).await;
+            }
+            for (id, _, now) in samples {
+                self.sampled(id, now);
+            }
+        }
+    }
+
+    /// Names each sample's agent (`agent`, `instance`). A kept walk answers
+    /// here; the walks it cannot answer read processes, up to 64 a terminal,
+    /// so they run off this event loop, which also writes every client's
+    /// output. Gives the detector back (a new one if a walk panicked).
+    #[cfg(feature = "nearshell")]
+    async fn name_agents(
+        &self,
+        agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
+        samples: &mut [(u32, i32, Option<Foreground>)],
+    ) -> Option<crate::agents::Detector<crate::platform::AgentProcs>> {
+        let mut agents = agents.unwrap_or_else(|| crate::agents::Detector::new(crate::platform::AgentProcs::default()));
+        agents.round(&samples.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
+        let mut found = Vec::with_capacity(samples.len());
+        let mut walks = Vec::new();
+        let programs: Vec<Option<u32>> = {
+            let st = self.lock();
+            samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
+        };
+        for (i, ((id, pgid, now), program)) in samples.iter().zip(programs).enumerate() {
+            let at_shell = crate::platform::foreground_tracks_jobs()
+                && now.as_ref().is_some_and(|n| Some(n.pid as u32) == program && shell_root(n));
+            let group = if now.is_some() { *pgid } else { -1 };
+            match agents.ask(*id, group, at_shell) {
+                Some(known) => found.push(known),
+                None => {
+                    found.push(None);
+                    walks.push((i, *id, group));
                 }
             }
+        }
+        let agents = if walks.is_empty() {
+            Some(agents)
+        } else {
+            let walked = tokio::task::spawn_blocking(move || {
+                let answers: Vec<_> = walks.iter().map(|(i, id, group)| (*i, agents.walk(*id, *group))).collect();
+                (agents, answers)
+            })
+            .await;
+            match walked {
+                Ok((agents, answers)) => {
+                    for (i, answer) in answers {
+                        found[i] = answer;
+                    }
+                    Some(agents)
+                }
+                Err(_) => None,
+            }
+        };
+        for ((_, _, now), found) in samples.iter_mut().zip(found) {
+            if let (Some(f), Some(found)) = (now.as_mut(), found) {
+                f.instance = Some(found.instance());
+                f.agent = Some(found.key.into());
+            }
+        }
+        agents
+    }
+
+    /// Terminal `id`'s foreground as sampled: kept, and evented when it changed.
+    fn sampled(&self, id: u32, now: Option<Foreground>) {
+        let mut st = self.lock();
+        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
+            return;
+        };
+        let at_shell = crate::platform::foreground_tracks_jobs()
+            && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+        let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
+            t.first_task_turn = None;
+            crate::status::reset(t)
+        });
+        let foreground_changed = t.foreground != now;
+        if let Some(f) = &now {
+            t.last_cwd = Some(f.cwd.clone());
+        }
+        t.foreground = now.clone();
+        if change.is_some() || foreground_changed {
+            self.save_soon();
+        }
+        if let Some(change) = change {
+            self.status_changed(&mut st, id, change);
+        }
+        if foreground_changed {
+            self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
         }
     }
 }
@@ -240,6 +337,19 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", feature = "nearshell"))]
+    #[test]
+    fn leading_words_stop_at_the_limit_and_at_a_malformed_rest() {
+        let mut buf = 3i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/bin/node\0\0\0node\0/x/bin/gemini\0-p\0HOME=/h\0");
+        assert_eq!(leading_words(&buf, 8), ["node", "/x/bin/gemini", "-p"]);
+        assert_eq!(leading_words(&buf, 2), ["node", "/x/bin/gemini"]);
+        let cut = &buf[..buf.len() - 9]; // "-p" without its NUL
+        assert_eq!(leading_words(cut, 8), ["node", "/x/bin/gemini"], "the words before a cut one");
+        assert!(leading_words(&[1, 0], 8).is_empty());
+        assert!(procargs_head(std::process::id() as i32, 8).first().is_some_and(|w| !w.is_empty()));
+    }
 
     #[test]
     fn command_flags_keep_shell_roots_from_clearing_live_status() {

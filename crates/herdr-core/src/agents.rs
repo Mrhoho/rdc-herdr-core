@@ -175,16 +175,22 @@ struct Walked {
 }
 
 /// Each live terminal's agent, walked again only when its group changed or
-/// the platform says the last walk may be stale.
+/// the platform says the last walk may be stale. `ask` is cheap and answers
+/// from a kept walk; a walk reads processes, so the caller runs the ones
+/// `ask` could not answer off its event loop (`walk`).
 pub struct Detector<W: Watch> {
     watch: W,
     walked: HashMap<u32, Walked>,
+    /// A group first seen in front last round: walked if it still is.
+    new: HashMap<u32, i32>,
     round: u64,
+    /// Walks done so far.
+    pub walks: u64,
 }
 
 impl<W: Watch> Detector<W> {
     pub fn new(watch: W) -> Self {
-        Detector { watch, walked: HashMap::new(), round: 0 }
+        Detector { watch, walked: HashMap::new(), new: HashMap::new(), round: 0, walks: 0 }
     }
 
     /// A new round over `live`, the terminals still running: the others' walks go.
@@ -194,27 +200,57 @@ impl<W: Watch> Detector<W> {
         for id in gone {
             self.forget(id);
         }
+        self.new.retain(|id, _| live.contains(id));
         self.watch.round();
     }
 
     /// The agent in terminal `id`, whose foreground group is `group` (≤ 0:
-    /// none). Nothing at a shell's prompt: its own shell is in front.
-    pub fn detect(&mut self, id: u32, group: i32, at_shell: bool) -> Option<Found> {
+    /// none), when known without a walk; `None`: `walk` it. Nothing at a
+    /// shell's prompt: its own shell is in front. A group new in front is
+    /// walked the next round if it is still there, so a build's short jobs,
+    /// each its own group, are not walked at all; an agent is named a round
+    /// after it came to the front.
+    pub fn ask(&mut self, id: u32, group: i32, at_shell: bool) -> Option<Option<Found>> {
         if group <= 0 || at_shell {
             self.forget(id);
-            return None;
+            self.new.remove(&id);
+            return Some(None);
         }
         if let Some(w) = self.walked.get(&id)
             && w.group == group
-            && self.watch.holds(id, w.found.as_ref(), self.round - w.round)
         {
-            return w.found.clone();
+            let since = self.round - w.round;
+            return self.watch.holds(id, w.found.as_ref(), since).then(|| w.found.clone());
         }
+        if self.new.insert(id, group) == Some(group) {
+            return None;
+        }
+        self.forget(id);
+        Some(None)
+    }
+
+    /// Walks terminal `id`'s group `group` again and keeps the answer.
+    pub fn walk(&mut self, id: u32, group: i32) -> Option<Found> {
+        self.new.remove(&id);
         self.watch.forget(id);
+        self.walks += 1;
         let found = walk(&mut self.watch, id, group);
         self.watch.walked(id, group, found.as_ref());
         self.walked.insert(id, Walked { group, found: found.clone(), round: self.round });
         found
+    }
+
+    /// `ask`, else `walk`.
+    pub fn detect(&mut self, id: u32, group: i32, at_shell: bool) -> Option<Found> {
+        match self.ask(id, group, at_shell) {
+            Some(known) => known,
+            None => self.walk(id, group),
+        }
+    }
+
+    /// The platform side, for tests.
+    pub fn watch(&mut self) -> &mut W {
+        &mut self.watch
     }
 
     fn forget(&mut self, id: u32) {
@@ -355,19 +391,25 @@ mod tests {
         d.watch.add(10, 10, "claude", &["claude"], &[]);
         d.watch.add(30, 30, "vim", &["vim"], &[]);
         d.round(&[1]);
+        assert_eq!(d.detect(1, 10, false), None, "new in front: walked next round if still there");
+        d.round(&[1]);
         assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("claude"));
         let reads = d.watch.reads;
         d.round(&[1]);
+        assert_eq!(d.ask(1, 10, false), Some(Some(Found { key: "claude", pid: 10, start: 100 })));
         assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("claude"));
-        assert_eq!(d.watch.reads, reads, "kept");
+        assert_eq!((d.watch.reads, d.walks), (reads, 1), "kept");
         // The agent exec'd into another: the watch says stale.
         d.watch.procs.get_mut(&10).unwrap().2 = "codex";
         d.watch.stale = true;
         d.round(&[1]);
         assert_eq!(d.detect(1, 10, false).map(|f| f.key), Some("codex"));
         d.watch.stale = false;
-        // Another job in front.
-        assert_eq!(d.detect(1, 30, false), None);
+        // Another job in front: none this round, walked the next if it is still there.
+        assert_eq!(d.ask(1, 30, false), Some(None));
+        d.round(&[1]);
+        assert_eq!(d.ask(1, 30, false), None);
+        assert_eq!(d.walk(1, 30), None);
         // Only forks: walked again after SETTLE_ROUNDS.
         d.watch.forks_only = true;
         let reads = d.watch.reads;
@@ -382,10 +424,30 @@ mod tests {
     }
 
     #[test]
+    fn a_short_job_is_never_walked() {
+        let mut d = Detector::new(Table::default());
+        // A build's jobs: each its own group, each gone by the next round.
+        for group in 100..120 {
+            d.watch.add(group, group, "cc", &["cc"], &[]);
+            d.round(&[1]);
+            assert_eq!(d.detect(1, group, false), None);
+        }
+        assert_eq!(d.walks, 0);
+        d.round(&[1]);
+        assert_eq!(d.detect(1, 119, false), None);
+        assert_eq!(d.walks, 1, "one still in front is");
+    }
+
+    #[test]
     fn prompts_no_group_and_ended_terminals_drop_their_walks() {
         let mut d = Detector::new(Table::default());
         d.watch.add(10, 10, "claude", &["claude"], &[]);
-        d.round(&[1, 2, 3]);
+        for _ in 0..2 {
+            d.round(&[1, 2, 3]);
+            for id in [1, 2, 3] {
+                d.detect(id, 10, false);
+            }
+        }
         for id in [1, 2, 3] {
             assert!(d.detect(id, 10, false).is_some());
         }

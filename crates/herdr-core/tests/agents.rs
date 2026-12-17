@@ -153,6 +153,21 @@ fn an_agent_started_by_a_wrapper_is_named_with_its_own_process() {
 }
 
 #[test]
+fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
+    let core = Core::new();
+    let claude = core.named("claude", "/bin/sleep");
+    // The wrapper stays in front after the agent ends (`; sleep` keeps it from exec'ing).
+    let t = core.run(&["sh", "-c", &format!("{claude} 100; sleep 100")]);
+    wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
+    let wrapper = core.foreground(&t)["pid"].clone();
+    let agent = instance_pid(&core.foreground(&t));
+    assert_eq!(unsafe { libc::kill(agent as i32, libc::SIGKILL) }, 0);
+    wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
+    let fg = core.foreground(&t);
+    assert!(fg["instance"].is_null() && fg["pid"] == wrapper, "{fg}");
+}
+
+#[test]
 fn a_script_runtime_names_the_agent_by_its_script() {
     let core = Core::new();
     let node = core.named("node", "/bin/sh");

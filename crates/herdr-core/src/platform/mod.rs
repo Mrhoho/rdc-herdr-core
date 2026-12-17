@@ -25,6 +25,8 @@ pub use macos_procs::AgentProcs;
 mod linux_procs;
 #[cfg(all(feature = "nearshell", target_os = "linux"))]
 pub use linux_procs::AgentProcs;
+#[cfg(all(feature = "nearshell", not(any(target_os = "macos", target_os = "linux"))))]
+compile_error!("Nearshell's agent walk reads processes on macOS and Linux only");
 /// Only a new SSH-started Linux core imports login settings; holders inherit the core.
 #[allow(unused_variables)]
 pub fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path) {
