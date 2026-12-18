@@ -258,11 +258,11 @@ fn clean_env(
     let mut env: Vec<(OsString, OsString)> = vars
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
-            !key.starts_with("HC_")
-                && !key.starts_with("XDG_")
-                && key != "XPC_FLAGS"
-                && !(path.is_some() && key == "PATH")
-                && !crate::api::IDENTITY_VARS.contains(&key.as_ref())
+            !(key.starts_with("HC_")
+                || key.starts_with("XDG_")
+                || key == "XPC_FLAGS"
+                || (path.is_some() && key == "PATH")
+                || crate::api::IDENTITY_VARS.contains(&key.as_ref()))
         })
         .collect();
     if let Some(path) = path {
