@@ -95,7 +95,10 @@ impl Core {
     fn foreground(&self, t: &str) -> Value {
         self.json(&["get", t])["foreground"].clone()
     }
-    /// `<root>/bin/<name>`, a link to `to`: a process the OS names `name`.
+    /// `<root>/bin/<name>`, a link to `to`: a process the OS names `name`. Fake
+    /// agents link to `/bin/sh` and wait with `-c 'read x'` (`WAITS`), never to
+    /// `sleep`: a multicall coreutils (uutils, Ubuntu 26.04's) refuses to run
+    /// under a name it does not know.
     fn named(&self, name: &str, to: &str) -> String {
         let bin = self.root().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -114,6 +117,9 @@ impl Core {
         self.root().join(format!("go-{name}"))
     }
 }
+
+/// A fake agent's arguments: wait, with no child, until killed.
+const WAITS: &str = "-c 'read x'";
 
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -141,9 +147,9 @@ fn hello_says_the_core_names_agents() {
 #[test]
 fn an_agent_started_by_a_wrapper_is_named_with_its_own_process() {
     let core = Core::new();
-    let claude = core.named("claude", "/bin/sleep");
+    let claude = core.named("claude", "/bin/sh");
     // The shell stays in front (`; :` keeps it from exec'ing): the agent is its child.
-    let t = core.run(&["sh", "-c", &format!("{}; {claude} 100; :", core.wait_for("agent"))]);
+    let t = core.run(&["sh", "-c", &format!("{}; {claude} {WAITS}; :", core.wait_for("agent"))]);
     wait_until("the shell in front", || !core.foreground(&t).is_null());
     assert!(core.foreground(&t)["agent"].is_null(), "nothing yet: {}", core.foreground(&t));
     core.touch("agent");
@@ -155,9 +161,9 @@ fn an_agent_started_by_a_wrapper_is_named_with_its_own_process() {
 #[test]
 fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
     let core = Core::new();
-    let claude = core.named("claude", "/bin/sleep");
+    let claude = core.named("claude", "/bin/sh");
     // The wrapper stays in front after the agent ends (`; sleep` keeps it from exec'ing).
-    let t = core.run(&["sh", "-c", &format!("{claude} 100; sleep 100")]);
+    let t = core.run(&["sh", "-c", &format!("{claude} {WAITS}; sleep 100")]);
     wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
     let wrapper = core.foreground(&t)["pid"].clone();
     let agent = instance_pid(&core.foreground(&t));
@@ -184,12 +190,12 @@ fn a_script_runtime_names_the_agent_by_its_script() {
 #[test]
 fn an_exec_into_another_agent_renames_it_and_a_prompt_has_none() {
     let core = Core::new();
-    let codex = core.named("codex", "/bin/sleep");
+    let codex = core.named("codex", "/bin/sh");
     let claude = core.named("claude", "/bin/sh");
     let t = core.run(&["sh", "-m"]);
     wait_until("the prompt", || !core.foreground(&t).is_null());
     // claude (a shell under that name) waits, then execs codex in the same process.
-    core.json(&["send", &t, &format!("{claude} -c '{}; exec {codex} 100'", core.wait_for("swap"))]);
+    core.json(&["send", &t, &format!("{claude} -c '{}; exec {codex} -c \"read x\"'", core.wait_for("swap"))]);
     wait_until("claude named", || core.foreground(&t)["agent"] == "claude");
     let first = core.foreground(&t);
     core.touch("swap");
