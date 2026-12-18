@@ -549,7 +549,8 @@ path does not call it. Each terminal with an agent in front has an activity:
   the core id, the address and `created_ms` (each followed by `\0`), the
   App's digest for the same terminal; it is also the mute scope.
 - `terminal`, `agent`, `instance` (from `foreground`), `title` (the
-  terminal's title, else the agent key) and `project` (the last folder of the
+  terminal's title without a leading Braille spinner run U+2800–U+28FF and
+  the whitespace after it, as the App strips it; else the agent key) and `project` (the last folder of the
   foreground's working directory, else of the record's `cwd`), at most 128
   bytes, no control or format characters.
 - `status`: the program's root OSC 7501 state; `unknown` when it never
@@ -561,9 +562,12 @@ Changes become records the way the App's reducer and journal made them:
 ones for 30 days. A record becomes `alert_ready` once its state held for a
 second, unless it is read, muted or from the first look. Records, reads and
 mutes are written to `<state>/notifications.json` (0600, atomic, outside
-every lock, at most once a second, never for activity alone). A clean stop
-marks the file clean; any other start gives the records a new `epoch`, and
-an unreadable file is set aside as `notifications.json.invalid`.
+every lock, at most once a second, never for activity alone). An update
+that changes nothing records depend on (a title, with the same statuses and
+waiting requests) takes no pass over the records. A clean stop freezes the
+records and marks the file clean, so nothing a client saw is missing from
+it; any other start gives the records a new `epoch`, and an unreadable file
+is set aside as `notifications.json.invalid`.
 
 - `notify.read {after?: {epoch, revision}, limit?, policy?: {epoch, revision}}`
   pages records by revision (at most 64 a page). `reset` when `after` is
@@ -574,17 +578,23 @@ an unreadable file is set aside as `notifications.json.invalid`.
   id (idempotent; unknown ids ignored) and changes mutes, all or none, only
   if the policy is still `expect_policy` (`rejection: "conflict"` otherwise,
   `scope_limit` past 4096 scopes); it answers once the file holds the change
-  (`unavailable` if it cannot be saved).
-- `notify.subscribe` (framed) opens a channel of `notify` lines
-  `{epoch, revision, activity}`: the latest only, sent once the channel's
-  queue is empty (looked at again every 100 ms while it is not).
+  (`unavailable` if it cannot be saved, or once the core is stopping).
+- `notify.subscribe` (framed; one a connection, `capacity` past that) opens
+  a channel of `notify` lines `{epoch, revision, activity}`: the latest only,
+  sent once the channel's queue is empty (its writer tells the notifier when
+  it empties; nothing polls). Records, reads and mutes are told at once; a
+  change of activity alone at most once a second, and a change of title
+  alone (which no transition comes of) goes into the activities only then.
 
 `connection.declare {device, role, watch: true}` (`nhc connect --watch`)
 makes a watch connection: it may call only `hello`, `notify.read`,
 `notify.apply` and `notify.subscribe`; anything else is refused before
-routing with `watch_only`. It takes no owner seat. A device has at most one:
+routing with `watch_only` (logged at most once a minute, with a count), and
+frames on its channels other than credit and close are dropped. It takes no
+owner seat. A device has at most one:
 a newer watch connection ends the older. Log lines are
-`core: notify event=<code>` with counts and fixed codes only.
+`core: notify event=<code>` with counts and fixed codes only; if the
+notifier ever stops, `event=notifier_ended reason=<panic|returned|cancelled>`.
 `tests/notify.rs` covers reading, reading again, restarts, mutes, the
 subscription and watch connections (managed-test on macOS, `check-remote.sh`
 on Linux); `src/notify/testdata/sequences.json` is shared with the App's

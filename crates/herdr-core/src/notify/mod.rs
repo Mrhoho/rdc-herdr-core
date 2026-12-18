@@ -36,8 +36,11 @@ const FEED: usize = 1024;
 const MAX_ACTIVITIES: usize = 512;
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 const RETIRE_EVERY: Duration = Duration::from_secs(60);
-/// How often a subscriber whose queue is not empty is looked at again.
-const PUSH_EVERY: Duration = Duration::from_millis(100);
+/// A change of activity alone is told at most this often; records,
+/// reads and mutes are told at once.
+const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
+/// `notify.subscribe` channels one connection may hold.
+const SUBS_PER_CONN: usize = 1;
 
 /// The event kinds the notifier reads.
 pub const KINDS: &[&str] = &["status", "foreground", "title", "created", "restarted", "finished", "lost", "removed"];
@@ -138,14 +141,18 @@ impl Hub {
     }
 
     /// Writes the records now (the caller is off the event loop): the final
-    /// write at a clean stop, after which nothing more is written.
+    /// write at a clean stop freezes the records first, so what the file
+    /// holds is all any client could have seen under this epoch.
     pub fn save_now(&self, clean: bool) -> std::io::Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
         let _writing = guard(&self.write);
         let (file, revision) = {
-            let j = guard(&self.journal);
+            let mut j = guard(&self.journal);
+            if clean {
+                j.freeze();
+            }
             (j.file(clean), j.saved.revision)
         };
         let result = write_file(&self.path, &file);
@@ -174,8 +181,15 @@ impl Hub {
     }
 
     /// A new subscriber on `conn`'s `channel`: it hears the next change.
-    pub fn subscribe(&self, conn: &Arc<Conn>, channel: u32, mark: Mark) {
-        guard(&self.subs).push(Sub { conn: Arc::downgrade(conn), channel, sent: Some(mark) });
+    /// False: the connection holds its subscriptions already.
+    pub fn subscribe(&self, conn: &Arc<Conn>, channel: u32, mark: Mark) -> bool {
+        let mut subs = guard(&self.subs);
+        let held = subs.iter().filter(|s| std::ptr::eq(s.conn.as_ptr(), Arc::as_ptr(conn))).count();
+        if held >= SUBS_PER_CONN {
+            return false;
+        }
+        subs.push(Sub { conn: Arc::downgrade(conn), channel, sent: Some(mark) });
+        true
     }
 
     /// A device's new watch connection: its previous one ends. Returns its
@@ -199,7 +213,8 @@ impl Hub {
     }
 
     /// Sends the latest mark to every subscriber whose queue is empty;
-    /// true while one still waits for its queue.
+    /// true while one still waits for its queue (its writer says when it
+    /// drained: `due`).
     fn push(&self, mark: &Mark) -> bool {
         let line = format!(
             "{}\n",
@@ -220,6 +235,7 @@ impl Hub {
                         out.data(sub.channel, line.as_bytes());
                         sub.sent = Some(mark.clone());
                     } else {
+                        out.signal_drain(sub.channel);
                         waiting = true;
                     }
                 }
@@ -230,15 +246,21 @@ impl Hub {
     }
 }
 
+/// tmp (created 0600), fsync, rename: the file is never readable by others,
+/// not even for a moment.
 fn write_file(path: &std::path::Path, file: &journal::Saved) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(file).map_err(std::io::Error::other)?;
-    crate::paths::write_atomic(path, &bytes)?;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(&tmp)?;
+    out.write_all(&bytes)?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&tmp, path)
 }
 
 /// One log field: a count or a fixed code.
@@ -348,20 +370,26 @@ struct Terminals {
     targets: HashMap<u32, String>,
 }
 
+/// What an event did to the activities.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    /// Only a title: no transition can come of it, so it waits for the
+    /// next turn to tell activity (at most once a second).
+    Title,
+    Other,
+}
+
 fn terminal_id(address: &str) -> Option<u32> {
     address.strip_prefix('t')?.parse().ok()
 }
 
 impl Terminals {
+    /// Every terminal's facts: only the fields they need are copied under
+    /// the core lock; the rest is built after it is let go.
     fn snapshot(core: &Core) -> Terminals {
-        let st = core.lock();
-        let facts = st
-            .reg
-            .terminals
-            .values()
-            .map(|t| (t.id(), Facts::of(&json!(crate::terminals::Public(t.clone())))))
-            .collect();
-        drop(st);
+        let copied: Vec<facts::Copied> = core.lock().reg.terminals.values().map(facts::Copied::of).collect();
+        let facts = copied.iter().map(|c| (c.id, Facts::copied(c))).collect();
         let mut terminals =
             Terminals { core: core.info.id.clone(), facts, values: BTreeMap::new(), targets: HashMap::new() };
         let ids: Vec<u32> = terminals.facts.keys().copied().collect();
@@ -394,9 +422,10 @@ impl Terminals {
         true
     }
 
-    /// One event: true if an activity changed.
-    fn take(&mut self, core: &Core, event: &Value) -> bool {
-        let Some(id) = event["terminal"].as_str().and_then(terminal_id) else { return false };
+    /// One event: whether it changed an activity, and how.
+    fn take(&mut self, core: &Core, event: &Value) -> Change {
+        let changed = |yes: bool, how: Change| if yes { how } else { Change::None };
+        let Some(id) = event["terminal"].as_str().and_then(terminal_id) else { return Change::None };
         let data = &event["data"];
         let kind = event["type"].as_str().unwrap_or_default();
         if matches!(kind, "created" | "restarted") {
@@ -407,19 +436,24 @@ impl Terminals {
             let facts = match self.facts.entry(id) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let Some(t) = core.lock().reg.terminals.get(&id).cloned() else { return false };
-                    e.insert(Facts::of(&json!(crate::terminals::Public(t))))
+                    let Some(c) = core.lock().reg.terminals.get(&id).map(facts::Copied::of) else {
+                        return Change::None;
+                    };
+                    e.insert(Facts::copied(&c))
                 }
             };
             match kind {
                 "status" => facts.root = facts::Root::of(data),
                 "foreground" => facts.foreground(data),
-                "title" => facts.title = data["title"].as_str().unwrap_or_default().into(),
+                "title" => {
+                    facts.title = data["title"].as_str().unwrap_or_default().into();
+                    return changed(self.update(id), Change::Title);
+                }
                 "finished" | "lost" => facts.agent = None,
-                _ => return false,
+                _ => return Change::None,
             }
         }
-        self.update(id)
+        changed(self.update(id), Change::Other)
     }
 
     fn list(&self) -> Vec<Activity> {
@@ -460,6 +494,11 @@ impl Core {
         retire.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut published = hub.mark();
         let mut push_waiting = false;
+        // When a change of activity was last told, and whether one waits for its turn.
+        let mut activity_told: Option<tokio::time::Instant> = None;
+        let mut activity_held = false;
+        // A title changed and is not in the activities yet.
+        let mut titles_waiting = false;
         loop {
             let now = tokio::time::Instant::now();
             let delivery = guard(&hub.journal).next_delivery().map(|due| clock + Duration::from_millis(due));
@@ -467,7 +506,8 @@ impl Core {
                 || hub.save_failed.load(Ordering::SeqCst)
                 || last_save.is_none();
             let save_at = (dirty && saving.is_none()).then(|| last_save.map_or(now, |at| at + SAVE_EVERY));
-            let push_at = push_waiting.then(|| now + PUSH_EVERY);
+            let activity_at =
+                (activity_held || titles_waiting).then(|| activity_told.map_or(now, |at| at + ACTIVITY_EVERY));
             let far = now + Duration::from_secs(3600);
             tokio::select! {
                 event = rx.recv() => {
@@ -478,8 +518,14 @@ impl Core {
                     }
                     for event in &events {
                         hub.events.fetch_add(1, Ordering::Relaxed);
-                        if terminals.take(&self, event) {
-                            self.reduce(&mut reducer, &terminals, false, mono());
+                        match terminals.take(&self, event) {
+                            Change::None => {}
+                            Change::Title => titles_waiting = true,
+                            // Each other change on its own: a turn may start and end in one batch.
+                            Change::Other => {
+                                self.reduce(&mut reducer, &terminals, false, mono());
+                                titles_waiting = false;
+                            }
                         }
                     }
                 }
@@ -504,27 +550,51 @@ impl Core {
                     hub.save_failed.store(failed, Ordering::SeqCst);
                 }
                 _ = retire.tick() => {
-                    let live: HashSet<String> = {
-                        let st = self.lock();
-                        st.reg.terminals.values().map(|t| base64(&facts::target(&self.info.id, &t.address, t.created_ms))).collect()
-                    };
-                    let retired = guard(&hub.journal).retire(&live);
+                    let terminals: Vec<(String, u64)> =
+                        self.lock().reg.terminals.values().map(|t| (t.address.clone(), t.created_ms)).collect();
+                    let live: HashSet<String> =
+                        terminals.iter().map(|(address, created)| base64(&facts::target(&self.info.id, address, *created))).collect();
+                    let mut journal = guard(&hub.journal);
+                    let retired = journal.retire(&live);
+                    journal.expire(crate::runtime::now_ms());
+                    drop(journal);
                     if retired > 0 {
                         log("retired", &[("count", F::N(retired as u64))]);
                     }
                 }
-                () = tokio::time::sleep_until(push_at.unwrap_or(far)), if push_at.is_some() => {}
+                () = tokio::time::sleep_until(activity_at.unwrap_or(far)), if activity_at.is_some() => {}
             }
             if hub.behind.swap(false, Ordering::SeqCst) {
                 while rx.try_recv().is_ok() {}
                 terminals = Terminals::snapshot(&self);
                 self.reduce(&mut reducer, &terminals, true, mono());
+                titles_waiting = false;
                 log("resync", &[]);
             }
+            // Records, reads and mutes are told at once; activity alone at
+            // most once a second (a title that keeps changing): titles that
+            // changed meanwhile go into the activities when it is due.
+            let now = tokio::time::Instant::now();
+            let activity_due = activity_told.is_none_or(|at| now >= at + ACTIVITY_EVERY);
+            if titles_waiting && activity_due {
+                self.reduce(&mut reducer, &terminals, false, mono());
+                titles_waiting = false;
+            }
             let mark = hub.mark();
-            if mark != published || push_waiting {
-                published = mark.clone();
-                push_waiting = hub.push(&mark);
+            let records_moved = mark.epoch != published.epoch || mark.revision != published.revision;
+            let activity_moved = mark.activity != published.activity;
+            if records_moved || (activity_moved && activity_due) {
+                if activity_moved {
+                    activity_told = Some(now);
+                }
+                activity_held = false;
+                published = mark;
+                push_waiting = hub.push(&published);
+            } else {
+                activity_held |= activity_moved;
+                if push_waiting {
+                    push_waiting = hub.push(&published);
+                }
             }
         }
     }

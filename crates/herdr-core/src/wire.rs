@@ -221,6 +221,10 @@ pub struct Outbox {
     overflowed: bool,
     streams: BTreeMap<u32, Stream>,
     turn: u32,
+    /// Channels whose owner wants to hear once their queue is empty, and
+    /// whether one emptied since it was last asked (`take_drained`).
+    drain_wanted: Vec<u32>,
+    drained: bool,
 }
 
 impl Outbox {
@@ -406,6 +410,24 @@ impl Outbox {
         self.streams.get(&channel).map_or(0, |s| s.viewer.as_ref().map_or(s.pending.len(), |q| q.queued()))
     }
 
+    /// `take_drained` turns true once `channel`'s queue is empty.
+    pub fn signal_drain(&mut self, channel: u32) {
+        if !self.drain_wanted.contains(&channel) {
+            self.drain_wanted.push(channel);
+        }
+    }
+
+    /// True once since a channel asked for by `signal_drain` emptied (or closed).
+    pub fn take_drained(&mut self) -> bool {
+        if !self.drain_wanted.is_empty() {
+            let streams = &self.streams;
+            let before = self.drain_wanted.len();
+            self.drain_wanted.retain(|ch| streams.get(ch).is_some_and(|s| !s.pending.is_empty()));
+            self.drained |= self.drain_wanted.len() != before;
+        }
+        std::mem::take(&mut self.drained)
+    }
+
     pub fn credit(&mut self, channel: u32, bytes: usize) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.credit = s.credit.saturating_add(bytes);
@@ -478,6 +500,26 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_channel_that_asked_is_told_once_its_queue_empties() {
+        let mut out = Outbox::default();
+        out.open(3);
+        out.open(4);
+        assert!(!out.take_drained(), "nobody asked");
+        out.data(3, b"one\n");
+        out.signal_drain(3);
+        out.data(4, b"other");
+        assert!(!out.take_drained(), "still queued");
+        while out.next_frame().is_some() {}
+        assert!(out.take_drained());
+        assert!(!out.take_drained(), "once");
+        // A closed channel counts as drained.
+        out.data(3, b"two\n");
+        out.signal_drain(3);
+        out.close(3, b"");
+        assert!(out.take_drained());
+    }
     use super::*;
 
     #[test]

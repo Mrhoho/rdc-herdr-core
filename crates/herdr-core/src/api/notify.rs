@@ -180,6 +180,9 @@ pub(super) async fn notify_apply(call: Ctx<'_>, p: NotifyApplyParams) -> Result<
     let reads: HashSet<String> = p.reads.into_iter().collect();
     let (accepted, rejection, policy, revision, changed) = {
         let mut j = call.notify.journal.lock().unwrap_or_else(|e| e.into_inner());
+        if j.frozen() {
+            return Err(RpcError::new("unavailable", "the core is stopping", "apply again once it is back"));
+        }
         let before = j.saved.revision;
         let read = j.mark_read(&reads);
         let expect = p.expect_policy.as_ref().map(|c| (c.epoch.as_str(), c.revision));
@@ -219,9 +222,15 @@ pub(super) async fn notify_subscribe(call: Ctx<'_>, _: Empty) -> Result<NotifySu
     let mark: Mark = {
         let st = call.lock();
         conn.admit(&st)?;
-        conn.with(|out| out.open(channel));
         let mark = call.notify.mark();
-        call.notify.subscribe(conn, channel, mark.clone());
+        if !call.notify.subscribe(conn, channel, mark.clone()) {
+            return Err(RpcError::new(
+                "capacity",
+                "this connection is subscribed already",
+                "keep the channel it has, or open another connection",
+            ));
+        }
+        conn.with(|out| out.open(channel));
         mark
     };
     Ok(NotifySubscribed { channel, epoch: mark.epoch, revision: mark.revision, activity: mark.activity })

@@ -816,8 +816,7 @@ async fn output_to_an_attached_viewer_never_reaches_the_notifier() {
         core.output(&mut core.lock(), id, format!("line {i}\r\n").as_bytes());
     }
     assert!(feed.try_recv().is_err(), "output alone is nothing the notifier reads");
-    assert!(!behind.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(core.notify.events.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!behind.load(std::sync::atomic::Ordering::SeqCst), "nor counts it behind");
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -244,6 +244,14 @@ pub struct Journal {
     observed: HashMap<String, Activity>,
     /// Records waiting out their second, by id: the state they must still be in.
     deliveries: HashMap<String, (Activity, u64)>,
+    /// What the last pass looked at: the activities as far as records go
+    /// (target, agent, process, status) and the requests still waiting.
+    last: Option<(Vec<[String; 4]>, Vec<Transition>)>,
+    /// Passes that looked at the records (an update that changes nothing
+    /// they depend on takes none).
+    pub passes: u64,
+    /// The final write took them: nothing changes any more.
+    frozen: bool,
 }
 
 /// One mute change from a client.
@@ -279,8 +287,16 @@ impl Journal {
                 saved.records[i].revision = saved.revision;
             }
         }
-        let journal =
-            Journal { saved, policy, aliases: HashMap::new(), observed: HashMap::new(), deliveries: HashMap::new() };
+        let journal = Journal {
+            saved,
+            policy,
+            aliases: HashMap::new(),
+            observed: HashMap::new(),
+            deliveries: HashMap::new(),
+            last: None,
+            passes: 0,
+            frozen: false,
+        };
         (journal, loaded)
     }
 
@@ -289,8 +305,26 @@ impl Journal {
         Saved { policy: Some(self.policy.clone()), clean, ..self.saved.clone() }
     }
 
+    /// Nothing more may change: the revisions ran out, or the final write took them.
     pub fn full(&self) -> bool {
-        self.saved.revision >= MAX_REVISION
+        self.frozen || self.saved.revision >= MAX_REVISION
+    }
+
+    /// The final write at a clean stop: from here on nothing changes, so no
+    /// client sees a revision the file doesn't hold.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    pub fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Closed records past their 30 days go (also when nothing else happens).
+    pub fn expire(&mut self, now: u64) {
+        if !self.full() {
+            self.retain(now);
+        }
     }
 
     fn observe(&mut self, update: &Update) {
@@ -307,7 +341,21 @@ impl Journal {
         if self.full() {
             return (Vec::new(), 0);
         }
+        // A title (or anything else records don't hold) changed and nothing
+        // else: what follows would change nothing, so it is not done.
+        let key: Vec<[String; 4]> = update
+            .activities
+            .iter()
+            .map(|a| [a.target.clone(), a.agent.clone(), a.instance.clone(), a.status.clone()])
+            .collect();
+        let unchanged = update.transitions.is_empty()
+            && self.last.as_ref().is_some_and(|(k, pending)| *k == key && *pending == update.pending);
         self.observe(update);
+        if unchanged {
+            return (Vec::new(), 0);
+        }
+        self.last = Some((key, update.pending.clone()));
+        self.passes += 1;
         let start = self.saved.revision;
         let mut tx = Tx {
             index: self.saved.records.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect(),
@@ -417,6 +465,13 @@ impl Journal {
         let precedes = |a: &Record, b: &Record| -> std::cmp::Ordering {
             b.open().cmp(&a.open()).then(b.updated_ms.cmp(&a.updated_ms)).then(a.id.cmp(&b.id))
         };
+        let expired = |r: &Record| !r.open() && now.saturating_sub(r.updated_ms) > RETENTION_MS;
+        if saved.records.len() <= CAPACITY
+            && !saved.records.iter().any(expired)
+            && saved.records.is_sorted_by(|a, b| precedes(a, b).is_le())
+        {
+            return;
+        }
         let mut kept: Vec<Record> = saved
             .records
             .iter()
@@ -511,7 +566,7 @@ impl Journal {
     pub fn mark_read(&mut self, ids: &HashSet<String>) -> usize {
         let mut changed = 0;
         for record in &mut self.saved.records {
-            if ids.contains(&record.id) && !record.is_read() && self.saved.revision < MAX_REVISION {
+            if ids.contains(&record.id) && !record.is_read() && !self.frozen && self.saved.revision < MAX_REVISION {
                 record.read = true;
                 self.saved.revision += 1;
                 record.revision = self.saved.revision;

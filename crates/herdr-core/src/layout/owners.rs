@@ -37,6 +37,12 @@ impl Owners {
     }
 
     /// No device owns anything.
+    /// Connections seated for a device.
+    #[cfg(test)]
+    pub fn seats(&self) -> usize {
+        self.seats.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.spaces.is_empty()
     }

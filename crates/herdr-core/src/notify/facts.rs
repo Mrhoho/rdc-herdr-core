@@ -87,8 +87,51 @@ pub struct Facts {
     pub root: Root,
 }
 
+/// What the notifier copies of a terminal while it holds the core lock:
+/// these fields only; the rest is built after the lock is let go.
+pub struct Copied {
+    pub id: u32,
+    created_ms: u64,
+    title: String,
+    cwd: String,
+    live: bool,
+    foreground: Option<crate::foreground::Foreground>,
+    reported: bool,
+    status: Option<crate::status::Status>,
+}
+
+impl Copied {
+    pub fn of(t: &crate::terminals::Terminal) -> Copied {
+        Copied {
+            id: t.id(),
+            created_ms: t.created_ms,
+            title: t.title.clone(),
+            cwd: t.cwd.clone(),
+            live: t.is_live(),
+            foreground: t.foreground.clone(),
+            reported: t.reported,
+            status: t.status.clone(),
+        }
+    }
+}
+
 impl Facts {
-    /// From a whole terminal record (a snapshot, `created`, `restarted`).
+    /// From fields copied under the core lock.
+    pub fn copied(c: &Copied) -> Facts {
+        let mut facts = Facts {
+            created_ms: c.created_ms,
+            title: c.title.clone(),
+            cwd: c.cwd.clone(),
+            root: Root::of(&serde_json::json!({"reported": c.reported, "status": c.status})),
+            ..Facts::default()
+        };
+        if c.live {
+            facts.foreground(&serde_json::json!(c.foreground));
+        }
+        facts
+    }
+
+    /// From a whole terminal record (`created`, `restarted`).
     pub fn of(record: &Value) -> Facts {
         let mut facts = Facts {
             created_ms: record["created_ms"].as_u64().unwrap_or_default(),
@@ -114,7 +157,7 @@ impl Facts {
     /// Its activity: None without an agent in front.
     pub fn activity(&self, core: &str, address: &str) -> Option<Activity> {
         let (agent, instance, cwd) = self.agent.as_ref()?;
-        let title = text(&self.title);
+        let title = text(spinner_stripped(&self.title));
         let folder = [cwd.as_str(), self.cwd.as_str()].into_iter().find(|p| p.starts_with('/') && !p.contains('\0'));
         Some(Activity {
             target: crate::notify::base64(&target(core, address, self.created_ms)),
@@ -137,6 +180,14 @@ pub fn target(core: &str, address: &str, created_ms: u64) -> [u8; 32] {
         hash.update([0]);
     }
     hash.finalize().into()
+}
+
+/// `TerminalDisplayTitle.strippingBrailleSpinner`: a title may start with
+/// animated Braille frames (U+2800–U+28FF); they go, with the whitespace
+/// after them. Anything else is kept as it is.
+pub fn spinner_stripped(title: &str) -> &str {
+    let content = title.trim_start_matches(|c| ('\u{2800}'..='\u{28FF}').contains(&c));
+    if content.len() == title.len() { title } else { content.trim_start_matches(char::is_whitespace) }
 }
 
 /// A path's last component, as `URL.lastPathComponent` has it (`/` for the root).

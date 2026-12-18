@@ -109,8 +109,19 @@ pub fn serve() -> io::Result<i32> {
         #[cfg(feature = "nearshell")]
         crate::api::layout::start_upkeep(&core);
         tokio::spawn(core.clone().watch_foreground());
+        // The notifier runs for the core's life: if it ever stops, that is said.
         #[cfg(feature = "nearshell")]
-        tokio::spawn(core.clone().watch_notify());
+        {
+            let notifier = tokio::spawn(core.clone().watch_notify());
+            tokio::spawn(async move {
+                let reason = match notifier.await {
+                    Ok(()) => "returned",
+                    Err(e) if e.is_panic() => "panic",
+                    Err(_) => "cancelled",
+                };
+                crate::notify::log("notifier_ended", &[("reason", crate::notify::F::C(reason))]);
+            });
+        }
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
         let term = platform::termination();
@@ -452,7 +463,19 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
         core.prepare_repaints(&conn);
         loop {
             core.prepare_paints(&conn);
-            let next = conn.outbox().next_frame();
+            let (next, drained) = {
+                let mut out = conn.outbox();
+                let next = out.next_frame();
+                let drained = next.is_none() && out.take_drained();
+                (next, drained)
+            };
+            // A notify channel that had to wait is empty: the notifier sends it the latest.
+            #[cfg(feature = "nearshell")]
+            if drained {
+                core.notify.due.notify_one();
+            }
+            #[cfg(not(feature = "nearshell"))]
+            let _ = drained;
             match next {
                 Some(frame) => {
                     if frame[4] == wire::CLOSE {
@@ -478,7 +501,15 @@ async fn read_frames(
     // closes, or when it gives up on one (`$/cancelRequest`).
     let mut execs = Execs::default();
     let mut sends = Sends::default();
+    // A watch connection has no viewers: its channels take only credit and close.
+    #[cfg(feature = "nearshell")]
+    let watch = conn.declared.get().is_some_and(|d| d.watch.is_some());
+    #[cfg(not(feature = "nearshell"))]
+    let watch = false;
     while let Some((channel, kind, payload)) = wire::read_frame(read).await? {
+        if watch && channel != 0 && kind != wire::CREDIT && kind != wire::CLOSE {
+            continue;
+        }
         if channel != 0 && crate::remote::relay_in(core, conn, channel, kind, &payload) {
             continue;
         }
@@ -697,6 +728,45 @@ mod tests {
         assert_eq!(id(Some("c")), "old");
         assert_ne!(id(Some("d")), "old", "and from then on a copy is told apart");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "nearshell"))]
+mod watch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_watch_takes_no_seat_and_a_full_declaration_does() {
+        let root = std::env::temp_dir().join(format!("hc-watch-{}", platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let device = "1".repeat(64);
+        let declare = |watch: bool| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "connection.declare",
+                "params": {"device": device, "role": "admin", "watch": watch}})
+            .to_string()
+        };
+        let watch = api::Plain::default();
+        {
+            let _seated = api::Seated(&core, &watch);
+            let handled = handle(&core, None, Some(&watch), declare(true).as_bytes()).await;
+            assert!(handled.reply.as_ref().unwrap()["result"].is_object(), "{:?}", handled.reply);
+            assert_eq!(core.lock().owners.seats(), 0, "a watch takes no seat");
+            let full = api::Plain::default();
+            let _full_seated = api::Seated(&core, &full);
+            handle(&core, None, Some(&full), declare(false).as_bytes()).await;
+            assert_eq!(core.lock().owners.seats(), 1);
+        }
+        assert_eq!(core.lock().owners.seats(), 0, "a seat ends with its connection");
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

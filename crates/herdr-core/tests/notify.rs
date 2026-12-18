@@ -350,3 +350,163 @@ fn a_devices_new_watch_ends_its_previous_one() {
     full.result("terminal.list", json!({}));
     second.result("notify.read", json!({}));
 }
+
+/// A framed connection: a thread reads its frames (granting credit for
+/// stream data) and hands them over with when they came.
+struct Framed {
+    write: UnixStream,
+    frames: std::sync::mpsc::Receiver<(Instant, u32, u8, Vec<u8>)>,
+    id: u64,
+}
+impl Framed {
+    fn open(core: &Core, declare: Option<(&str, bool)>) -> Framed {
+        let mut plain = core.plain(declare);
+        plain.result("hello", json!({"framed": true}));
+        let stream = plain.0.into_inner();
+        stream.set_read_timeout(None).unwrap();
+        let write = stream.try_clone().unwrap();
+        let (tx, frames) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut read = stream;
+            let mut credit = read.try_clone().unwrap();
+            loop {
+                let mut header = [0; herdr_core::wire::HEADER];
+                if read.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let (channel, kind, len) = herdr_core::wire::decode_header(&header).unwrap();
+                let mut payload = vec![0; len];
+                if read.read_exact(&mut payload).is_err() {
+                    return;
+                }
+                if kind == herdr_core::wire::DATA && channel != 0 {
+                    let grant = (len as u32).to_le_bytes();
+                    let _ = credit.write_all(&herdr_core::wire::encode(channel, herdr_core::wire::CREDIT, &grant));
+                }
+                if tx.send((Instant::now(), channel, kind, payload)).is_err() {
+                    return;
+                }
+            }
+        });
+        Framed { write, frames, id: 100 }
+    }
+    fn send(&mut self, channel: u32, kind: u8, payload: &[u8]) {
+        self.write.write_all(&herdr_core::wire::encode(channel, kind, payload)).unwrap();
+    }
+    /// A call's reply; `notify` lines that come meanwhile are dropped.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let line = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+        self.send(0, herdr_core::wire::DATA, line.to_string().as_bytes());
+        loop {
+            let (_, channel, kind, payload) = self.frames.recv_timeout(Duration::from_secs(20)).expect("a reply");
+            if channel == 0 && kind == herdr_core::wire::DATA {
+                let reply: Value = serde_json::from_slice(&payload).unwrap();
+                if reply["id"] == self.id {
+                    return reply;
+                }
+            }
+        }
+    }
+    /// `notify` events on `channel` until `until`, with when each came.
+    fn notifies(&mut self, channel: u32, until: Instant) -> Vec<(Instant, Value)> {
+        let mut events = Vec::new();
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let Ok((at, ch, kind, payload)) = self.frames.recv_timeout(left) else { break };
+            if ch != channel || kind != herdr_core::wire::DATA {
+                continue;
+            }
+            for line in payload.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                let event: Value = serde_json::from_slice(line).unwrap();
+                assert_eq!(event["method"], "notify", "{event}");
+                events.push((at, event["params"].clone()));
+            }
+        }
+        events
+    }
+}
+
+#[test]
+fn a_framed_watch_reaches_notifications_only_and_its_channels_do_nothing() {
+    let core = Core::new();
+    let t = core.run(&["sh", "-c", "sleep 100"]);
+    let mut watch = Framed::open(&core, Some((PHONE, true)));
+    for (method, params) in [
+        ("terminal.attach", json!({"terminal": t})),
+        ("$/orphaned", json!({})),
+        ("events.subscribe", json!({})),
+        ("terminal.send", json!({"terminal": t, "text": "x"})),
+        ("connection.declare", json!({"device": PHONE, "role": "admin"})),
+    ] {
+        let reply = watch.call(method, params);
+        assert_eq!(reply["error"]["data"]["kind"], "watch_only", "{method}: {reply}");
+    }
+    // Frames on channels it was never given, of every kind: nothing happens.
+    for channel in [1, 2, 7, 1000] {
+        for kind in [
+            herdr_core::wire::DATA,
+            herdr_core::wire::AUTOMATIC_INPUT,
+            herdr_core::wire::RESIZE,
+            herdr_core::wire::FOCUS,
+            herdr_core::wire::FACTS,
+            herdr_core::wire::CREDIT,
+            herdr_core::wire::CLOSE,
+        ] {
+            watch.send(channel, kind, &[1, 0, 1, 0]);
+        }
+    }
+    let subscribed = watch.call("notify.subscribe", json!({}));
+    assert!(subscribed["result"]["channel"].is_u64(), "{subscribed}");
+    let again = watch.call("notify.subscribe", json!({}));
+    assert_eq!(again["error"]["data"]["kind"], "capacity", "one subscription a connection: {again}");
+    assert!(watch.call("notify.read", json!({}))["result"].is_object());
+    // The terminal saw none of it.
+    let terminal = core.json(&["get", &t]);
+    assert_eq!(terminal["state"], "live", "{terminal}");
+}
+
+#[test]
+fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
+    let core = Core::new();
+    let mut c = core.plain(None);
+    let mut sub = Framed::open(&core, Some((PHONE, true)));
+    let channel = sub.call("notify.subscribe", json!({}))["result"]["channel"].as_u64().unwrap() as u32;
+    let claude = core.named("claude", "/bin/sh");
+    let script = format!(
+        "printf '\\033]7501;state=working\\033\\\\\\033]0;Fixing build\\007'; {spin}; i=0; \
+         while [ $i -lt 30 ]; do for c in ⠋ ⠙ ⠹ ⠸ ⠼; do printf '\\033]0;%s Fixing build\\007' $c; sleep 0.02; done; \
+         i=$((i+1)); done; : > {spun}; {steps}; i=0; \
+         while [ $i -lt 60 ]; do printf '\\033]0;step %s\\007' $i; i=$((i+1)); sleep 0.05; done; : > {stepped}; sleep 100",
+        spin = core.wait_for("spin"),
+        spun = core.file("spun").display(),
+        steps = core.wait_for("steps"),
+        stepped = core.file("stepped").display(),
+    );
+    let t = core.run(&[&claude, "-c", &script]);
+    let activity = |c: &mut Plain| {
+        let page = read_all(c);
+        page["activities"].as_array().unwrap().iter().find(|a| a["terminal"] == t).cloned()
+    };
+    wait_until("the activity working", || activity(&mut c).is_some_and(|a| a["status"] == "working"));
+    // Whatever was due for the start is out.
+    sub.notifies(channel, Instant::now() + Duration::from_millis(1500));
+    core.touch("spin");
+    let start = Instant::now();
+    wait_until("the spinner done", || core.file("spun").exists());
+    let spun = sub.notifies(channel, Instant::now() + Duration::from_millis(300));
+    assert!(start.elapsed() > Duration::from_secs(2), "the spinner ran");
+    assert_eq!(spun.len(), 0, "a spinner frame is no change: {spun:?}");
+    assert_eq!(activity(&mut c).unwrap()["title"], "Fixing build");
+    core.touch("steps");
+    let start = Instant::now();
+    wait_until("the steps done", || core.file("stepped").exists());
+    let ran = start.elapsed();
+    let told = sub.notifies(channel, Instant::now() + Duration::from_millis(1200));
+    let bound = ran.as_secs() as usize + 3;
+    assert!(told.len() >= 2 && told.len() <= bound, "{} notify for 60 titles in {ran:?}", told.len());
+    for pair in told.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        assert!(gap > Duration::from_millis(800), "activity alone at most once a second: {gap:?}");
+    }
+    assert_eq!(activity(&mut c).unwrap()["title"], "step 59", "the last one is told");
+}

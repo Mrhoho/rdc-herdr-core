@@ -61,7 +61,15 @@ const WATCH_METHODS: &[&str] = &["hello", "notify.read", "notify.apply", "notify
 pub(crate) fn watch_refuses(call: &Call<'_>, method: &str) -> Option<RpcError> {
     let watch = call.declared().is_some_and(|d| d.watch.is_some());
     (watch && !WATCH_METHODS.contains(&method)).then(|| {
-        crate::notify::log("watch_refused", &[]);
+        // Said once a minute at most, with how many since: a client that
+        // keeps trying cannot fill the log.
+        static REFUSED: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, 0));
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        refused.1 += 1;
+        if refused.0.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+            crate::notify::log("watch_refused", &[("count", crate::notify::F::N(refused.1))]);
+            *refused = (Some(std::time::Instant::now()), 0);
+        }
         RpcError::new("watch_only", "this connection only watches notifications", "open another connection")
     })
 }

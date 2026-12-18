@@ -239,3 +239,105 @@ fn the_viewers_path_never_reaches_the_notifier() {
     let viewers = include_str!("../viewers.rs");
     assert!(!viewers.contains("crate::notify") && !viewers.contains(".notify."), "viewers.rs stays off the notifier");
 }
+
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Terminal t1 with claude in front, `state` reported and `title`.
+fn terminals_with(state: &str, title: &str) -> Terminals {
+    let mut facts = Facts { created_ms: 1, title: title.into(), cwd: "/w/rdc".into(), ..Facts::default() };
+    facts.foreground(&json!({"agent": "claude", "instance": "1@1"}));
+    facts.root = Root::of(&json!({"reported": true, "status": {"state": state}}));
+    let mut terminals =
+        Terminals { core: CORE.into(), facts: BTreeMap::new(), values: BTreeMap::new(), targets: HashMap::new() };
+    terminals.facts.insert(1, facts);
+    assert!(terminals.update(1));
+    terminals
+}
+
+#[test]
+fn a_spinner_is_stripped_as_the_app_strips_it() {
+    assert_eq!(facts::spinner_stripped("⠋ Fixing build"), "Fixing build");
+    assert_eq!(facts::spinner_stripped("⠋⠙\u{3000} Fixing"), "Fixing");
+    assert_eq!(facts::spinner_stripped("⠋"), "");
+    assert_eq!(facts::spinner_stripped("  ⠋ kept"), "  ⠋ kept", "only a leading run");
+    assert_eq!(facts::spinner_stripped("Build ⠋"), "Build ⠋");
+    // Nothing left: the agent's name, as the App shows it.
+    assert_eq!(terminals_with("working", "⠙").list()[0].title, "claude");
+}
+
+#[test]
+fn a_spinning_title_is_one_activity_and_takes_no_journal_pass() {
+    // Blocked: its request is a record, whose activity carries the title.
+    let mut terminals = terminals_with("blocked", "⠋ Fixing build");
+    let mut reducer = Reducer::default();
+    let mut journal = Journal::load(None).0;
+    journal.apply(&reducer.apply(terminals.list(), true, &mut new_uuid), 1, 0);
+    assert_eq!(journal.saved.records.len(), 1);
+    assert_eq!(journal.saved.records[0].activity.title, "Fixing build", "no frame text in records");
+    let (passes, revision) = (journal.passes, journal.saved.revision);
+    let mut changes = 0;
+    for frame in 0..200 {
+        terminals.facts.get_mut(&1).unwrap().title = format!("{} Fixing build", SPINNER[frame % SPINNER.len()]);
+        if terminals.update(1) {
+            changes += 1;
+            journal.apply(&reducer.apply(terminals.list(), false, &mut new_uuid), 1, 0);
+        }
+    }
+    assert_eq!(changes, 0, "a spinner frame changes no activity");
+    assert_eq!((journal.passes, journal.saved.revision), (passes, revision));
+}
+
+#[test]
+fn a_title_that_keeps_changing_takes_no_journal_pass() {
+    let mut terminals = terminals_with("working", "step 0");
+    let mut reducer = Reducer::default();
+    let mut journal = Journal::load(None).0;
+    journal.apply(&reducer.apply(terminals.list(), true, &mut new_uuid), 1, 0);
+    let (passes, revision) = (journal.passes, journal.saved.revision);
+    for step in 1..200 {
+        terminals.facts.get_mut(&1).unwrap().title = format!("step {step}");
+        assert!(terminals.update(1), "the activity carries the title");
+        let (changed, _) = journal.apply(&reducer.apply(terminals.list(), false, &mut new_uuid), 1, 0);
+        assert!(changed.is_empty());
+    }
+    assert_eq!((journal.passes, journal.saved.revision), (passes, revision), "records hold no working title");
+    // A real change still takes its pass.
+    terminals.facts.get_mut(&1).unwrap().root = Root::of(&json!({"reported": true, "status": {"state": "idle"}}));
+    assert!(terminals.update(1));
+    let (changed, new) = journal.apply(&reducer.apply(terminals.list(), false, &mut new_uuid), 1, 0);
+    assert_eq!((changed.len(), new, journal.passes), (1, 1, passes + 1));
+}
+
+#[test]
+fn nothing_changes_after_the_final_write() {
+    let dir = std::env::temp_dir().join(format!("hc-notify-{}", crate::platform::random_hex()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::load(&dir);
+    *guard(&hub.journal) = journal_with(1);
+    hub.save_now(true).unwrap();
+    let file = std::fs::read(dir.join("notifications.json")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("notifications.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (on_disk, loaded) = Journal::load(Some(&file));
+    assert_eq!(loaded, Loaded::Clean);
+    let mut j = guard(&hub.journal);
+    let id = j.saved.records[0].id.clone();
+    let expect = (j.policy.epoch.clone(), j.policy.revision);
+    assert_eq!(j.mark_read(&HashSet::from([id])), 0);
+    let mute = [MuteChange { scope: base64(&[7; 32]), muted: true }];
+    assert_eq!(j.apply_policy(&mute, Some((&expect.0, expect.1))), Ok(false));
+    let mut reducer = Reducer::default();
+    j.apply(&reducer.apply(vec![activity("working")], true, &mut new_uuid), 1, 0);
+    j.apply(&reducer.apply(vec![activity("idle")], false, &mut new_uuid), 1, 0);
+    assert_eq!(j.retire(&HashSet::new()), 0);
+    j.expire(u64::MAX);
+    assert_eq!(j.deliver_due(1, u64::MAX), 0);
+    assert_eq!(j.saved.revision, on_disk.saved.revision, "no revision the file lacks");
+    assert_eq!(j.saved.records, on_disk.saved.records);
+    drop(j);
+    std::fs::remove_dir_all(dir).unwrap();
+}
