@@ -341,3 +341,38 @@ fn nothing_changes_after_the_final_write() {
     drop(j);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// What `conn`'s `channel` has queued.
+fn queued(conn: &Conn, channel: u32) -> usize {
+    let mut n = 0;
+    conn.with(|out| n = out.queued(channel));
+    n
+}
+
+#[test]
+fn a_push_right_after_subscribing_reaches_the_new_channel() {
+    let hub = Hub::load(&std::env::temp_dir().join("hc-notify-unused"));
+    let conn = Arc::new(Conn::default());
+    let mark = hub.mark();
+    assert!(hub.subscribe(&conn, 5, mark.clone()));
+    // A push at any moment after the subscriber is in finds its channel open.
+    let next = Mark { activity: mark.activity + 1, ..mark };
+    hub.push(&next);
+    assert_eq!(guard(&hub.subs).len(), 1, "the subscriber is kept");
+    assert!(queued(&conn, 5) > 0, "and hears the change");
+}
+
+#[test]
+fn a_closed_channel_frees_its_place_for_a_new_subscription() {
+    let hub = Hub::load(&std::env::temp_dir().join("hc-notify-unused"));
+    let conn = Arc::new(Conn::default());
+    let mark = hub.mark();
+    assert!(hub.subscribe(&conn, 5, mark.clone()));
+    assert!(!hub.subscribe(&conn, 6, mark.clone()), "one a connection");
+    conn.with(|out| out.close(5, b""));
+    // No push came between: the closed one still must not count.
+    assert!(hub.subscribe(&conn, 7, mark.clone()), "its channel closed, it no longer counts");
+    hub.push(&Mark { activity: mark.activity + 1, ..mark });
+    assert!(queued(&conn, 7) > 0, "the new channel hears the change");
+    assert_eq!(guard(&hub.subs).len(), 1);
+}

@@ -230,7 +230,6 @@ pub(super) async fn notify_subscribe(call: Ctx<'_>, _: Empty) -> Result<NotifySu
                 "keep the channel it has, or open another connection",
             ));
         }
-        conn.with(|out| out.open(channel));
         mark
     };
     Ok(NotifySubscribed { channel, epoch: mark.epoch, revision: mark.revision, activity: mark.activity })

@@ -510,3 +510,20 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
     }
     assert_eq!(activity(&mut c).unwrap()["title"], "step 59", "the last one is told");
 }
+
+#[test]
+fn a_connection_that_closed_its_subscription_may_subscribe_again_and_hears() {
+    let core = Core::new();
+    let mut sub = Framed::open(&core, Some((PHONE, true)));
+    let first = sub.call("notify.subscribe", json!({}))["result"]["channel"].as_u64().unwrap() as u32;
+    sub.send(first, herdr_core::wire::CLOSE, b"");
+    let again = sub.call("notify.subscribe", json!({}));
+    assert!(again["result"]["channel"].is_u64(), "a closed subscription no longer counts: {again}");
+    let channel = again["result"]["channel"].as_u64().unwrap() as u32;
+    assert_ne!(channel, first);
+    let revision = again["result"]["revision"].as_u64().unwrap();
+    core.agent_turn();
+    core.touch("idle");
+    let told = sub.notifies(channel, Instant::now() + Duration::from_secs(15));
+    assert!(told.iter().any(|(_, n)| n["revision"].as_u64().unwrap() > revision), "it hears: {told:?}");
+}

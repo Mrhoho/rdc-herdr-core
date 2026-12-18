@@ -180,14 +180,24 @@ impl Hub {
         }
     }
 
-    /// A new subscriber on `conn`'s `channel`: it hears the next change.
-    /// False: the connection holds its subscriptions already.
+    /// A new subscriber on `conn`'s new `channel`, opened here: it hears the
+    /// next change. False: the connection holds its subscriptions already.
+    /// All under the subscribers' lock (then the outbox's, as `push` takes
+    /// them), so a push meanwhile never sees the subscriber without its
+    /// channel, and channels closed or connections gone count no more.
     pub fn subscribe(&self, conn: &Arc<Conn>, channel: u32, mark: Mark) -> bool {
         let mut subs = guard(&self.subs);
+        subs.retain(|sub| {
+            let Some(c) = sub.conn.upgrade() else { return false };
+            let mut open = false;
+            c.with(|out| open = out.has_stream(sub.channel));
+            open && !c.gone.load(Ordering::SeqCst)
+        });
         let held = subs.iter().filter(|s| std::ptr::eq(s.conn.as_ptr(), Arc::as_ptr(conn))).count();
         if held >= SUBS_PER_CONN {
             return false;
         }
+        conn.with(|out| out.open(channel));
         subs.push(Sub { conn: Arc::downgrade(conn), channel, sent: Some(mark) });
         true
     }
