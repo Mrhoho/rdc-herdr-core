@@ -390,8 +390,10 @@ enum Change {
     Other,
 }
 
+/// A terminal here by its address: past `t9` they are not decimal (`t10`
+/// is the tenth, `t1b` the twentieth, `t20` the fortieth).
 fn terminal_id(address: &str) -> Option<u32> {
-    address.strip_prefix('t')?.parse().ok()
+    crate::terminals::parse_id(address)
 }
 
 impl Terminals {

@@ -376,3 +376,14 @@ fn a_closed_channel_frees_its_place_for_a_new_subscription() {
     assert!(queued(&conn, 7) > 0, "the new channel hears the change");
     assert_eq!(guard(&hub.subs).len(), 1);
 }
+
+#[test]
+fn an_event_names_its_terminal_by_the_cores_address() {
+    for id in [1, 9, 10, 20, 40, 300] {
+        assert_eq!(terminal_id(&crate::terminals::address(id)), Some(id));
+    }
+    assert_eq!(terminal_id("t1b"), Some(20));
+    assert_eq!(terminal_id("t20"), Some(40));
+    assert_eq!(terminal_id("rohan/t7"), None);
+    assert_eq!(terminal_id("build"), None);
+}

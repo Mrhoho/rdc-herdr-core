@@ -186,6 +186,24 @@ fn read_all(c: &mut Plain) -> Value {
 }
 
 #[test]
+fn an_agent_past_the_ninth_terminal_is_an_activity() {
+    let core = Core::new();
+    let mut c = core.plain(None);
+    read_all(&mut c);
+    // Past t9 addresses take letters: the twentieth terminal is t1b.
+    for _ in 0..19 {
+        core.run(&["/bin/sh", "-c", "exit 0"]);
+    }
+    let claude = core.named("claude", "/bin/sh");
+    let t = core.run(&[&claude, "-c", "read x"]);
+    assert_eq!(t, "t1b");
+    wait_until("the agent named", || core.json(&["get", &t])["foreground"]["agent"] == "claude");
+    wait_until("its activity", || {
+        read_all(&mut c)["activities"].as_array().unwrap().iter().any(|a| a["terminal"] == t && a["agent"] == "claude")
+    });
+}
+
+#[test]
 fn hello_says_the_core_keeps_notifications() {
     let core = Core::new();
     let hello = core.plain(None).result("hello", json!({}));
