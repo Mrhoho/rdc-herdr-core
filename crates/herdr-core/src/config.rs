@@ -12,6 +12,10 @@ pub struct Config {
     pub shell: Option<Vec<String>>,
     /// Shared viewer queue / frozen paint budget in bytes; read at server start.
     pub viewer_pending_bytes: Option<usize>,
+    /// Test builds only: ms a device may be away before its Spaces go back
+    /// (default 30 min); read at server start.
+    #[cfg(feature = "nearshell-test")]
+    pub test_away_ms: Option<u64>,
     /// Managed program defaults, applied before per-call identity and unset.
     #[cfg(feature = "managed")]
     #[serde(default)]

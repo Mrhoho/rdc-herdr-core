@@ -292,15 +292,15 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 
 状态：已实现，由 `src/cli/route.rs`、`src/machine_link.rs` 的单元测试与 `tests/machine_connect.rs`（两个 scratch core，连接命令为另一个 core 的 `nhc connect --device … --role admin`）验证。日期：2026-12-20。只在 `nearshell` 构建（Unix）里存在。
 
-config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另一台机器 core 的连接命令：一个 argv，`{machine}` 在各元素内替换为机器名，不经 shell；进程的 stdin/stdout 即那台 core 的 plain 连接（例如主机节点替设备执行的 `nhc connect --device … --role …`）。机器名先按 `check_machine_name` 校验（不合规返回 `invalid_params`，不启动任何进程）。没有配置时 `-m` 返回 `machines_unavailable`，地址前缀按原来的规则交给本机 core。
+config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另一台机器 core 的连接命令：一个 argv，`{machine}` 在除程序（argv[0]）以外的各元素内替换为机器名，不经 shell；进程的 stdin/stdout 即那台 core 的 plain 连接（例如主机节点替设备执行的 `nhc connect --device … --role …`）。机器名先按 `check_machine_name` 校验（不合规返回 `invalid_params`，不启动任何进程）。没有配置时 `-m` 返回 `machines_unavailable`，地址前缀按原来的规则交给本机 core。
 
-- `nhc -m <机器> <命令>`（长选项 --machine，可写在命令前后；`run`/`exec` 尾部程序自己的 `-m` 不受影响）在那台机器的 core 上执行命令；`run --on <机器>`、`space new|tab new|pane split --on <机器>`、`exec`/`file --on <机器>` 与 `-m` 同义。未带 `-m` 时，地址的机器前缀（`box/t7`）若不是本机 core 的 id 或名字（读自状态目录 `core.json`），也按同一路径发往那台机器，前缀去掉。
+- `nhc -m <机器> <命令>`（长选项 --machine，可写在命令前后；`run`/`exec` 尾部程序自己的 `-m` 不受影响）在那台机器的 core 上执行命令；`run --on <机器>`、`space new|tab new|pane split --on <机器>`、`exec`/`file --on <机器>` 与 `-m` 同义。未带 `-m` 时，地址的机器前缀（`box/t7`，前缀须合机器名规则或是 core id；pane 参数只有 `<机器>/<终端 id>` 才算，pane 名字里的 `/` 不算）若不是本机 core 的 id 或名字（读自状态目录 `core.json`），也按同一路径发往那台机器，前缀去掉。
 - 一条命令只在一台机器上执行：`-m` 与另一台机器的前缀，或两台机器的前缀，或本机前缀与机器前缀同时出现，返回 `cross_machine`。本机自己的命令（`server` 除 `status`、`update`、`machine`、`connect`、`serve`、`hold`、`build-info`）带 `-m` 返回 `usage`。
 - 经 `-m` 时不取当前终端（`HC_TERMINAL_ID`）作默认：需要终端的命令没给地址返回 `address_required`；本机目录不随 `run`、`exec`、`file`、`new`/`split` 发送；`nhc -m box` 不带命令时在那台机器上起它的 shell。
 - 每条命令启动一个连接命令进程，命令结束时关闭它的 stdin 并回收（2 秒后强制结束）。非交互命令在连接上先发 `layout.presence {foreground: false}`（见归属：不会把设备拉回前台），`attach` 另起一条前台连接。
-- 输出：人读输出里那台机器的地址带前缀（`box/t7`），可直接用于下一条命令；`--json` 保持那台 core 的原样输出并加 `"machine": "<机器>"`。
-- 错误：连接命令以非零退出时，stderr 最后一行若是 `{"error":{kind,message,hint}}` 就作为本命令的错误（退出码按 kind，如 `machine_unknown` 为 4）；否则为 `unavailable`，消息 `could not reach <机器> (exit N)`，提示为其 stderr 最后一行。连接中途断开为 `unavailable`（`the connection to <机器> ended`），attach 显示 `[connection lost: …; it keeps box/t7 running there: …]` 并恢复终端。不会报告“core 重启”。
-- 设备不是 Space 的归属方时，`send`、`keys`、`interrupt` 返回 `not_owner`，提示 `nhc -m <机器> space take <space>`；`nhc -m <机器> space take <space>` 调用 `layout.takeover`，此后由这台设备输入。不带 `-m` 时 `space take` 返回 `only_devices`（本机用 `nhc takeover`）。
+- 输出：人读输出里那台机器的地址带前缀（`box/t7`），可直接用于下一条命令；`--json`（含 `events --json` 的快照与每一行）保持那台 core 的原样输出并加 `"machine": "<机器>"`。CLI 内部前后两次调用之间一律用原样地址，前缀只加在打印出来的内容上。
+- 错误：连接命令以非零退出时，stderr 最后一行若是 `{"error":{kind,message,hint}}` 就作为本命令的错误；否则为 `unreachable`，消息 `could not reach <机器> (exit N)`，提示为其 stderr 最后一行。退出码按 kind 映射（不透传连接命令的退出码）：`machine_unknown` 4，命令进行中连接断开（`unavailable`）5，其余到不了的原因 1。连接中途断开为 `unavailable`（`the connection to <机器> ended`），attach 显示 `[connection lost: …; it keeps box/t7 running there: …]` 并恢复终端。不会报告“core 重启”。
+- 设备不是 Space 的归属方时，`send`、`keys`、`interrupt` 返回 `not_owner`，提示那个 Space 正由别人（那台机器的用户或另一台设备）使用：告诉用户，只在用户要求时 `nhc -m <机器> space take <space>`（接管会立即拿走对方的输入权；SKILL.md 同样要求 Agent 不自行接管）；`nhc -m <机器> space take <space>` 调用 `layout.takeover`，此后由这台设备输入。不带 `-m` 时 `space take` 返回 `only_devices`（本机用 `nhc takeover`）。
 
 ## Managed program environments (P3)
 

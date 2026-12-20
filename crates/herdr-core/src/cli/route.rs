@@ -8,8 +8,12 @@ use super::*;
 
 /// A place in a command that may name a machine.
 pub(super) enum Slot<'a> {
-    /// A terminal address (`box/t7`) or a pane given by one.
+    /// A terminal address (`box/t7`).
     Address(&'a mut String),
+    /// A pane: its terminal's address (`box/t7`), its name or the start of
+    /// its id. A name may hold a `/`: only `<machine>/<terminal id>` names
+    /// a machine.
+    Pane(&'a mut String),
     MaybeAddress(&'a mut Option<String>),
     /// `--on <machine>`.
     On(&'a mut Option<String>),
@@ -19,8 +23,9 @@ impl Slot<'_> {
     /// The machine this slot names, if it names one.
     fn machine(&self) -> Option<&str> {
         match self {
-            Slot::Address(a) => a.split_once('/').map(|(m, _)| m),
-            Slot::MaybeAddress(a) => a.as_deref().and_then(|a| a.split_once('/')).map(|(m, _)| m),
+            Slot::Address(a) => prefix(a),
+            Slot::Pane(a) => prefix(a).filter(|m| crate::terminals::id_shaped(&a[m.len() + 1..])),
+            Slot::MaybeAddress(a) => a.as_deref().and_then(prefix),
             Slot::On(on) => on.as_deref(),
         }
     }
@@ -29,7 +34,7 @@ impl Slot<'_> {
     fn strip(&mut self, machine: &str) {
         let local = |a: &str| a.split_once('/').filter(|(m, _)| *m == machine).map(|(_, rest)| rest.to_string());
         match self {
-            Slot::Address(a) => {
+            Slot::Address(a) | Slot::Pane(a) => {
                 if let Some(rest) = local(a) {
                     **a = rest;
                 }
@@ -46,6 +51,13 @@ impl Slot<'_> {
             }
         }
     }
+}
+
+/// The machine an address starts with: a machine's name (or a core's id)
+/// before its first `/`, nothing else.
+fn prefix(address: &str) -> Option<&str> {
+    let (m, _) = address.split_once('/')?;
+    (crate::addr::check_machine_name(m).is_ok() || crate::addr::id_like(m)).then_some(m)
 }
 
 fn slots(cmd: &mut Cmd) -> Vec<Slot<'_>> {
@@ -291,6 +303,20 @@ mod tests {
         ] {
             assert!(crate::addr::check_machine_name(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A pane's name may hold a `/`: only `<machine>/<terminal id>` names a
+    /// machine there; a terminal's address needs a machine's name before it.
+    #[test]
+    fn only_a_machines_name_before_the_slash_names_a_machine() {
+        let pane = |args: &[&str]| decide(None, args, true).0;
+        assert_eq!(pane(&["pane", "rm", "box/t7"]), Ok(Some("box".into())));
+        assert_eq!(pane(&["pane", "rm", "build/test"]), Ok(None), "a pane's name");
+        assert_eq!(pane(&["pane", "zoom", "a b/t7"]), Ok(None));
+        assert_eq!(pane(&["pane", "swap", "box/t1b", "Box/t2"]), Ok(Some("box".into())));
+        let (r, cmd) = decide(None, &["send", "Box/t1", "x"], true);
+        assert_eq!((r, terminal(&cmd)), (Ok(None), "Box/t1".into()), "not a machine's name: this core's to answer");
+        assert_eq!(decide(None, &["send", "box/t1", "x"], true).0, Ok(Some("box".into())));
     }
 
     #[test]

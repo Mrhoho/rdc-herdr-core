@@ -34,7 +34,7 @@ pub fn text(source: &str) -> String {
         .replace("latest release, at least X, or a build", "use Nearshell to update its bundled core")
         .replace(
             "Options: --json (default when piped",
-            "-m <machine>: run it on that machine's core (box/t7 and --on box too).\nOptions: --json (default when piped",
+            "-m <machine>: run it on that machine's core (box/t7 and --on box too); exit 4: no such machine, 5: the connection ended, 1: not reachable (the error's kind says why).\nOptions: --json (default when piped",
         )
 }
 

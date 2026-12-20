@@ -321,7 +321,11 @@ fn elsewhere(err: RpcError) -> RpcError {
     if let Some(m) = crate::machine_link::name()
         && err.kind == "not_owner"
     {
-        let hint = format!("take its Space over from here first: {CLI_NAME} -m {m} space take <space>");
+        // Someone has that Space there (its user, or another device): taking
+        // it takes their input away, so it is the user's call, not a retry.
+        let hint = format!(
+            "someone there has that Space (its user or another device): tell the user; only if they ask, {CLI_NAME} -m {m} space take <space> (it takes input away from whoever has it)"
+        );
         return RpcError { hint, ..err };
     }
     err
@@ -375,13 +379,19 @@ fn interactive(json: bool) -> bool {
     !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// A call's result as the core gave it: its addresses are the core's own,
+/// ready for the next call.
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    let r = client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))?;
-    // Another machine's addresses as people paste them (JSON gets them back raw).
+    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+}
+
+/// A result for people to read: another machine's addresses as they paste
+/// them (`box/t7`). Only for what is printed, never for the next call.
+fn for_people(r: Value) -> Value {
     #[cfg(all(unix, feature = "nearshell"))]
     let r = crate::machine_link::shown(r);
-    Ok(r)
+    r
 }
 
 /// The given target, else a picker in a terminal, else an error naming the
@@ -438,7 +448,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
             &format!("{CLI_NAME} attach <t>"),
             &format!("{CLI_NAME} --skill")
         ]);
-        let human = table(&r);
+        let human = table(&for_people(r.clone()));
         return Ok(Some(Out { json: r, human }));
     }
     let mut choices = vec![picker::Item {
@@ -523,7 +533,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     if let Some(out) = managed::command(&paths, &cmd)? {
         return Ok(Some(out));
     }
-    let call = |method: &str, params: Value| call(&paths, method, params);
+    // Layout commands name panes from the layout itself: theirs stays raw.
+    #[cfg(feature = "nearshell")]
+    let raw = |method: &str, params: Value| call(&paths, method, params);
+    // The rest only print what they get.
+    let call = |method: &str, params: Value| call(&paths, method, params).map(for_people);
     let target = |given: Option<String>| target(&paths, given, json, false);
     // Commands that can open the picker take an empty target to mean "pick".
     let pick = |given: String| target((!given.is_empty()).then_some(given));
@@ -848,13 +862,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         Cmd::Machine { action } => machine(&paths, action, json, call)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Space { action } => layout::space(action, &call)?,
+        Cmd::Space { action } => layout::space(action, &raw)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Tab { action } => layout::tab(action, &call)?,
+        Cmd::Tab { action } => layout::tab(action, &raw)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Pane { action } => layout::pane(action, &call)?,
+        Cmd::Pane { action } => layout::pane(action, &raw)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Takeover { space } => layout::takeover(space, &call)?,
+        Cmd::Takeover { space } => layout::takeover(space, &raw)?,
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -904,11 +918,13 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
     let stream = client::connect_or_start(paths)?;
     let snapshot = client::call(&stream, "events.subscribe", params).map_err(|e| client::explain_closed(paths, e))?;
     #[cfg(all(unix, feature = "nearshell"))]
-    let shown = crate::machine_link::shown;
+    let (shown, raw) = (crate::machine_link::shown, crate::machine_link::raw);
     #[cfg(not(all(unix, feature = "nearshell")))]
-    let shown = |v: Value| v;
+    let (shown, raw) = (|v: Value| v, |v: Value| v);
+    // Through -m, JSON says which machine as every command's does.
+    let elsewhere = !on_this_machine();
     if json {
-        println!("{snapshot}");
+        println!("{}", raw(snapshot));
     } else {
         let snapshot = shown(snapshot);
         println!("{}", table(&json!({"terminals": snapshot["terminals"], "machines": snapshot["machines"]})));
@@ -916,7 +932,10 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
     for line in std::io::BufReader::new(&stream).lines() {
         let Ok(line) = line else { break };
         if json {
-            println!("{line}");
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) if elsewhere => println!("{}", raw(v)),
+                _ => println!("{line}"),
+            }
             continue;
         }
         let msg: Value = shown(serde_json::from_str(&line).unwrap_or_default());

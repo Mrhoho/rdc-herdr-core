@@ -9,7 +9,10 @@
 //! non-zero status, and its last line on stderr may be an error as
 //! `hc --json` prints one: `{"error": {"kind", "message", "hint"}}`. Its
 //! stderr is kept and shown only when it failed, after the terminal is
-//! restored.
+//! restored. Exit codes follow the kind, as for any error: `machine_unknown`
+//! 4, a connection that ended while the command ran (`unavailable`) 5, any
+//! other reason it could not be reached 1 (`unreachable` when the connect
+//! command gave none).
 
 use crate::paths::Paths;
 use crate::platform::Stream;
@@ -60,14 +63,15 @@ pub fn configured(paths: &Paths) -> Option<Vec<String>> {
     crate::config::load(&paths.config).ok()?.machine_connect.filter(|a| a.first().is_some_and(|p| !p.is_empty()))
 }
 
-/// The connect command for `name`: each `{machine}` replaced inside its
-/// argument, so the name is never more than part of one argument.
+/// The connect command for `name`: each `{machine}` in its arguments
+/// replaced inside that argument, so the name is never more than part of
+/// one argument; the program (argv[0]) is taken as written.
 pub fn argv(template: &[String], name: &str) -> Result<Vec<String>, RpcError> {
     crate::addr::check_machine_name(name)?;
-    if template.first().is_none_or(|p| p.is_empty()) {
+    let Some((program, args)) = template.split_first().filter(|(p, _)| !p.is_empty()) else {
         return Err(unavailable_config());
-    }
-    Ok(template.iter().map(|a| a.replace("{machine}", name)).collect())
+    };
+    Ok(std::iter::once(program.clone()).chain(args.iter().map(|a| a.replace("{machine}", name))).collect())
 }
 
 fn unavailable_config() -> RpcError {
@@ -209,12 +213,14 @@ pub fn failure(name: &str, code: Option<i32>, stderr: &str) -> RpcError {
             e["hint"].as_str().unwrap_or_default(),
         );
     }
+    // No reason given: like the reasons it gives (exit code 1), not like a
+    // connection that ended while a command ran (`unavailable`, 5).
     let message = match code {
         Some(c) => format!("could not reach {name} (exit {c})"),
         None => format!("the connection to {name} was stopped"),
     };
     RpcError::new(
-        "unavailable",
+        "unreachable",
         message,
         last.map_or_else(
             || "check machine_connect in the config".to_string(),
@@ -309,6 +315,8 @@ mod tests {
     fn the_name_replaces_the_placeholder_inside_one_argument_and_only_a_good_name_does() {
         let t: Vec<String> = ["/bin/connect", "--to", "{machine}", "--x={machine}.y"].map(String::from).into();
         assert_eq!(argv(&t, "box").unwrap(), ["/bin/connect", "--to", "box", "--x=box.y"]);
+        let named: Vec<String> = ["/opt/{machine}/connect", "{machine}"].map(String::from).into();
+        assert_eq!(argv(&named, "box").unwrap(), ["/opt/{machine}/connect", "box"], "the program as written");
         for bad in ["a b", "x;rm", "$(id)", "-rf", "../x", "a/b", "t7", "t1b", "Box", "", &"a".repeat(33)] {
             assert!(argv(&t, bad).is_err(), "{bad:?}");
         }
@@ -333,8 +341,9 @@ mod tests {
         let e = failure("box", Some(2), "connect: something broke\n");
         assert_eq!(
             (e.kind.as_str(), e.message.as_str(), e.hint.as_str()),
-            ("unavailable", "could not reach box (exit 2)", "connect: something broke")
+            ("unreachable", "could not reach box (exit 2)", "connect: something broke")
         );
+        assert_eq!(e.exit_code(), 1, "as the reasons a connect command gives");
         assert!(!e.message.contains("restarted"));
         assert_eq!(failure("box", None, "").message, "the connection to box was stopped");
     }

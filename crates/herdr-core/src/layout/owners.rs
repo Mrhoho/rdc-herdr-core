@@ -15,6 +15,8 @@ pub struct Owners {
     /// Each connection that declared a device, and whether it is in front.
     seats: HashMap<u64, Seat>,
     next_seat: u64,
+    /// `AWAY` unless a test build shortened it.
+    away: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,13 +139,20 @@ impl Owners {
     /// machine's user. Whether any did.
     pub fn expire(&mut self, now: u64) -> bool {
         let before = self.spaces.len();
-        self.spaces.retain(|_, o| o.left_at.is_none_or(|at| now < at + AWAY));
+        let away = self.away.unwrap_or(AWAY);
+        self.spaces.retain(|_, o| o.left_at.is_none_or(|at| now < at + away));
         self.spaces.len() != before
     }
 
     /// When the next Space goes back, if a device is away.
     pub fn next_expiry(&self) -> Option<u64> {
-        self.spaces.values().filter_map(|o| o.left_at).min().map(|at| at + AWAY)
+        self.spaces.values().filter_map(|o| o.left_at).min().map(|at| at + self.away.unwrap_or(AWAY))
+    }
+
+    /// Test builds: a shorter time away than `AWAY`.
+    #[cfg(feature = "nearshell-test")]
+    pub fn set_away_for_tests(&mut self, ms: u64) {
+        self.away = Some(ms);
     }
 
     /// An owner is away from the first moment none of its connections is in

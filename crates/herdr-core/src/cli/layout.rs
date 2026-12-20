@@ -183,10 +183,10 @@ pub(super) fn tab_slots(action: &mut TabCmd) -> Vec<Slot<'_>> {
 #[cfg(unix)]
 pub(super) fn pane_slots(action: &mut PaneCmd) -> Vec<Slot<'_>> {
     match action {
-        PaneCmd::Split { pane, run, .. } => vec![Slot::Address(pane), Slot::On(&mut run.on)],
-        PaneCmd::Rm { pane } | PaneCmd::Zoom { pane, .. } | PaneCmd::Rename { pane, .. } => vec![Slot::Address(pane)],
-        PaneCmd::Swap { pane, other } => vec![Slot::Address(pane), Slot::Address(other)],
-        PaneCmd::Mv { pane, beside, .. } => vec![Slot::Address(pane), Slot::Address(beside)],
+        PaneCmd::Split { pane, run, .. } => vec![Slot::Pane(pane), Slot::On(&mut run.on)],
+        PaneCmd::Rm { pane } | PaneCmd::Zoom { pane, .. } | PaneCmd::Rename { pane, .. } => vec![Slot::Pane(pane)],
+        PaneCmd::Swap { pane, other } => vec![Slot::Pane(pane), Slot::Pane(other)],
+        PaneCmd::Mv { pane, beside, .. } => vec![Slot::Pane(pane), Slot::Pane(beside)],
     }
 }
 
@@ -465,6 +465,10 @@ impl Names {
         let (core, address) = (identity["coreID"].as_str().unwrap_or_default(), &identity["address"]);
         let address = address.as_str().unwrap_or_default();
         if core == self.here {
+            // Through -m, `here` is that machine's core: shown as `box/t7`.
+            #[cfg(all(unix, feature = "nearshell"))]
+            return crate::machine_link::shown_address(address);
+            #[cfg(not(all(unix, feature = "nearshell")))]
             return address.into();
         }
         let machine = self.machines.iter().find(|(id, _)| id == core).map_or(core, |(_, name)| name);

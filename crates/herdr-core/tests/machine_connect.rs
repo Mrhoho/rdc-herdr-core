@@ -140,7 +140,12 @@ struct World {
 
 impl World {
     fn new() -> World {
-        let boxed = Core::new("");
+        World::with_box("")
+    }
+
+    /// With `config` in box's core's config.
+    fn with_box(config: &str) -> World {
+        let boxed = Core::new(config);
         let dir = PathBuf::from(format!("/var/tmp/nc-w{}", &herdr_core::platform::random_hex()[..10]));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("connect");
@@ -315,8 +320,13 @@ fn a_failed_connect_command_says_why_and_never_that_a_core_restarted() {
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("machine_unknown for nosuch") && !text.contains("restarted"), "{text}");
     // Not our format: its exit status and what it said.
-    let (e, _) = error(w.mac.cmd().args(["--json", "-m", "plain", "ls"]).output().unwrap());
+    // Its exit code is the kind's, as for the reasons a connect command gives.
+    let (e, code) = error(w.mac.cmd().args(["--json", "-m", "plain", "ls"]).output().unwrap());
+    assert_eq!((e["kind"].clone(), code), (json!("unreachable"), 1));
     assert_eq!(e["message"], "could not reach plain (exit 3)");
+    // Without --json: the same code.
+    let out = w.mac.run(&["-m", "nosuch", "ls"]);
+    assert_eq!(out.status.code(), Some(4));
     assert_eq!(e["hint"], "connect: cannot get there");
 }
 
@@ -537,4 +547,75 @@ fn attach_types_resizes_and_ends_cleanly_on_the_machine() {
     let text = String::from_utf8_lossy(&seen);
     assert!(text.contains("it keeps box/t1 running there") && !text.contains("restarted"), "{text}");
     assert!(pty.cooked(), "the terminal is restored");
+}
+
+/// Bare `nhc -m box` at a terminal: "new" starts box's own shell there and
+/// attaches to it; picking a terminal attaches to that one. Nothing else is
+/// started there.
+#[test]
+fn bare_m_starts_a_shell_there_or_attaches_to_the_one_picked() {
+    let w = World::new();
+    let mut pty = Pty::new(100, 30);
+    let bare = |pty: &Pty| {
+        w.mac.cmd().args(["-m", "box"]).stdin(pty.tty()).stdout(pty.tty()).stderr(pty.tty()).spawn().unwrap()
+    };
+    // "new" is on top.
+    let mut child = bare(&pty);
+    let mut seen = Vec::new();
+    pty.until(&mut seen, "new");
+    pty.master.write_all(b"\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    pty.master.write_all(b"echo bare-$((40+2))\r").unwrap();
+    pty.until(&mut seen, "bare-42");
+    pty.master.write_all(b"\x1c").unwrap();
+    pty.until(&mut seen, "[detached from box/t1]");
+    assert!(child.wait().unwrap().success(), "{}", String::from_utf8_lossy(&seen));
+    assert_eq!(addresses(&w.boxed.json(&["ls"])), ["t1"]);
+
+    // The one below "new": the shell started above.
+    let mut child = bare(&pty);
+    let mut seen = Vec::new();
+    pty.until(&mut seen, "new");
+    pty.master.write_all(b"\x1b[B").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    pty.master.write_all(b"\r").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    pty.master.write_all(b"echo picked-$((1+1))\r").unwrap();
+    pty.until(&mut seen, "picked-2");
+    pty.master.write_all(b"\x1c").unwrap();
+    pty.until(&mut seen, "[detached from box/t1]");
+    assert!(child.wait().unwrap().success(), "{}", String::from_utf8_lossy(&seen));
+    assert_eq!(addresses(&w.boxed.json(&["ls"])), ["t1"], "nothing else started there");
+    assert!(pty.cooked());
+}
+
+/// A command keeps the device in the background for every reply, not just
+/// the first: a Space the device owns there goes back once it has been away
+/// long enough, counted from when it left, however many commands it ran
+/// there since.
+#[test]
+fn commands_never_bring_the_device_back_to_the_front() {
+    let w = World::with_box("test_away_ms = 3000\n");
+    w.mac.json(&["-m", "box", "space", "new", "--name", "s"]);
+    let left = Instant::now();
+    let owned = || !w.boxed.json(&["space", "ls"])["owners"].as_object().unwrap().is_empty();
+    assert!(owned(), "the device that made it has it");
+    // Halfway: commands of several calls each (space ls: layout, status, machines).
+    std::thread::sleep(Duration::from_millis(1500));
+    for _ in 0..3 {
+        w.mac.json(&["-m", "box", "space", "ls"]);
+        w.mac.json(&["-m", "box", "ls"]);
+    }
+    assert!(owned(), "not away long enough yet");
+    // Back to box's user at 3 s from leaving; had a command counted as coming
+    // back, not before 3 s after the last one.
+    let last = Instant::now();
+    loop {
+        if !owned() {
+            break;
+        }
+        assert!(Instant::now() < last + Duration::from_millis(2500), "still owned {:?} after leaving", left.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(left.elapsed() < Duration::from_millis(4300), "went back {:?} after leaving", left.elapsed());
 }

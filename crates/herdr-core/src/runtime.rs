@@ -249,6 +249,11 @@ impl Core {
             notify: crate::notify::Hub::load(&paths_state),
         });
         core.attach_all()?;
+        // Test builds: a shorter time away, so a test can see a Space go back.
+        #[cfg(feature = "nearshell-test")]
+        if let Some(ms) = crate::config::load(&core.paths.config).ok().and_then(|c| c.test_away_ms) {
+            core.lock().owners.set_away_for_tests(ms);
+        }
         Ok(core)
     }
 

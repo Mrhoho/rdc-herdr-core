@@ -78,7 +78,11 @@ pub(super) fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     let t = r["address"].as_str().unwrap_or("?");
     // An older hc (on another machine) ignores the wait: it only started it.
     if r.get("wait").is_none() {
-        let fix = t.split_once('/').map(|(m, _)| format!(": {CLI_NAME} machine update {m}")).unwrap_or_default();
+        let fix = match elsewhere_name() {
+            // Through -m: that machine's own core, which Nearshell updates.
+            Some(m) => format!(": update {m} from Nearshell's settings"),
+            None => t.split_once('/').map(|(m, _)| format!(": {CLI_NAME} machine update {m}")).unwrap_or_default(),
+        };
         println!("[{CLI_NAME}] started as {t}, not waited on: that {CLI_NAME} is older{fix}");
         std::process::exit(0);
     }
@@ -107,4 +111,12 @@ pub(super) fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{}", text.trim_start_matches('\n')).and_then(|_| out.flush());
     std::process::exit(code);
+}
+
+/// The machine `-m` runs this command on, if any.
+fn elsewhere_name() -> Option<&'static str> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    return crate::machine_link::name();
+    #[cfg(not(all(unix, feature = "nearshell")))]
+    None
 }

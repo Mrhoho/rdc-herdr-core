@@ -400,6 +400,10 @@ address like `box/t7` do the same. Its addresses are box's own: `nhc -m box
 send t7 hi` equals `nhc send box/t7 hi`. One command reaches one machine
 (`cross_machine` otherwise); with `-m` nothing defaults to your terminal, so
 give the address. Human output prefixes box's addresses (`box/t7`); `--json`
-is box's own answer plus `"machine": "box"`. `not_owner` means a device of
-yours does not have that Space there: `nhc -m box space take <space>`, then
-send. `machine_unknown` means no machine has that name.
+is box's own answer plus `"machine": "box"`. `not_owner` means someone
+else has that Space there (box's own user, or another device): tell the
+user and stop. Take it (`nhc -m box space take <space>`) only when the user
+asks: it takes input away from whoever has it at once. Exit codes:
+`machine_unknown` (no machine has that name) 4; the connection ended while
+the command ran (`unavailable`) 5; box could not be reached 1, its kind
+says why (`node_offline`, `busy`, `machine_revoked`, …, or `unreachable`).
