@@ -203,7 +203,7 @@ methods! { Ctx<'_>;
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     #[cfg(feature = "nearshell")]
     "layout.get" => layout_get, Empty => LayoutResult,
-        "Nearshell's layout: Spaces of tabs, each a split tree of terminals here or on machines, and the live terminals no pane shows.",
+        "Nearshell's layout: Spaces of tabs, each a split tree of this core's terminals, and the live terminals no pane shows.",
         errors [];
     #[cfg(feature = "nearshell")]
     "layout.own" => layout_own, Empty => LayoutResult,
@@ -215,8 +215,8 @@ methods! { Ctx<'_>;
         errors ["invalid_params", "conflict", "capacity", "following", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.create" => layout_create, LayoutCreateParams => LayoutResult,
-        "Start a terminal (here or on a machine) and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
-        errors ["invalid_params", "conflict", "capacity", "unavailable", "machine_unknown", "spawn_failed", "following", "internal"];
+        "Start a terminal here and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
+        errors ["invalid_params", "conflict", "capacity", "spawn_failed", "following", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.takeover" => layout_takeover, LayoutTakeoverParams => LayoutResult,
         "Take a Space over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's Space fail with not_owner; its attach input is dropped). A Space whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
@@ -231,7 +231,7 @@ methods! { Ctx<'_>;
         errors ["denied", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
-        "Take panes, tabs or Spaces out of the layout and end their terminals, or end terminals no pane shows (a terminal on a machine that cannot be reached ends when it can). Ids no longer there are already closed. With expected tab generations, a tab changed since fails the whole call (conflict).",
+        "Take panes, tabs or Spaces out of the layout and end their terminals, or end terminals no pane shows. Ids no longer there are already closed. With expected tab generations, a tab changed since fails the whole call (conflict).",
         errors ["invalid_params", "conflict", "following", "internal"];
     #[cfg(feature = "nearshell")]
     "notify.read" => notify_read, NotifyReadParams => NotifyReadResult,

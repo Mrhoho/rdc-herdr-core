@@ -134,7 +134,7 @@ pub(super) enum PaneCmd {
 /// The program a new pane runs.
 #[derive(clap::Args)]
 pub(super) struct NewPane {
-    /// Run it on another machine (see `machine ls`).
+    /// Run it on another machine, as with -m (that machine's layout).
     #[arg(long, value_name = "MACHINE")]
     pub(super) on: Option<String>,
     /// Working directory (default: where this runs; with --on, that machine's home).
@@ -442,23 +442,16 @@ fn find_pane<'a>(l: &'a Value, names: &Names, given: &str) -> Result<(&'a Value,
     one(found, "pane", given)
 }
 
-/// How terminals are named here: this core's by address, a machine's as
-/// `machine/address`.
+/// How terminals are named here: this core's by address (a layout shows no
+/// other core's; one would read `core/address`).
 pub(super) struct Names {
     here: String,
-    machines: Vec<(String, String)>,
 }
 
 impl Names {
     fn read(call: Call) -> Result<Names, RpcError> {
         let here = call("server.status", json!({}))?["core"]["id"].as_str().unwrap_or_default().to_string();
-        let machines = call("machine.list", json!({}))?["machines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["name"].as_str()?.to_string())))
-            .collect();
-        Ok(Names { here, machines })
+        Ok(Names { here })
     }
 
     fn address(&self, identity: &Value) -> String {
@@ -471,8 +464,7 @@ impl Names {
             #[cfg(not(all(unix, feature = "nearshell")))]
             return address.into();
         }
-        let machine = self.machines.iter().find(|(id, _)| id == core).map_or(core, |(_, name)| name);
-        format!("{machine}/{address}")
+        format!("{core}/{address}")
     }
 }
 
@@ -509,21 +501,21 @@ mod tests {
     #[test]
     fn people_see_spaces_tabs_and_each_panes_terminal() {
         let leaf = |id: &str, core: &str, address: &str| json!({"id": id, "terminal": {"coreID": core, "address": address, "createdMs": 1}, "children": [], "weights": []});
-        let mut logs = leaf("C2222222-0000", "m1", "t4");
+        let mut logs = leaf("C2222222-0000", "here", "t4");
         logs["displayName"] = "logs".into();
         let root = json!({"id": "B0000000-0000", "axis": "horizontal", "weights": [1, 1],
             "children": [leaf("C1111111-0000", "here", "t1"), logs]});
         let l = json!({"version": 3, "owners": {"A0000000-0000": "0123456789abcdef"}, "spaces": [
             {"id": "A0000000-0000", "name": "work", "tabs": [{"id": "D0000000-0000", "name": "", "generation": 1, "root": root, "zoom": "C1111111-0000"}]}
         ]});
-        let names = Names { here: "here".into(), machines: vec![("m1".into(), "far".into())] };
+        let names = Names { here: "here".into() };
         assert_eq!(
             describe(&l, &names, None),
-            "work  A0000000  [device 01234567…]\n  tab   D0000000  (zoomed)\n    C1111111  t1\n    C2222222  far/t4  logs"
+            "work  A0000000  [device 01234567…]\n  tab   D0000000  (zoomed)\n    C1111111  t1\n    C2222222  t4  logs"
         );
         assert_eq!(describe(&json!({"spaces": []}), &names, None), "no Spaces");
         // Panes by address, name or id; Spaces by name or id, not by a short prefix.
-        assert_eq!(find_pane(&l, &names, "far/t4").unwrap().1["id"], "C2222222-0000");
+        assert_eq!(find_pane(&l, &names, "t4").unwrap().1["id"], "C2222222-0000");
         assert_eq!(find_pane(&l, &names, "logs").unwrap().1["id"], "C2222222-0000");
         assert_eq!(find_pane(&l, &names, "c111").unwrap().1["id"], "C1111111-0000");
         assert!(find_space(&l, "a00").is_err());

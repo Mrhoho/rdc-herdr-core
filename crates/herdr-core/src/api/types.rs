@@ -1014,8 +1014,7 @@ pub struct LayoutResult {
     /// Bumped by every change.
     pub version: u64,
     pub spaces: Vec<crate::layout::model::Space>,
-    /// Live terminals here and on connected machines that no pane shows:
-    /// the ones a new pane may take.
+    /// Live terminals here that no pane shows: the ones a new pane may take.
     pub unplaced: Vec<crate::layout::model::Identity>,
     /// Spaces a device took over, by Space id: only it types into them.
     /// Any other Space is this machine's user's.
@@ -1057,9 +1056,9 @@ pub struct LayoutCreateParams {
     /// A newSpace, newTab or split edit. Its identity is the terminal this
     /// call starts; any given is ignored.
     pub edit: crate::layout::edit::Edit,
-    /// The terminal to start, as `terminal.run` takes it (`on`: another
-    /// machine). It gets the label `nearshell.pane` = the new pane's id, so a
-    /// retry finds it instead of starting another.
+    /// The terminal to start here, as `terminal.run` takes it (no `on`). It
+    /// gets the label `nearshell.pane` = the new pane's id, so a retry finds
+    /// it instead of starting another.
     pub run: RunParams,
 }
 

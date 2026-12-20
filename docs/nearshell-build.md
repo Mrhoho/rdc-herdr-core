@@ -241,22 +241,23 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 
 ## 布局、连接身份与归属
 
-状态：已实现（分支 `nearshell/layout`），由 `tests/layout.rs`（macOS managed-test 与 Linux 远端测试构建）、`tests/remote_layout.rs`（Linux，hub 经假 ssh 连真实对端 core）与 `src/layout/` 单元测试验证；编辑结果与 App 的 Swift 引擎按同一份夹具（`src/layout/testdata/edits.json`）对齐。日期：2026-12-12。只在 `nearshell` 构建里存在，默认构建与提交的 schema 不变。
+状态：已实现（分支 `nearshell/layout`），由 `tests/layout.rs`（macOS managed-test 与 Linux 远端测试构建）与 `src/layout/` 单元测试验证；编辑结果与 App 的 Swift 引擎按同一份夹具（`src/layout/testdata/edits.json`）对齐。日期：2026-12-12。只在 `nearshell` 构建里存在，默认构建与提交的 schema 不变。
 
 ### 布局
 
 - 文档形状与 App 一致：Space（`id`、`name`、`tabs`、`automaticName`、`colorIndex`）→ tab（`id`、`name`、`generation`、`root`、`zoom`）→ 分割树（`id`、`terminal`、`axis`、`children`、`weights`、`adoption`、`displayName`）；终端身份 `{coreID, address, createdMs}`。id 是调用方给的 UUID，存为大写。上限：每 tab 16 个 pane、深度 8、256 个节点、文件 208 KiB；名字最多 64 个字形簇。
 - 存于 `<state>/layout.json`（原子写，`{version, spaces, closing, owned, followed}`）；读不出时改名为 `layout.json.bad` 并从空布局开始。
+- 布局只放本 core 的终端（2026-12-20 起；另一台机器的终端在那台机器自己的 core 与布局里，经 `-m` 或直连）。读 `layout.json` 与跟随 App 文档时，别的 core 的 pane 与待关闭项一律摘掉（兄弟保留原权重、单子分支折叠、tab 代数加一、空 tab 与 Space 去掉），在日志里记一行条数。这是读入时的数据完整性防线，不是迁移：产品从不写这样的布局。
 - 跟随 App：`owned` 为假时，App 的文档 `nearshell.layout`（schemaVersion 1、coreID 为本 core）每变一次就重新读入（spaces 与处于 killing/removing 的关闭项，后者转为待关闭）；这期间对账由 App 做，core 不改它，`layout.apply`、`layout.create`、`layout.close` 返回 `following`（避免与仍在写文档的 App 分叉）。App 调用 `layout.own` 接管后 `owned` 为真，不再跟随。从没有 App 写过文档时（Linux、无界面），这三个调用直接让 core 接管。
-- 对账（`owned` 时，每次终端、机器或镜像变化后与每 30 秒）：本机终端结束或删除时 pane 摘除，兄弟保留原权重，单子分支折叠，tab 代数加一；机器上的终端只在该机器已同步、记录全部可读且它不在或已结束时摘除，机器被移除时摘除，`layout.create` 刚在机器上起的终端在机器显示它之前保留 60 秒。未放置的终端若有祖先在某个 tab 里，就并入那个 tab（水平行追加一个平均权重的 pane，否则把根包一层），受 16 pane 与深度限制；本机上只并入 App 起的（`nearshell.owner=nearshell`）或为 pane 起的终端的后代，机器上只要祖先已放置。自动命名的 Space 跟随第一个终端的当前目录（家目录显示 `~`，机器上取最后一级）。
-- 关闭：`layout.close` 先从布局里拿掉，再把终端记为待关闭，由后台逐个结束并删除（先本机，再已连上的机器，每台机器的调用最多 3 秒；`createdMs` 不符即已不是那个终端）；机器连不上时等它回来。
+- 对账（`owned` 时，每次终端变化后与每 30 秒）：终端结束或删除时 pane 摘除，兄弟保留原权重，单子分支折叠，tab 代数加一。未放置的终端若有祖先在某个 tab 里，就并入那个 tab（水平行追加一个平均权重的 pane，否则把根包一层），受 16 pane 与深度限制；只并入 App 起的（`nearshell.owner=nearshell`）或为 pane 起的终端的后代。自动命名的 Space 跟随第一个终端的当前目录（家目录显示 `~`）。
+- 关闭：`layout.close` 先从布局里拿掉，再把终端记为待关闭，由后台逐个结束并删除（`createdMs` 不符即已不是那个终端）。
 
 | 方法 | 作用 | 错误 |
 |---|---|---|
-| `layout.get` | `{version, spaces, unplaced, owners}`：未放置的是本机与已同步机器上没有 pane 显示、也不在关闭中的活终端 | — |
+| `layout.get` | `{version, spaces, unplaced, owners}`：未放置的是本机没有 pane 显示、也不在关闭中的活终端 | — |
 | `layout.own` | App 接管布局：按 App 文档的当前版本最后跟随一次再接管；已接管时直接返回 | `incompatible`（文档不是本 core 能读的，不接管） |
 | `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的 tab 及其 `generation`；新建类编辑若新 pane 已显示该终端就当作已完成 | `conflict`、`invalid_params`、`capacity`、`following` |
-| `layout.create {edit, run}` | 起一个终端（`run.on` 可指定机器）并显示在新 Space、tab 或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留作未放置，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `unavailable`（机器未同步）、`machine_unknown`、`spawn_failed`、`following` |
+| `layout.create {edit, run}` | 在本机起一个终端并显示在新 Space、tab 或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留作未放置，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `invalid_params`（`run.on` 指向别的机器：用 `nhc -m <机器> space new`）、`spawn_failed`、`following` |
 | `layout.close {panes, tabs, spaces, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束未放置的终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的 tab 与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`following` |
 | `layout.takeover {space}` | 调用方接管 Space（见归属） | `not_found`、`invalid_params` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
@@ -286,7 +287,7 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 
 ### CLI
 
-`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址（机器上的为 `<机器名>/tN`）；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on` 指定机器。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
+`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
 
 ## 其他机器的 core（`-m`）
 

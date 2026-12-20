@@ -75,6 +75,13 @@ impl Layout {
         Ok(true)
     }
 
+    /// Takes out what shows another core's terminals (a guard on what was
+    /// read, not a migration: this core's layout shows only its own), said
+    /// in one line. Whether anything went.
+    pub fn keep_here(&mut self, core_id: &str) -> bool {
+        keep_here(&mut self.doc, &mut self.closing, core_id)
+    }
+
     /// Whether `doc` fits in a layout file.
     pub fn fits(doc: &Document) -> Result<(), Error> {
         let bytes = serde_json::to_vec(doc).map_err(|_| Error::Invalid)?;
@@ -96,13 +103,23 @@ fn read_app(core_id: &str, value: &Value) -> Result<(Document, Vec<Identity>), F
     fix_ids(&mut doc).map_err(|_| FollowError::Invalid)?;
     doc.validate().map_err(|_| FollowError::Invalid)?;
     // An orphaned close found its terminal already replaced: nothing to end.
-    let closing = app
+    let mut closing = app
         .tombstones
         .into_iter()
         .filter(|t| t.phase == "killing" || t.phase == "removing")
         .map(|t| t.identity)
         .collect();
+    keep_here(&mut doc, &mut closing, core_id);
     Ok((doc, closing))
+}
+
+fn keep_here(doc: &mut Document, closing: &mut Vec<Identity>, core_id: &str) -> bool {
+    let taken = super::reconcile::only_here(doc, closing, core_id);
+    if taken > 0 {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "core: panes of another core taken out of the layout: {taken}");
+    }
+    taken > 0
 }
 
 fn fix_ids(doc: &mut Document) -> Result<(), Error> {

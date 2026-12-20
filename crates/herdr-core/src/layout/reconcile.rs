@@ -20,35 +20,29 @@ pub struct Seen {
     pub app: bool,
 }
 
-/// Every terminal known here, and what is known of the machines.
+/// Every terminal known here.
 pub struct World<'a> {
     /// This core's id.
     pub here: &'a str,
     /// This core's home folder.
     pub home: &'a str,
     pub terminals: Vec<Seen>,
-    /// Machines (ids) this core has added.
-    pub machines: HashSet<&'a str>,
-    /// Machines whose terminals are all known here now.
-    pub settled: HashSet<&'a str>,
-    /// Terminals just started on a machine that may not be known here yet.
-    pub fresh: HashSet<&'a Identity>,
 }
 
 impl World<'_> {
-    /// Whether a pane may keep showing `identity`. A machine's terminal
-    /// leaves only once that machine's terminals are all known and it is
-    /// not among them (or ended), or when the machine was forgotten.
+    /// Whether a pane may keep showing `identity`: a live terminal of this core.
     fn keeps(&self, identity: &Identity, by_id: &HashMap<&Identity, &Seen>) -> bool {
-        let live = by_id.get(identity).is_some_and(|s| s.live);
-        if identity.core_id == self.here {
-            return live;
-        }
-        if !self.machines.contains(identity.core_id.as_str()) {
-            return false;
-        }
-        live || self.fresh.contains(identity) || !self.settled.contains(identity.core_id.as_str())
+        identity.core_id == self.here && by_id.get(identity).is_some_and(|s| s.live)
     }
+}
+
+/// Takes out the panes and closes of terminals on another core (a layout
+/// shows this core's terminals only); how many panes went.
+pub fn only_here(doc: &mut Document, closing: &mut Vec<Identity>, here: &str) -> usize {
+    let before = doc.identities().len();
+    prune(doc, |i| i.core_id == here);
+    closing.retain(|i| i.core_id == here);
+    before - doc.identities().len()
 }
 
 /// Brings `doc` in step with `world`; `new_id` makes pane and branch ids.
@@ -104,13 +98,9 @@ fn prune(doc: &mut Document, keeps: impl Fn(&Identity) -> bool) {
 /// join that tab: as one more equal pane of a horizontal row, or beside
 /// the tab's tree, never past the tab's pane or depth bounds.
 fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id: &mut dyn FnMut() -> String) {
-    let key =
-        |i: &Identity| if i.core_id == world.here { i.address.clone() } else { format!("{}/{}", i.core_id, i.address) };
-    let by_address: HashMap<(&str, &str), &Seen> =
-        world.terminals.iter().map(|s| ((s.identity.core_id.as_str(), s.identity.address.as_str()), s)).collect();
+    let by_address: HashMap<&str, &Seen> = world.terminals.iter().map(|s| (s.identity.address.as_str(), s)).collect();
     let mut order: Vec<&Seen> = world.terminals.iter().filter(|s| s.live).collect();
-    // This core's terminals first, then each machine's, by address.
-    order.sort_by_key(|s| (s.identity.core_id != world.here, key(&s.identity)));
+    order.sort_by_key(|s| s.identity.address.clone());
     for seen in order {
         let placed: HashSet<Identity> = doc.identities().into_iter().cloned().collect();
         if seen.pane || placed.contains(&seen.identity) || closing.contains(&seen.identity) {
@@ -119,14 +109,14 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
         let mut visited = HashSet::new();
         let mut ancestor = seen.parent.as_deref();
         let mut home = None;
-        // Here a helper joins only below something the app started (any
-        // terminal may be placed by hand); on a machine, below a placed one.
-        let mut rooted = seen.identity.core_id != world.here || seen.app;
+        // A helper joins only below something the app started (any
+        // terminal may be placed by hand).
+        let mut rooted = seen.app;
         while let Some(address) = ancestor {
             if !visited.insert(address) {
                 break;
             }
-            let Some(parent) = by_address.get(&(seen.identity.core_id.as_str(), address)) else { break };
+            let Some(parent) = by_address.get(address) else { break };
             rooted |= parent.app;
             if home.is_none() {
                 home = doc.spaces.iter().enumerate().find_map(|(s, space)| {
@@ -180,8 +170,7 @@ fn name_spaces(doc: &mut Document, world: &World, by_id: &HashMap<&Identity, &Se
             continue;
         };
         let Some(path) = by_id.get(&first).and_then(|s| s.cwd.as_deref()) else { continue };
-        // The home folder is this core's: a path on a machine is never compared with it.
-        let name = if first.core_id == world.here { folder_name(path, world.home) } else { machine_folder_name(path) };
+        let name = folder_name(path, world.home);
         if space.name != name || space.automatic_name != Some(true) {
             space.name = name;
             space.automatic_name = Some(true);
@@ -205,10 +194,4 @@ pub fn folder_name(path: &str, home: &str) -> String {
         return path.chars().take(1).collect();
     }
     clean.split(['/', '\\']).next_back().map(first_64).unwrap_or_else(|| "~".into())
-}
-
-/// A folder on a machine whose home is not known here: its last part, `/`
-/// for the root.
-pub fn machine_folder_name(path: &str) -> String {
-    first_64(path.split('/').rfind(|p| !p.is_empty()).unwrap_or("/"))
 }

@@ -212,6 +212,53 @@ fn the_layout_follows_the_app_document_until_the_app_takes_it_over() {
 }
 
 #[test]
+fn a_layout_shows_this_cores_terminals_only() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    // A run elsewhere is not this layout's: nothing starts.
+    let edit =
+        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let elsewhere = c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "on": "box"}}));
+    assert_eq!(elsewhere["error"]["data"]["kind"], "invalid_params", "{elsewhere}");
+    assert!(live(&mut c).is_empty());
+    let made = c.call(2, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"]}}))["result"].clone();
+    let here = made["spaces"][0]["tabs"][0]["root"].clone();
+    let far = json!({"coreID": "0123456789abcdef0123456789abcdef", "address": "t1b", "createdMs": 7});
+    // A layout file with another core's pane and close (none is ever written
+    // so; the guard is on reading): both go when the core reads it.
+    let file = layout_file(&s);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["spaces"][0]["tabs"][0]["root"] = json!({"id": BRANCH, "axis": "horizontal", "weights": [1, 1],
+        "children": [here, {"id": SPLIT, "terminal": far, "children": [], "weights": []}]});
+    saved["closing"] = json!([far]);
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    s.restart();
+    let mut c = Conn::new(&s);
+    let read = c.call(3, "layout.get", json!({}))["result"].clone();
+    assert_eq!(read["spaces"][0]["tabs"][0]["root"]["id"], here["id"], "{read}");
+    assert_eq!(read["spaces"][0]["tabs"][0]["root"]["terminal"], here["terminal"]);
+    // The app's document: its panes of another core are not taken either.
+    let core = s.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    let following = Core::start();
+    let mut f = Conn::new(&following);
+    let core2 = following.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
+    assert_ne!(core, core2);
+    let leaf = |id: &str, terminal: Value| json!({"id": id, "terminal": terminal, "children": [], "weights": []});
+    let mine = json!({"coreID": core2, "address": "t1", "createdMs": 1});
+    let app = json!({"schemaVersion": 1, "coreID": core2, "nextActor": 1, "intents": [], "actors": [], "unclassified": [],
+        "spaces": [
+            {"id": SPACE, "name": "mixed", "tabs": [{"id": TAB, "name": "", "generation": 1,
+                "root": {"id": BRANCH, "axis": "vertical", "weights": [1, 1],
+                    "children": [leaf(PANE, mine.clone()), leaf(SPLIT, far.clone())]}}]},
+            {"id": SPACE2, "name": "far", "tabs": [{"id": TAB2, "name": "", "generation": 1, "root": leaf(PANE3, json!({"coreID": "0123456789abcdef0123456789abcdef", "address": "t2", "createdMs": 8}))}]}],
+        "tombstones": [{"identity": far, "phase": "killing"}]});
+    f.call(1, "doc.set", json!({"name": "nearshell.layout", "value": app, "version": 0}));
+    let got = f.call(2, "layout.get", json!({}))["result"].clone();
+    assert_eq!(got["spaces"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["spaces"][0]["tabs"][0]["root"]["terminal"], mine);
+}
+
+#[test]
 fn closing_checks_what_the_caller_saw_and_ends_terminals_no_pane_shows() {
     let s = Core::start();
     let mut c = Conn::new(&s);
@@ -252,6 +299,7 @@ const SPLIT: &str = "00000000-0000-4000-8000-000000000004";
 const BRANCH: &str = "00000000-0000-4000-8000-000000000005";
 const TAB2: &str = "00000000-0000-4000-8000-000000000006";
 const PANE3: &str = "00000000-0000-4000-8000-000000000007";
+const SPACE2: &str = "00000000-0000-4000-8000-000000000008";
 
 fn live(c: &mut Conn) -> Vec<Value> {
     c.call(90, "terminal.list", json!({}))["result"]["terminals"].as_array().unwrap().clone()

@@ -62,10 +62,6 @@ pub struct State {
     /// New panes whose terminal is starting, by pane id.
     #[cfg(feature = "nearshell")]
     pub layout_creating: HashSet<String>,
-    /// Terminals just started on machines for new panes, until the machine
-    /// shows them (or a minute passes): reconciliation keeps their panes.
-    #[cfg(feature = "nearshell")]
-    pub layout_fresh: HashMap<crate::layout::model::Identity, Instant>,
     /// The unplaced terminals layout subscribers last heard of.
     #[cfg(feature = "nearshell")]
     pub layout_unplaced: Vec<crate::layout::model::Identity>,

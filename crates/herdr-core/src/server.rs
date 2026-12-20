@@ -674,22 +674,7 @@ async fn handle(core: &Arc<Core>, conn: Option<&Arc<Conn>>, plain: Option<&api::
                 format!("send hello with framed: true first, or use `{CLI_NAME} attach`"),
             )),
         },
-        Ok(Some((to, params))) => {
-            // A device types into a machine's terminal only if its Space is the device's.
-            #[cfg(feature = "nearshell")]
-            let mut params = params;
-            #[cfg(feature = "nearshell")]
-            let checked = match &to {
-                crate::remote::To::Machine(m) => api::layout::check_routed(&call, method, &m.id, &mut params),
-                crate::remote::To::Peer { .. } => Ok(()),
-            };
-            #[cfg(not(feature = "nearshell"))]
-            let checked = Ok(());
-            match checked {
-                Ok(()) => crate::remote::forward_to(core, &to, method, params).await,
-                Err(e) => Err(e),
-            }
-        }
+        Ok(Some((to, params))) => crate::remote::forward_to(core, &to, method, params).await,
         Ok(None) => api::dispatch(&call, method, params).await,
         Err(e) => Err(e),
     };
