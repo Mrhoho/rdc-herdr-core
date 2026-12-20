@@ -394,6 +394,12 @@ and RPC restart `environment` are rejected, and `restart_environment` is not adv
 These restrictions do not apply to upstream/default builds. Launcher and
 App integration details are in `docs/nearshell-build.md` in the source tree.
 
+There is no `nhc machine`: Nearshell keeps machines in its node service
+(the app, or `nearshell-node --mac machine` on a Mac), and the core reaches
+none itself (`machines_moved`). The machine paragraphs under "Other machines
+and files" are for upstream hc; in Nearshell, `--on box` and `box/t7` go
+through `-m`.
+
 With `machine_connect` set in the config (Nearshell writes it), `nhc -m box
 <command>` runs the command on machine `box`'s core; `--on box` and an
 address like `box/t7` do the same. Its addresses are box's own: `nhc -m box

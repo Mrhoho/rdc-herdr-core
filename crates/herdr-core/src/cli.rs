@@ -16,6 +16,7 @@ use std::io::{IsTerminal, Read};
 mod file;
 #[cfg(feature = "nearshell")]
 mod layout;
+#[cfg(not(feature = "nearshell"))]
 mod machine;
 #[cfg(feature = "managed")]
 mod managed;
@@ -26,6 +27,7 @@ mod run;
 mod server;
 mod update;
 use file::*;
+#[cfg(not(feature = "nearshell"))]
 use machine::*;
 use output::*;
 use run::*;
@@ -93,9 +95,18 @@ enum Cmd {
         action: ServerCmd,
     },
     /// Other machines, reached over ssh.
+    #[cfg(not(feature = "nearshell"))]
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
+    },
+    /// Nearshell keeps machines in its node service, not here: whatever
+    /// follows, this says where they went.
+    #[cfg(feature = "nearshell")]
+    #[command(hide = true, disable_help_flag = true)]
+    Machine {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _rest: Vec<String>,
     },
     /// Spaces: groups of tabs of terminals, here and on machines.
     #[cfg(feature = "nearshell")]
@@ -272,6 +283,7 @@ pub fn main() -> i32 {
         cmd => (cmd, cli.json),
     };
     let json = asked || piped;
+    #[cfg(not(feature = "nearshell"))]
     if let Some(e) = machine::target_missing(&cmd, json, &args) {
         match e.use_stderr() && json {
             true => return fail(&RpcError::new("usage", usage_message(&e), format!("see `{CLI_NAME} --help`")), true),
@@ -289,6 +301,7 @@ pub fn main() -> i32 {
         }
         cmd
     };
+    #[cfg(not(feature = "nearshell"))]
     let hold = matches!(&cmd, Some(Cmd::Machine { action }) if action.holds());
     let code = match run(cmd, json, asked) {
         Ok(Some(out)) => {
@@ -300,6 +313,7 @@ pub fn main() -> i32 {
     };
     #[cfg(all(unix, feature = "nearshell"))]
     crate::machine_link::finish();
+    #[cfg(not(feature = "nearshell"))]
     if hold {
         machine::hold();
     }
@@ -860,7 +874,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
+        #[cfg(not(feature = "nearshell"))]
         Cmd::Machine { action } => machine(&paths, action, json, call)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Machine { .. } => return crate::api::no_machines().map(|()| None),
         #[cfg(feature = "nearshell")]
         Cmd::Space { action } => layout::space(action, &raw)?,
         #[cfg(feature = "nearshell")]
@@ -1096,10 +1113,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
+    #[cfg(not(feature = "nearshell"))]
     ("machine add", "machine.add"),
+    #[cfg(not(feature = "nearshell"))]
     ("machine ls", "machine.list"),
+    #[cfg(not(feature = "nearshell"))]
     ("machine login", "machine.connect"),
+    #[cfg(not(feature = "nearshell"))]
     ("machine rename", "machine.rename"),
+    #[cfg(not(feature = "nearshell"))]
     ("machine rm", "machine.rm"),
     #[cfg(feature = "nearshell")]
     ("space ls", "layout.get"),
@@ -1118,6 +1140,17 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// pieces of a put between cores, and history read in segments (framed only).
 pub const API_ONLY: &[&str] = &[
     "hello",
+    // Nearshell keeps no machines here: these only say so.
+    #[cfg(feature = "nearshell")]
+    "machine.add",
+    #[cfg(feature = "nearshell")]
+    "machine.list",
+    #[cfg(feature = "nearshell")]
+    "machine.connect",
+    #[cfg(feature = "nearshell")]
+    "machine.rename",
+    #[cfg(feature = "nearshell")]
+    "machine.rm",
     "doc.get",
     "doc.set",
     "terminal.history.open",

@@ -216,6 +216,62 @@ fn addresses(list: &Value) -> Vec<String> {
     list["terminals"].as_array().unwrap().iter().map(|t| t["address"].as_str().unwrap().to_string()).collect()
 }
 
+/// The core keeps no machines (Nearshell's node service does): every
+/// machine method and `nhc machine`, whatever follows it, say where they
+/// went, and a machines.json left in the state is never read, so nothing
+/// dials it.
+#[test]
+fn this_core_keeps_no_machines() {
+    let mac = Core::new("");
+    let mark = mac.root.join("dialed");
+    let via = mac.root.join("via.sh");
+    std::fs::write(&via, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", mark.display())).unwrap();
+    std::fs::set_permissions(&via, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let state = find(&mac.root, "core.json").expect("the core's state").parent().unwrap().to_path_buf();
+    let rohan = json!([{"name": "rohan", "target": via, "via": true, "session": null,
+        "id": "0123456789abcdef0123456789abcdef", "host": "rohan", "version": "0"}]);
+    std::fs::write(state.join("machines.json"), rohan.to_string()).unwrap();
+    value(mac.cmd().args(["--json", "server", "restart"]).output().unwrap());
+    let calls = [
+        ("machine.add", json!({"target": "rohan"})),
+        ("machine.list", json!({})),
+        ("machine.connect", json!({"machine": "rohan"})),
+        ("machine.rename", json!({"machine": "rohan", "new_name": "gondor"})),
+        ("machine.rm", json!({"machine": "rohan"})),
+    ];
+    for (method, params) in calls {
+        let stream = eventually("the core back", || herdr_core::platform::connect(&mac.root.join("run/c.sock")).ok());
+        let e = herdr_core::client::call(&stream, method, params).unwrap_err();
+        assert_eq!(e.kind, "machines_moved", "{method}: {}", e.message);
+        assert!(e.hint.contains("nearshell-node --mac machine") && e.hint.contains("nhc -m"), "{}", e.hint);
+    }
+    for args in [&["machine", "ls"][..], &["machine", "add", "rohan", "--install", "--hold"], &["machine"]] {
+        let (e, code) = error(mac.run(&[&["--json"][..], args].concat()));
+        assert_eq!((e["kind"].as_str(), code), (Some("machines_moved"), 1), "{args:?}: {e}");
+    }
+    // Unfiltered subscribers hear of no machine, and none is dialed.
+    let stream = herdr_core::platform::connect(&mac.root.join("run/c.sock")).unwrap();
+    let snapshot = herdr_core::client::call(&stream, "events.subscribe", json!({})).unwrap();
+    assert!(snapshot["machines"].as_array().is_none_or(|m| m.is_empty()), "{snapshot}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!mark.exists(), "the old machines.json was dialed");
+}
+
+fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+        if entry.file_type().ok()?.is_dir()
+            && let Some(found) = find(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[test]
 fn commands_run_on_the_machine_with_its_addresses() {
     let w = World::new();

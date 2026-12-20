@@ -206,7 +206,9 @@ impl Core {
         #[cfg(feature = "nearshell")]
         let layout = crate::api::layout::load(&paths.state, &info.id, &docs);
         std::fs::create_dir_all(paths.state.join("screens"))?;
-        let machines = crate::machines::load(&paths.state, &info)?;
+        // Nearshell: machines are its node service's; a machines.json left here stays unread.
+        let machines =
+            if cfg!(feature = "nearshell") { Vec::new() } else { crate::machines::load(&paths.state, &info)? };
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let paint_limit = crate::config::load(&paths.config).unwrap_or_default().viewer_pending_bytes();

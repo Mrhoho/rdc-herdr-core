@@ -803,6 +803,19 @@ fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), 
     Ok(())
 }
 
+/// Nearshell's core keeps no machines: its node service does, and `nhc -m`
+/// reaches their cores. The machine methods say so in its builds.
+pub fn no_machines() -> Result<(), RpcError> {
+    match cfg!(feature = "nearshell") {
+        true => Err(RpcError::new(
+            "machines_moved",
+            "this core keeps no machines: Nearshell connects to each machine's own core",
+            "add, list or remove machines in the Nearshell app or with `nearshell-node --mac machine` on the Mac; run a command on one with `nhc -m <machine> <command>`",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// The machine a name or its id names (the id stays when it is renamed).
 fn machine_at(st: &crate::runtime::State, key: &str) -> Result<usize, RpcError> {
     st.machines
@@ -812,6 +825,7 @@ fn machine_at(st: &crate::runtime::State, key: &str) -> Result<usize, RpcError> 
 }
 
 async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machines::Machine, RpcError> {
+    no_machines()?;
     let (target, via) = match (p.target, p.via) {
         (Some(target), None) => (crate::machines::ssh_target(target), false),
         (None, Some(command)) => (command, true),
@@ -882,11 +896,13 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
+    no_machines()?;
     let st = core.lock();
     Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
+    no_machines()?;
     let m = {
         let st = core.lock();
         st.machines[machine_at(&st, &p.machine)?].clone()
@@ -900,6 +916,7 @@ async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remot
 }
 
 async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::machines::Machine, RpcError> {
+    no_machines()?;
     let mut st = core.lock();
     let i = machine_at(&st, &p.machine)?;
     let (id, old) = (st.machines[i].id.clone(), st.machines[i].name.clone());
@@ -915,6 +932,7 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
 }
 
 async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, RpcError> {
+    no_machines()?;
     let mut st = core.lock();
     let i = machine_at(&st, &p.machine)?;
     let gone = st.machines.remove(i);

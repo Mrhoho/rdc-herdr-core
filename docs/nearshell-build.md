@@ -289,6 +289,15 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 
 `nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
 
+## core 不管理机器
+
+状态：已实现（2026-12-20），由 `tests/machine_connect.rs` 的 `this_core_keeps_no_machines` 验证。Nearshell 的机器由主机节点服务管理（Mac 上为 App 与 `nearshell-node --mac machine`），各端直连每台机器自己的 core；core 不再经 ssh 镜像、中继别的机器（原 hub）。
+
+- `machine.add`、`machine.list`、`machine.connect`、`machine.rename`、`machine.rm` 在 Nearshell 构建（managed 与远端构建）里一律返回 `machines_moved`，提示 `nearshell-node --mac machine` 与 `nhc -m`；方法仍在表里，只为给出这个错误。
+- `nhc machine`（后面跟什么都一样，命令在 help 中隐藏）不连 core，直接返回同一错误。
+- 启动时不读状态目录里的 `machines.json`（旧文件留着不动，从不拨号），所以没有线路、没有机器终端，`events.subscribe` 的快照里没有机器。`terminal.run`/`exec`/`file`/`doc` 的 `on` 只认本 core（其余为 `machine_unknown`）；`nhc` 的 `--on` 与地址前缀经 `-m`（下节）到那台机器自己的 core。
+- 默认（上游）构建的机器功能不变。
+
 ## 其他机器的 core（`-m`）
 
 状态：已实现，由 `src/cli/route.rs`、`src/machine_link.rs` 的单元测试与 `tests/machine_connect.rs`（两个 scratch core，连接命令为另一个 core 的 `nhc connect --device … --role admin`）验证。日期：2026-12-20。只在 `nearshell` 构建（Unix）里存在。
