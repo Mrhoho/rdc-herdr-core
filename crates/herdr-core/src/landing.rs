@@ -1,28 +1,94 @@
 //! The remote build puts a copy of itself in place (hidden `nhc install`, run
-//! by a hub's install line on the copy it just sent to `<root>/bin`): one
-//! install at a time under `<root>/install.lock`, never an older release or
-//! another build of the same one, the running core restarted onto it and
-//! checked. A first install, an update and a broken copy there all take this
-//! path; upstream's `update --from` is refused in this build.
+//! on a copy just written to `<root>/bin`, as the node service's install
+//! does): one install at a time under `<root>/install.lock`, never an older
+//! release or another build of the same one, the running core restarted onto
+//! it and checked. A first install, an update and a broken copy there all take
+//! this path; upstream's `update --from` is refused in this build.
 
 use crate::api::BuildInfo;
-use crate::machines::{Landed, Refusal};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Whether the candidate replaces what is installed (None: nothing, or a
-/// copy that does not run). The dial's rule: never older, never another
-/// build of the same release; the same build stays as it is.
-fn replaces(candidate: &BuildInfo, installed: Option<&BuildInfo>) -> Result<bool, Refusal> {
-    match installed.map(|i| crate::machines::nearshell::gate(candidate, Some(i))) {
-        None | Some(Err(Refusal::NeedsUpdate)) => Ok(true),
-        Some(Ok(())) => Ok(false),
-        Some(Err(refusal)) => Err(refusal),
+/// What the copy reports once it put itself in place.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Landed {
+    /// The build installed here now (and running, when a core runs).
+    pub build: BuildInfo,
+    /// The build that was installed before; null for none, or one that did not run.
+    pub was: Option<BuildInfo>,
+    /// Whether the file here was replaced (false: it was already this build).
+    pub replaced: bool,
+    /// Whether a running core here was restarted onto it.
+    pub restarted: bool,
+}
+
+/// Why an installed or running build keeps its place: its name is the error code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refusal {
+    /// A newer release is here.
+    MachineNewer,
+    /// Another build of the same release, or one built for another config.
+    BuildConflict,
+}
+
+impl Refusal {
+    fn state(self) -> &'static str {
+        match self {
+            Refusal::MachineNewer => "machine_newer",
+            Refusal::BuildConflict => "build_conflict",
+        }
     }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Refusal::MachineNewer => "install a core of that release or newer",
+            Refusal::BuildConflict => "not handled automatically: compare the build-info of both copies",
+        }
+    }
+}
+
+/// Whether the candidate replaces what is installed (None: nothing, or a
+/// copy that does not run): never older, never another build of the same
+/// release or another config; the same build stays as it is. Semver is not
+/// looked at.
+fn replaces(candidate: &BuildInfo, installed: Option<&BuildInfo>) -> Result<bool, Refusal> {
+    let Some(there) = installed else { return Ok(true) };
+    if there.config != candidate.config {
+        return Err(Refusal::BuildConflict);
+    }
+    match there.release_seq.cmp(&candidate.release_seq) {
+        Ordering::Less => Ok(true),
+        Ordering::Greater => Err(Refusal::MachineNewer),
+        Ordering::Equal if (&there.commit, &there.patchset) == (&candidate.commit, &candidate.patchset) => Ok(false),
+        Ordering::Equal => Err(Refusal::BuildConflict),
+    }
+}
+
+/// A build in a few words: `0123456789ab p2` (commit and patchset).
+fn short(b: &BuildInfo) -> String {
+    format!("{} {}", b.commit.get(..12).unwrap_or(&b.commit), b.patchset)
+}
+
+/// `release 5 (0123456789ab p2, dev:com.example:remote)`.
+fn describe(b: &BuildInfo) -> String {
+    format!("release {} ({}, {})", b.release_seq, short(b), b.config)
+}
+
+/// The build `--expect` names (hex of its JSON), if it is one.
+fn parse_expect(arg: &str) -> Option<BuildInfo> {
+    let digits = arg.as_bytes();
+    if !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> =
+        digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
+    serde_json::from_slice(&bytes?).ok()
 }
 
 /// A temp copy an earlier install left: `<staged prefix><pid>` of a shell that
@@ -36,7 +102,6 @@ fn stale(name: &str, own: &str, gone: impl Fn(u32) -> bool, age: Duration) -> bo
 
 /// Refused by the build installed or running here.
 fn refused(refusal: Refusal, there: &BuildInfo, candidate: &BuildInfo) -> RpcError {
-    let short = crate::machines::nearshell::short;
     let message = match refusal {
         Refusal::MachineNewer => format!(
             "a newer Nearshell remote core is here (release {}; this copy: release {})",
@@ -52,14 +117,14 @@ fn refused(refusal: Refusal, there: &BuildInfo, candidate: &BuildInfo) -> RpcErr
             short(candidate)
         ),
     };
-    RpcError::new(refusal.state(), message, refusal.hint(""))
+    RpcError::new(refusal.state(), message, refusal.hint())
 }
 
 fn failed(why: String) -> RpcError {
     RpcError::new("install_failed", why, "retry; nothing is replaced unless the install says so")
 }
 
-/// `nhc install --from <copy> --expect <build>`: what the hub reads back.
+/// `nhc install --from <copy> --expect <build>`: what the installer reads back.
 pub fn land(paths: &Paths, from: &Path, expect: &str) -> Result<Value, RpcError> {
     let bin = paths.root().join("bin");
     let staged = staged(from, &bin)?;
@@ -86,10 +151,14 @@ fn staged(from: &Path, bin: &Path) -> Result<PathBuf, RpcError> {
 
 fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result<Landed, RpcError> {
     let candidate = crate::api::build_info();
-    let expected = crate::machines::parse_expect(expect)
-        .ok_or_else(|| RpcError::invalid_params("the --expect value is not a build identity"))?;
+    let expected =
+        parse_expect(expect).ok_or_else(|| RpcError::invalid_params("the --expect value is not a build identity"))?;
     if expected != candidate {
-        return Err(crate::machines::not_expected("this copy", &candidate, &expected));
+        return Err(RpcError::new(
+            "remote_payload_build",
+            format!("this copy is {}, not {}", describe(&candidate), describe(&expected)),
+            "pass --expect with this copy's own build-info",
+        ));
     }
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -154,7 +223,7 @@ fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<boo
         out.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok());
     let running = status.as_ref().and_then(|s| serde_json::from_value::<BuildInfo>(s["build"].clone()).ok());
     if running.as_ref() != Some(candidate) {
-        let now = running.as_ref().map_or("no core".into(), crate::machines::describe);
+        let now = running.as_ref().map_or("no core".into(), describe);
         return Err(RpcError::new(
             "install_unverified",
             format!("installed, but after its restart the core here runs {now}"),
@@ -181,13 +250,22 @@ mod tests {
         assert_eq!(replaces(&candidate, Some(&candidate)), Ok(false));
         assert_eq!(replaces(&candidate, Some(&build(6, "c6", config))), Err(Refusal::MachineNewer));
         assert_eq!(replaces(&candidate, Some(&build(5, "c9", config))), Err(Refusal::BuildConflict));
-        // Built for another hub, even an older release: not ours to replace.
+        // Built for another config, even an older release: not ours to replace.
         let other = build(4, "c4", "dev:com.e:remote");
         assert_eq!(replaces(&candidate, Some(&other)), Err(Refusal::BuildConflict));
         let e = refused(Refusal::BuildConflict, &other, &candidate);
         assert_eq!(e.message, "the remote core here is built as dev:com.e:remote, not dev:com.e:remote:scratch-test");
         let e = refused(Refusal::MachineNewer, &build(6, "c6", config), &candidate);
-        assert_eq!((e.kind.as_str(), e.hint.as_str()), ("machine_newer", "update Nearshell on this Mac"));
+        assert_eq!((e.kind.as_str(), e.hint.as_str()), ("machine_newer", "install a core of that release or newer"));
+    }
+
+    #[test]
+    fn expect_is_the_hex_of_a_builds_json() {
+        let b = build(5, "c5", "dev:com.e:remote");
+        let hex: String = serde_json::to_vec(&b).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_expect(&hex), Some(b));
+        assert_eq!(parse_expect(&hex[1..]), None);
+        assert_eq!(parse_expect("zz"), None);
     }
 
     #[test]

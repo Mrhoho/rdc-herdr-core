@@ -633,7 +633,7 @@ pub(crate) fn owners_changed(core: &Core, st: &mut State) {
 
 /// Whether `device` (None: this machine's user) may type into the terminal
 /// at `address` on `core_id`: a terminal no Space shows is anyone's.
-pub(crate) fn may_type(st: &State, device: Option<&str>, core_id: &str, address: &str) -> bool {
+fn may_type(st: &State, device: Option<&str>, core_id: &str, address: &str) -> bool {
     if device.is_none() && st.owners.is_empty() {
         return true;
     }
@@ -657,26 +657,6 @@ fn not_owner() -> RpcError {
 pub(super) fn check_typing(call: Ctx<'_>, id: u32) -> Result<(), RpcError> {
     let Some(d) = call.declared() else { return Ok(()) };
     if may_type_here(call, &call.lock(), Some(&d.device), id) { Ok(()) } else { Err(not_owner()) }
-}
-
-/// The record this core has of the terminal a machine knows as `name`,
-/// found as the machine resolves it: an address, else the live terminal of that
-/// name, else the latest that had it.
-pub(crate) fn machine_terminal<'a>(st: &'a State, machine: &str, name: &str) -> Option<&'a serde_json::Value> {
-    let records = || st.mirrors.get(machine).into_iter().flat_map(|m| m.values());
-    records().find(|t| t["address"].as_str().map(address_there) == Some(name)).or_else(|| {
-        let named = || records().filter(|t| t["name"] == name);
-        named().find(|t| t["state"] == "live").or_else(|| named().max_by_key(|t| t["created_ms"].as_u64()))
-    })
-}
-
-/// A machine's terminal address as the machine itself writes it.
-fn address_there(address: &str) -> &str {
-    address.rsplit('/').next().unwrap_or_default()
-}
-
-pub(crate) fn address_of(record: &serde_json::Value) -> &str {
-    record["address"].as_str().map(address_there).unwrap_or_default()
 }
 
 pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> Result<LayoutResult, RpcError> {

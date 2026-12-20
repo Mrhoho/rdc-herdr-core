@@ -249,6 +249,8 @@ fn this_core_keeps_no_machines() {
         let (e, code) = error(mac.run(&[&["--json"][..], args].concat()));
         assert_eq!((e["kind"].as_str(), code), (Some("machines_moved"), 1), "{args:?}: {e}");
     }
+    let help = String::from_utf8(mac.run(&["--help"]).stdout).unwrap();
+    assert!(!help.contains("machine add"), "{help}");
     // Unfiltered subscribers hear of no machine, and none is dialed.
     let stream = herdr_core::platform::connect(&mac.root.join("run/c.sock")).unwrap();
     let snapshot = herdr_core::client::call(&stream, "events.subscribe", json!({})).unwrap();

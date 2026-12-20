@@ -422,7 +422,7 @@ pub struct ReadResult {
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct AttachParams {
-    /// Ordered MARK frames (hello feature paint-marks), relayed for `machine/t7` when the core there lists it too.
+    /// Ordered MARK frames (hello feature paint-marks), local terminals only.
     #[arg(skip)]
     #[serde(default)]
     pub marks: bool,
@@ -509,11 +509,6 @@ pub struct SubscribeResult {
     /// Matching terminals here and on connected machines (`machine/t7`).
     #[schemars(with = "Vec<Public>")]
     pub terminals: Vec<serde_json::Value>,
-    /// Unfiltered subscriptions (no terminal, parent, label or document
-    /// selection): every machine this core added and its line, kept current by
-    /// `machine` events. Absent for the others, which hear no machine events.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machines: Option<Vec<crate::remote::MachineView>>,
     /// Framed mode: the channel events arrive on (JSON lines, with credit).
     /// Plain mode: none; this connection now carries only notifications.
     pub channel: Option<u32>,
@@ -925,8 +920,7 @@ pub struct FileResult {
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct MachineAddParams {
     /// How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.
-    /// Needed unless --via; a person in a terminal is asked for it.
-    #[arg(conflicts_with = "via")]
+    #[arg(required_unless_present = "via", conflicts_with = "via")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Reach it with this command instead of ssh: it is given a shell line to
@@ -951,30 +945,23 @@ pub struct MachineAddParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub install: bool,
-    /// After the outcome, wait for Enter before exiting (same exit status).
-    /// Only in a terminal: without one it exits at once.
-    #[arg(long)]
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub hold: bool,
     /// What to call it here (default: the target's host).
     #[arg(long)]
     pub name: Option<String>,
     /// The hc session on that machine (default: its default).
     #[arg(long)]
-    #[cfg_attr(feature = "nearshell", arg(hide = true))] // one remote core per machine
     pub session: Option<String>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct MachineParams {
-    /// The machine's name, or its id (which stays when it is renamed).
+    /// The machine's name.
     pub machine: String,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct MachineRenameParams {
-    /// The machine's name now, or its id.
+    /// The machine's name now.
     pub machine: String,
     /// Its new name. Addresses with the old one stop working.
     pub new_name: String,

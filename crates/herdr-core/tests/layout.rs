@@ -56,7 +56,7 @@ impl Core {
         Core(remote::World::new(std::path::Path::new(remote::NHC)))
     }
     fn socket(&self) -> PathBuf {
-        self.0.hub.join("run/c.sock")
+        self.0.socket()
     }
     fn cli(&self, args: &[&str]) -> Value {
         remote::value(self.0.cli(args))
@@ -66,12 +66,7 @@ impl Core {
         remote::eventually("the core back", || herdr_core::platform::connect(&self.socket()).ok());
     }
     fn command(&self) -> std::process::Command {
-        let mut c = std::process::Command::new(&self.0.hub_bin);
-        c.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("NEARSHELL_HC_TEST_ROOT", &self.0.hub)
-            .env("NEARSHELL_TEST_SESSION_ID", &self.0.hub_guardian.nonce);
-        c
+        self.0.command(&self.0.bin)
     }
 }
 

@@ -636,26 +636,6 @@
       },
       "Machine": {
         "properties": {
-          "build": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BuildInfo"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Its build identity when last connected (null: none sent, or an old record)."
-          },
-          "features": {
-            "default": [],
-            "description": "What its core said it can do when last connected (its hello's `features`).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -736,26 +716,6 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
-          "build": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BuildInfo"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Its build identity when last connected (null: none sent, or an old record)."
-          },
-          "features": {
-            "default": [],
-            "description": "What its core said it can do when last connected (its hello's `features`).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -801,12 +761,8 @@
             ]
           },
           "state": {
-            "description": "connecting, connected, needs_login, host_key_unknown, host_key_changed,\nneeds_update, different_core or unreachable; on Nearshell builds also\nmachine_newer, build_conflict and incompatible.",
+            "description": "connecting, connected, needs_login or unreachable.",
             "type": "string"
-          },
-          "synced": {
-            "description": "Its terminals here are exactly the ones there now: connected, and every\nchange from the last snapshot taken over this line delivered.",
-            "type": "boolean"
           },
           "target": {
             "description": "How it is reached: an ssh target, or (`via`) a command.",
@@ -839,8 +795,7 @@
           "id",
           "host",
           "version",
-          "state",
-          "synced"
+          "state"
         ],
         "type": "object"
       },
@@ -1403,16 +1358,6 @@
             "minimum": 0,
             "type": [
               "integer",
-              "null"
-            ]
-          },
-          "machines": {
-            "description": "Unfiltered subscriptions (no terminal, parent, label or document\nselection): every machine this core added and its line, kept current by\n`machine` events. Absent for the others, which hear no machine events.",
-            "items": {
-              "$ref": "#/components/schemas/MachineView"
-            },
-            "type": [
-              "array",
               "null"
             ]
           },
@@ -2950,12 +2895,12 @@
           }
         },
         {
-          "description": "Ordered MARK frames (hello feature paint-marks), relayed for `machine/t7` when the core there lists it too.",
+          "description": "Ordered MARK frames (hello feature paint-marks), local terminals only.",
           "name": "marks",
           "required": false,
           "schema": {
             "default": false,
-            "description": "Ordered MARK frames (hello feature paint-marks), relayed for `machine/t7` when the core there lists it too.",
+            "description": "Ordered MARK frames (hello feature paint-marks), local terminals only.",
             "type": "boolean"
           }
         },
@@ -4445,7 +4390,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
+      "description": "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
       "errors": [
         {
           "code": -32000,
@@ -4564,27 +4509,6 @@
         {
           "code": -32000,
           "data": {
-            "kind": "needs_login"
-          },
-          "message": "needs_login"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "host_key_unknown"
-          },
-          "message": "host_key_unknown"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "host_key_changed"
-          },
-          "message": "host_key_changed"
-        },
-        {
-          "code": -32000,
-          "data": {
             "kind": "hc_missing"
           },
           "message": "hc_missing"
@@ -4595,34 +4519,6 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "needs_update"
-          },
-          "message": "needs_update"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "machine_newer"
-          },
-          "message": "machine_newer"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "build_conflict"
-          },
-          "message": "build_conflict"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "kind": "unsupported_platform"
-          },
-          "message": "unsupported_platform"
         }
       ],
       "name": "machine.add",
@@ -4653,11 +4549,11 @@
           }
         },
         {
-          "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.\nNeeded unless --via; a person in a terminal is asked for it.",
+          "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.",
           "name": "target",
           "required": false,
           "schema": {
-            "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.\nNeeded unless --via; a person in a terminal is asked for it.",
+            "description": "How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.",
             "type": [
               "string",
               "null"
@@ -4722,11 +4618,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "The machine's name, or its id (which stays when it is renamed).",
+          "description": "The machine's name.",
           "name": "machine",
           "required": true,
           "schema": {
-            "description": "The machine's name, or its id (which stays when it is renamed).",
+            "description": "The machine's name.",
             "type": "string"
           }
         }
@@ -4767,11 +4663,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "The machine's name now, or its id.",
+          "description": "The machine's name now.",
           "name": "machine",
           "required": true,
           "schema": {
-            "description": "The machine's name now, or its id.",
+            "description": "The machine's name now.",
             "type": "string"
           }
         },
@@ -4807,11 +4703,11 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "The machine's name, or its id (which stays when it is renamed).",
+          "description": "The machine's name.",
           "name": "machine",
           "required": true,
           "schema": {
-            "description": "The machine's name, or its id (which stays when it is renamed).",
+            "description": "The machine's name.",
             "type": "string"
           }
         }

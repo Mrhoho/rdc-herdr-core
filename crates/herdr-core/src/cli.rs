@@ -173,14 +173,14 @@ enum Cmd {
         #[arg(long, requires = "device", hide = true)]
         watch: bool,
     },
-    /// Puts this copy of the remote core in place: a hub's install line runs
-    /// it on the copy it sent (`--from`, under `<root>/bin`).
+    /// Puts this copy of the remote core in place: the installer runs it on
+    /// the copy it wrote (`--from`, under `<root>/bin`).
     #[cfg(all(feature = "nearshell", not(feature = "managed")))]
     #[command(hide = true)]
     Install {
         #[arg(long)]
         from: std::path::PathBuf,
-        /// The build the hub sent, as its install line encodes it.
+        /// The build the installer wrote, as hex of its build-info JSON.
         #[arg(long)]
         expect: String,
     },
@@ -283,13 +283,6 @@ pub fn main() -> i32 {
         cmd => (cmd, cli.json),
     };
     let json = asked || piped;
-    #[cfg(not(feature = "nearshell"))]
-    if let Some(e) = machine::target_missing(&cmd, json, &args) {
-        match e.use_stderr() && json {
-            true => return fail(&RpcError::new("usage", usage_message(&e), format!("see `{CLI_NAME} --help`")), true),
-            false => e.exit(),
-        }
-    }
     // Another machine's core, by -m or by what the command names.
     #[cfg(all(unix, feature = "nearshell"))]
     let cmd = {
@@ -301,8 +294,6 @@ pub fn main() -> i32 {
         }
         cmd
     };
-    #[cfg(not(feature = "nearshell"))]
-    let hold = matches!(&cmd, Some(Cmd::Machine { action }) if action.holds());
     let code = match run(cmd, json, asked) {
         Ok(Some(out)) => {
             print(&out, json);
@@ -313,10 +304,6 @@ pub fn main() -> i32 {
     };
     #[cfg(all(unix, feature = "nearshell"))]
     crate::machine_link::finish();
-    #[cfg(not(feature = "nearshell"))]
-    if hold {
-        machine::hold();
-    }
     code
 }
 
@@ -526,7 +513,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     if matches!(cmd, Some(Cmd::Connect { session: Some(_), .. })) {
         return Err(crate::paths::address_override());
     }
-    // A remote core is replaced only by a hub's install (its lock and checks).
+    // A remote core is replaced only by its own install (its lock and checks).
     #[cfg(all(feature = "nearshell", not(feature = "managed")))]
     if matches!(cmd, Some(Cmd::Update { .. })) {
         crate::branding::upstream_distribution()?;
@@ -875,7 +862,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Update { from: Some(from), force, .. } => update(&paths, &from, force)?,
         #[cfg(not(feature = "nearshell"))]
-        Cmd::Machine { action } => machine(&paths, action, json, call)?,
+        Cmd::Machine { action } => machine(&paths, action, call)?,
         #[cfg(feature = "nearshell")]
         Cmd::Machine { .. } => return crate::api::no_machines().map(|()| None),
         #[cfg(feature = "nearshell")]
@@ -944,7 +931,7 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
         println!("{}", raw(snapshot));
     } else {
         let snapshot = shown(snapshot);
-        println!("{}", table(&json!({"terminals": snapshot["terminals"], "machines": snapshot["machines"]})));
+        println!("{}", table(&json!({"terminals": snapshot["terminals"]})));
     }
     for line in std::io::BufReader::new(&stream).lines() {
         let Ok(line) = line else { break };
@@ -963,17 +950,12 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
                 let machine = p["machine"].as_str().map(|m| format!("{m}/")).unwrap_or_default();
                 println!("{machine}{name}  doc  version {}", p["data"]["version"]);
             }
-            Some("event") if p["type"] == "machine" => {
-                let state = if p["data"]["removed"] == true { "removed".into() } else { line_state(&p["data"]) };
-                println!("{:<6} {:<10} {state}", p["data"]["name"].as_str().unwrap_or("?"), "machine");
-            }
             Some("event") => println!(
                 "{:<6} {:<10} {}",
                 p["terminal"].as_str().unwrap_or("?"),
                 p["type"].as_str().unwrap_or("?"),
                 p["data"]
             ),
-            Some("missed") if p["documents"] == true => println!("[documents may have changed: read them again]"),
             Some("missed") => {
                 println!("[missed some events; {} terminals now]", p["terminals"].as_array().map_or(0, Vec::len))
             }

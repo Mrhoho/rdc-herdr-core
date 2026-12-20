@@ -255,8 +255,7 @@ pub fn finish() {
     }
 }
 
-/// Keys whose strings are terminal addresses, at any depth (as a hub keeps
-/// them for a machine's terminals).
+/// Keys whose strings are terminal addresses, at any depth.
 const ADDRESS_KEYS: [&str; 5] = ["address", "parent", "terminal", "from", "removed"];
 
 fn map_addresses(v: &mut Value, map: &dyn Fn(&str) -> Option<String>) {

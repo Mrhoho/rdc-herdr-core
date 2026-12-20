@@ -1,6 +1,6 @@
 # Nearshell 构建与 CLI 契约
 
-状态：A1–A5 已实现；Linux 远端构建（寻址、生命周期、程序环境、`build-remote.py`）已实现；拨号与版本校验已实现；远端安装与更新（`remote_payloads`、`machine add --install`、`machine update`）已实现，由 Linux 测试与 macOS 脚本化对端验证，并由[端到端脚本](nearshell-remote-e2e.md)在 Debian 12 容器里经真实 OpenSSH 与 `systemd --user` 验证（对端 aarch64 原生、x86_64 仿真；hub 为 Linux 远端产品构建与本机 managed-test 构建），尚未在真实 x86_64 主机与 App 持有的产品 managed hub 上验证。发行前须通过锁定源码构建与组 A 契约矩阵。日期：2026-11-26。
+状态：A1–A5 已实现；Linux 远端构建（寻址、生命周期、程序环境、`build-remote.py`、`nhc install`）已实现，由 Linux 测试验证；core 经 ssh 管理别的机器（hub：拨号、安装、镜像与中继）已于 2026-12-20 删除，机器由 Nearshell 的主机节点服务管理、各端直连每台机器的 core。发行前须通过锁定源码构建与组 A 契约矩阵。日期：2026-12-20。
 
 目标：保持默认构建的上游命令与寻址行为，提供独立的 Nearshell 分发身份和私有路径。连接生命周期修复及附加的 build 字段适用于所有构建。
 
@@ -38,7 +38,7 @@ HC_SESSION、HC_SOCKET 只要存在（包括空值）就返回 `managed_address_
 
 ## 命名与隔离
 
-Nearshell CLI 的版本前缀、help、skill、固定提示与内置模板说明使用 `nhc`。用户模板、程序输出、协议标签与数据键保持原值。远端拨号只用[绝对路径](#机器拨号与版本校验)，不回退 `hc` 或 `herdr-core`；上游下载器及向上游安装目录复制二进制的功能返回 `managed_distribution`，防止写入用户自装副本；`update` 不带 `--from` 在任何动作之前就返回它（上游会先重启较旧的 core）。远端构建的 `update`（带不带 `--from` 都一样）同样在任何动作之前返回 `managed_distribution`：远端 core 只经 hub 的[安装](#机器安装与更新)替换。managed 的 launchd 生命周期及程序环境契约见下文。
+Nearshell CLI 的版本前缀、help、skill、固定提示与内置模板说明使用 `nhc`。用户模板、程序输出、协议标签与数据键保持原值。上游下载器及向上游安装目录复制二进制的功能返回 `managed_distribution`，防止写入用户自装副本；`update` 不带 `--from` 在任何动作之前就返回它（上游会先重启较旧的 core）。远端构建的 `update`（带不带 `--from` 都一样）同样在任何动作之前返回 `managed_distribution`：远端 core 只经它自己的[安装](#远端-core-的安装nhc-install)替换。managed 的 launchd 生命周期及程序环境契约见下文。
 
 所有 Nearshell 构建使用自己的名字：systemd 单元 `nearshell-<serve|hold>-<随机>` 与关机守护单元 `nearshell-shutdown-<hash>.service`，“没有 systemd 用户管理器”的提示以 `nhc:` 开头，替换二进制的临时文件为 `.nhc.new.<pid>`，远端“未安装”标记为 `the Nearshell remote core is not installed here`，`hc_missing` 的提示指向在 Nearshell 里添加机器。默认构建保持 `hc-…`、`.herdr-core.new.*` 与上游文案。
 
@@ -48,11 +48,11 @@ Nearshell CLI 的版本前缀、help、skill、固定提示与内置模板说明
 
 连接关闭在 Core 状态锁下撤销 admission 并回收 viewer/订阅；迟到的 attach/subscribe 返回 `connection_closed`，不能重新登记。已受理的其他 RPC 保留原有完成语义，死连接上的迟到回复被丢弃。headless 尺寸恢复及队列回收由确定性测试覆盖。
 
-默认验证：`cargo test --locked`、`just check`、`just docs-check`。额外验证 managed 代码：`cargo test --locked -p herdr-core --features managed-test --lib --test managed`。`tests/managed_machines.rs` 也属于 managed 套件（`check-managed.sh` 一并运行）。远端构建在 Linux 上用 `just remote-check`（`scripts/check-remote.sh`）：clippy、lib 单元测试、`tests/remote_build.rs` 与 `tests/remote_machines.rs`。上游集成套件刻意使用 HC_SESSION，不适用于 Nearshell feature；单独运行默认套件及上述两个套件。
+默认验证：`cargo test --locked`、`just check`、`just docs-check`。额外验证 managed 代码：`cargo test --locked -p herdr-core --features managed-test --lib --test managed`。远端构建在 Linux 上用 `just remote-check`（`scripts/check-remote.sh`）：clippy、lib 单元测试、`tests/remote_build.rs`、`tests/remote_install.rs`、`tests/agents.rs` 与 `tests/notify.rs`。上游集成套件刻意使用 HC_SESSION，不适用于 Nearshell feature；单独运行默认套件及上述套件。
 
 ## 远端构建（Linux）
 
-`cargo build --locked --features nearshell --bin nhc`（不开 `managed`），只构建 `nhc`。它是被 Mac hub 经 SSH 接入的远端 core：身份隔离同 managed，生命周期与程序环境沿用上游。hub 如何拨到它、如何校验它见[机器：拨号与版本校验](#机器拨号与版本校验)；远端安装由后续步骤实现。
+`cargo build --locked --features nearshell --bin nhc`（不开 `managed`），只构建 `nhc`。它是一台机器自己的 core，由那台机器上的主机节点服务（`nearshell-node`）安装、启动并接入：身份隔离同 managed，生命周期与程序环境沿用上游。安装见[远端 core 的安装](#远端-core-的安装nhc-install)。
 
 ### 地址
 
@@ -88,156 +88,40 @@ run、keep（替换 shell）与 exec 走上游的 `child_env` 与 exec 环境，
 python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <patchset> --release-seq <n> --config dev --bundle-id <bundle-id> --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl --output <新目录>
 ```
 
-`build-remote.py --test`（只能与 `build-remote.py --config dev` 同用）得到 nearshell-test 载荷：config 带 `:scratch-test` 后缀，只有 managed-test hub 接受，对端要有 `NEARSHELL_HC_TEST_ROOT`（如 sshd 的 `SetEnv`），不能分发。产出每个目标的 `<输出>/nhc-<target>` 与一个 `manifest.json`。输出目录就是 hub 的 [`remote_payloads`](#载荷目录)，格式见该节；manifest 另记源码 commit、子模块、驱动脚本 hash、工具链与 profile。macOS 上交叉编译、Linux 上原生构建用同一条命令：release profile（strip），rustc 自带的 `rust-lld` 链接，sha1 GNU build id，Cargo home 重映射为 `/nearshell/cargo`；工作区路径本来就是相对路径，因此同一 commit 在同一种主机上换源码目录构建，字节相同。macOS 交叉产物与 Linux 原生产物不保证逐字节相同（两边 `rust-lld` 写入的版本注释与字符串段顺序不同），所以制品只按各自 manifest 的 `sha256` 认定，不跨主机比对。能在本机运行的目标（同架构 Linux）由脚本执行 `build-info --json` 核对；交叉产物的 `build` 按构建参数写入，`executed:false`，真实身份由安装时的候选二进制报告。CI 的 `nearshell.yml` 在 Linux runner 上用 CI 身份原生构建两个目标，打包前核对 manifest 只有本目标一项、`executed:true` 且 `sha256` 与产物一致；`remote` 任务运行 `scripts/check-remote.sh`。
+`build-remote.py --test`（只能与 `build-remote.py --config dev` 同用）得到 nearshell-test 载荷：config 带 `:scratch-test` 后缀，运行时要有 `NEARSHELL_HC_TEST_ROOT`，不能分发。产出每个目标的 `<输出>/nhc-<target>` 与一个 `manifest.json`（`schemaVersion` 2，`entries` 每项为 `target`、`file`、`bytes`、`sha256`、`build`、`executed`）；manifest 另记源码 commit、子模块、驱动脚本 hash、工具链与 profile。macOS 上交叉编译、Linux 上原生构建用同一条命令：release profile（strip），rustc 自带的 `rust-lld` 链接，sha1 GNU build id，Cargo home 重映射为 `/nearshell/cargo`；工作区路径本来就是相对路径，因此同一 commit 在同一种主机上换源码目录构建，字节相同。macOS 交叉产物与 Linux 原生产物不保证逐字节相同（两边 `rust-lld` 写入的版本注释与字符串段顺序不同），所以制品只按各自 manifest 的 `sha256` 认定，不跨主机比对。能在本机运行的目标（同架构 Linux）由脚本执行 `build-info --json` 核对；交叉产物的 `build` 按构建参数写入，`executed:false`，真实身份由安装时的候选二进制报告。CI 的 `nearshell.yml` 在 Linux runner 上用 CI 身份原生构建两个目标，打包前核对 manifest 只有本目标一项、`executed:true` 且 `sha256` 与产物一致；`remote` 任务运行 `scripts/check-remote.sh`。
 
-## 机器：拨号与版本校验
+## 远端 core 的安装（`nhc install`）
 
-所有 Nearshell 构建（managed 与远端构建）都按本节拨号；默认构建的拨号命令、Windows 探测与安装保持上游。判定逻辑在 `crates/herdr-core/src/machines/nearshell.rs`，拨号与连线仍在 `machines.rs`、`remote.rs`。
+状态：已实现，由 `tests/remote_install.rs`（Linux，`check-remote.sh`）验证。日期：2026-12-20。
 
-### 拨号命令
+机器上的远端 core 由那台机器上的 `nearshell-node service install` 安装与更新：它把新的 `nhc` 写到 `<根>/bin/.nhc.new.<pid>`，再在那里运行隐藏子命令 `nhc --json install --from <临时文件> --expect <hex>`（只在远端构建里存在；`<hex>` 为 `build-info --json` 输出的 hex 编码）。core 自己不再经 ssh 拨号、安装或更新别的机器（见[core 不管理机器](#core-不管理机器)）。实现在 `crates/herdr-core/src/landing.rs`。
 
-拨 Unix 机器时，经 ssh 或 `--via` 在对端执行（`<bundle-id>` 为本构建编译进的 bundle ID）：
+- `--from` 必须是它自己、位于 `<根>/bin/` 且名字以 `.nhc.new.` 开头；自身身份必须等于期望身份参数给出的身份。
+- 在 `<根>/install.lock` 上取排他 flock（并发安装排队）；删除 pid 已不存在且超过 60 秒未修改的 `.nhc.new.<pid>`。
+- 已装的 `<根>/bin/nhc`（以 `build-info --json` 读取，缺失或无法运行视为未装）与正在运行的 core 各自按下表比较，不支持 `--force`；替换时原子 rename 到 `<根>/bin/nhc`；正在运行的 core 若不是这个身份，经 `server.restart`（终端留在 holder 里）重启到 `<根>/bin/nhc`，再以 `server status` 核对身份。
+- 输出 `{build, was, replaced, restarted}`；`nearshell-node` 读 `replaced`，失败时显示错误的 `kind`、`message` 与 `hint`。
+- 远端构建的上游 `update`（含 `--from`）返回 `managed_distribution`。
 
-```sh
-sh -c 'p="$HOME/.local/share/nearshell/<bundle-id>/bin/nhc"; [ -x "$p" ] || { echo "the Nearshell remote core is not installed here" >&2; exit 127; }; unset HC_SESSION HC_SOCKET; exec "$p" connect'
-```
-
-- 不查 PATH。未安装时打印“未安装”标记并以 127 退出，hub 返回 `hc_missing`。这个标记与 Windows 探测共用同一常量：看到它就不再按 Windows 重拨，未安装只拨一次。
-- 先 `unset HC_SESSION HC_SOCKET`，用户在登录配置里为自己的 `hc` 导出的会话变量不会让 `nhc connect` 拒绝运行。
-- `--via` 保持上游语义：这一行作为用户命令的最后一个参数传到对端展开。
-- Nearshell 构建不接受机器的 session：`nhc machine add --session` 返回 `usage`（该选项在 `nhc` 的 help 中隐藏），`machine.add` 带 `session` 返回 `invalid_params`；旧记录里的 `session` 拨号时不使用。
-- 第一次拨号失败且没有出现标记时，照上游再按 Windows 探测一次，Nearshell 的探测行是 `cmd /d /c "echo nearshell-windows-%OS% 1>&2 & exit /b 127"`，只有 cmd 会把 `%OS%` 展开成 `Windows_NT`。确认是 Windows 时返回 `unsupported_platform`，不进入上游的 Windows 安装分支。
-
-### 版本校验
-
-拨号拿到对端 `hello` 后，hub 用运行中的 core 编译进去的身份（`build_info()`）与对端 `hello.build` 比较，不看 semver。`machine.add` 与后台连线走同一条拨号路径，都经过这一步。
-
-预期的远端 config 由 hub 自己的 config 推导：去掉末尾的 `:scratch-test` 与 `:remote`，补上 `:remote`，原来有 `:scratch-test` 再放回最后。因此：
-
-| hub | hub config | 预期的远端 config |
-|---|---|---|
-| managed | `<dev\|release>:<bundle-id>` | `<dev\|release>:<bundle-id>:remote` |
-| managed-test | `…:<bundle-id>:scratch-test` | `…:<bundle-id>:remote:scratch-test` |
-| 远端构建当 hub | `…:<bundle-id>:remote` | 自身 |
-| 远端测试构建当 hub | `…:<bundle-id>:remote:scratch-test` | 自身 |
-
-| 对端 `hello.build` | 结果（错误码与机器状态） |
-|---|---|
-| config 为预期值，`releaseSeq`、`commit`、`patchset` 都相同 | 可用 |
-| config 为预期值，`releaseSeq` 更小 | `needs_update` |
-| config 为预期值，`releaseSeq` 更大 | `machine_newer` |
-| config 为预期值，`releaseSeq` 相同但 `commit` 或 `patchset` 不同 | `build_conflict` |
-| config 不是预期值（不论序号） | `build_conflict` |
-| 没有 `build` 或无法解析（上游 hc 被放在这个路径，或不带身份的旧构建） | `build_conflict` |
-| `hello` 返回 `unsupported_generation` | `incompatible` |
-
-`incompatible` 只表示协议代际不符。`machine.add` 被拒时直接返回上表的错误码，机器不登记。
-
-### 机器状态
-
-`machine.list`、`ls` 的 `state` 在上游各状态（含 host key 与 `different_core`，见 schema/README.md）之外，Nearshell 构建还会出现 `machine_newer`、`build_conflict`、`incompatible`；`needs_update` 在 Nearshell 构建里表示对端序号更小。处于这四个状态的机器带 `since_ms` 与 `why`（拒绝原因，含两边的序号或身份），不按退避重拨：只有 `machine.connect`（`nhc machine login` 也会调用它）或 hub core 启动时会再拨一次。路由到这台机器的调用在 `needs_update` 时返回 `needs_update`，其余三个状态返回 `unavailable`。默认构建里协议代际不符仍记为 `needs_update` 并按退避重拨。
-
-机器记录新增 `build`：最近一次连上时对端的构建身份，与 `version` 一起在每次连上时刷新；没有这个字段的旧记录照常读取（为 null）。`machine ls --json` 带出它；`nhc machine ls` 的人读输出在版本后显示 `build <releaseSeq> <commit 前 12 位> <patchset>`，没有记录时显示 `build unknown`。
-
-### CLI
-
-Nearshell 构建的 `nhc machine add` 只在 `hc_missing` 和 `needs_update` 时进入[安装](#机器安装与更新)（上游是 `hc_missing` 与 `incompatible`），且要带 `--install`。`machine_newer`、`build_conflict`、`incompatible`、`unsupported_platform` 不进入安装，直接输出错误与提示：
-
-| 错误码 | 提示（hint） |
-|---|---|
-| `needs_update` | `update its remote core: <添加命令> --install`（路由调用为 `nhc machine update <name>`） |
-| `machine_newer` | `update Nearshell on this Mac` |
-| `build_conflict` | ``not handled automatically: compare `nhc build-info` here with `~/.local/share/nearshell/<bundle-id>/bin/nhc build-info` there`` |
-| `incompatible` | `not handled automatically: make this Mac's Nearshell and the remote core there the same release` |
-| `unsupported_platform` | `add a Linux machine` |
-
-### 测试
-
-- 单元：拨号命令字符串、预期远端 config 的推导与幂等、判定函数各分支（含 config 不符与缺少 `build`）、旧记录读取、`machine ls` 的人读输出。
-- macOS（`tests/managed_machines.rs`）：managed hub 经 `--via` 与脚本化的对端，在本机存在的 sh、bash、zsh、dash、ksh、csh、tcsh 作登录 shell 时，未安装得到 `hc_missing`，对端被以 `connect` 参数、无 `HC_SESSION`/`HC_SOCKET` 执行；对端身份更新、同序号不同 commit、managed config、缺少 `build`、协议代际不符各得到对应错误码；CLI 只在未安装时进入安装（未配置载荷时得到 `remote_payloads_unset`）。
-- Linux（`tests/remote_machines.rs`）：远端测试构建作 hub，经假 ssh（对端登录环境导出 `HC_SESSION`/`HC_SOCKET`）与 `--via` 连上同一构建；未安装只拨一次；Windows 探测返回 `unsupported_platform`；对端换成无身份或另一代际后机器停在对应状态、不自动重拨、`machine.connect` 才重拨。`check-remote.sh` 另外冻结四个身份不同的测试构建（同一 target 目录，每个只重编 herdr-core），被忽略的矩阵测试用它们覆盖 `needs_update`、`machine_newer`、两种 `build_conflict` 及各自的不重拨与恢复。
-
-## 机器：安装与更新
-
-Nearshell 构建（managed 与远端构建当 hub）用自己的载荷目录给 Linux 机器装远端 core：不下载、不复制 hub 自己的二进制、不写 `~/.local/bin`、不建 `hc` 链接。默认构建的 `--install` 与 `machine update` 保持上游。hub 侧判定在 `crates/herdr-core/src/machines/payload.rs`，IO 在 `machines/deliver.rs`；对端落位在 `crates/herdr-core/src/landing.rs`。
-
-### 载荷目录
-
-hub 的 config 写 `remote_payloads = "<绝对路径>"`（只有 Nearshell 构建读这个键，默认构建忽略）。目录里是 `build-remote.py` 的输出：
-
-```json
-{"schemaVersion": 2,
- "entries": [{"target": "aarch64-unknown-linux-musl", "file": "nhc-aarch64-unknown-linux-musl",
-              "bytes": 0, "sha256": "<64 位小写 hex>", "build": {"commit": "…", "patchset": "…", "releaseSeq": 0, "config": "…"},
-              "executed": false}],
- "source": {}, "buildDriverSha256": {}, "toolchain": {}, "profile": {}}
-```
-
-hub 只读 `schemaVersion`、`entries` 的 `target`、`file`、`bytes`、`sha256`、`build`，其余字段忽略。每个目标至多一项；`file` 必须是 manifest 旁边的普通文件名（不含 `/`、`\`、控制字符，不以 `.` 开头）。
-
-### 安装与更新的步骤
-
-`nhc machine add <target> --install`（未安装或 `needs_update`）与 `nhc machine update <name>` 走同一条路径：
-
-1. hub 侧检查，任何一项失败都不向对端发送字节：正在运行的 hub core 的 `server.status.build` 必须等于这个 CLI 的 `build_info()`；`remote_payloads` 已配置且为绝对路径；manifest 可读且格式正确。
-2. 在对端执行 `uname -sm`，只接受 Linux 且 `uname -m` 为 `x86_64`、`amd64`（→ `x86_64-unknown-linux-musl`）或 `aarch64`、`arm64`（→ `aarch64-unknown-linux-musl`）；Windows 照拨号返回 `unsupported_platform`，其他系统或架构也返回 `unsupported_platform`。
-3. 取该目标的项：`build` 必须等于本 CLI 身份的预期远端版本（`config` 为[预期的远端 config](#版本校验)，其余字段相同）；文件字节数与 sha256 必须与 manifest 一致。
-4. 经 ssh 或 `--via` 的 stdin 发送文件，对端执行（`N` 为字节数，`<hex>` 为 manifest 中 `build` 的 JSON 的 hex 编码）：
-
-```sh
-sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<bundle-id>/bin"; mkdir -p "$d" || exit 2; t="$d/.nhc.new.$$"; c() { rm -f "$t"; }; trap c EXIT; trap "exit 1" HUP INT TERM; head -c N > "$t"; [ $(($(wc -c < "$t"))) -eq N ] || { echo "the copy arrived incomplete" >&2; exit 3; }; echo copy arrived; chmod 700 "$t" && "$t" --json install --from "$t" --expect <hex>'
-```
-
-   这一行不含单引号与反斜杠，在 sh、bash、zsh、dash、ksh、csh、tcsh 作登录 shell 时都按同一语义执行；字节数不足以 3 退出，任何结果下临时文件都被删除；整份到齐后先打印一行 `copy arrived`（终端里的进度据此进入“启动”一步），结果仍在最后一行。每条对端命令的 ssh 带 `ServerAliveInterval=15`、`ServerAliveCountMax=4`，并有总时限：无输入的命令 60 秒，发送副本 120 秒加字节数按 16 kB/s 计的时间；超时得到 `install_timeout`。ssh 在 CLI 自己的进程组里，超时或 CLI 收到 INT/HUP/TERM 时整组先 TERM、2 秒后 KILL，CLI 随后按收到的信号退出。
-5. 对端的隐藏子命令 `nhc install --from <临时文件> --expect <hex>`（只在远端构建里存在）：`--from` 必须是它自己、位于 `<根>/bin/` 且名字以 `.nhc.new.` 开头；自身身份必须等于 `nhc install … --expect <hex>` 给出的身份；在 `<根>/install.lock` 上取排他 flock（并发安装排队）；删除 pid 已不存在且超过 60 秒未修改的 `.nhc.new.<pid>`；按下表决定是否替换；替换时原子 rename 到 `<根>/bin/nhc`；正在运行的 core 若不是这个身份，经 `server.restart`（终端留在 holder 里）重启到 `<根>/bin/nhc`，再以 `server status` 核对身份。输出 `{build, was, replaced, restarted}`。
-6. hub 核对输出的 `build` 等于 manifest 项的 `build`，然后重拨：`add` 登记的机器必须报告这个 `build`；`update` 每 200 ms 调一次 `machine.connect`，30 秒内必须成为 `connected` 且 `build` 为新身份。
-
-对端已装的 `<根>/bin/nhc`（以 `build-info --json` 读取，缺失或无法运行视为未装）与正在运行的 core 各自按拨号的判定比较，不支持 `--force`：
-
-| 对端已装或正在运行 | 结果 |
+| 已装或正在运行 | 结果 |
 |---|---|
 | 没有，或无法运行 | 安装 |
-| 预期 config，`releaseSeq` 更小 | 替换（更新） |
+| 同 config，`releaseSeq` 更小 | 替换（更新） |
 | 与本副本相同 | 不替换；运行中的 core 不是这个身份时仍重启到它 |
-| 预期 config，`releaseSeq` 更大 | `machine_newer` |
+| 同 config，`releaseSeq` 更大 | `machine_newer` |
 | 同序号不同 `commit`/`patchset`，或 config 不同 | `build_conflict` |
-
-`nhc machine update <name>` 对状态为 `machine_newer`、`build_conflict`、`incompatible` 的机器在发送前就返回同名错误码，消息为 `<name>: <why>`，提示同拨号。人读输出：`<target>: installed its remote core (release M)`（`add` 写在 stderr）、`<name>: updated its remote core from release N to M`、`<name>: its remote core is already current (release M)`；重启过 core 时附 `; its terminals kept running`。`--json` 输出 `{build, was, replaced, restarted, machine, state}`。终端里（stdin、stdout、stderr 都是终端且未加 `--json`）`add`、`login`、`update` 逐步显示登录、平台、发送（已发/总量，原地刷新）、启动、等线路，最后一行为 hub 实际到达的状态（`added <name>: installed its remote core (release M); connected`）；未到 `connected` 时以该状态为错误码，消息为 `<做了什么>, but <hub 的状态>`，提示下一步。`--hold` 在结果后等回车，退出码不变；非终端不等待。
-
-登出后保留：远端构建沿用上游的 linger 处理（core 在 systemd 下启动时尝试 `loginctl --no-ask-password enable-linger`，结果出现在 `hello` 与 `server.status` 的 `keeps_running_after_logout`、`logout_linger_user`），不另设机制；`machine add` 与 `machine update` 在对端不能保留时都输出同一条 `sudo loginctl enable-linger -- <user>` 警告。
-
-### 错误码
 
 | 错误码 | 消息 | 提示 |
 |---|---|---|
-| `core_build_mismatch` | `this core runs <描述\|no build identity>, but this nhc is <描述>` | managed：`restart the core onto this build (Nearshell does when it updates), then retry`；远端构建：``restart the core onto this build (`nhc server restart`), then retry`` |
-| `remote_payloads_unset` | `no remote_payloads directory is configured` | `set remote_payloads = "<directory>" in <config>` |
-| `remote_payloads_invalid` | `remote_payloads "<路径>" is not an absolute path`；`<目录>/manifest.json: <原因>`，原因为 `schemaVersion <n>, this build reads 2`、`unknown target "<t>"`、`two entries for <t>`、`file "<f>" is not a plain name beside the manifest`、`sha256 of <f> is not 64 lowercase hex digits` 或 JSON 解析错误 | `fix it in <config>`；`use a payload directory written by scripts/build-remote.py` |
-| `remote_payloads_unreadable` | `<目录>/manifest.json: <IO 错误>` | `check remote_payloads in <config>` |
-| `remote_payload_no_target` | `<目录> has no remote core for <target>` | `add one built for <target> with scripts/build-remote.py` |
-| `remote_payload_build` | `<file> is <描述>, not <描述>`（对端核对自身身份时 `<file>` 为 `this copy`） | `use the remote cores built with this Nearshell` |
-| `remote_payload_mismatch` | `<文件>: missing or unreadable`、`<文件>: <n> bytes, the manifest says <m>`、`<文件>: sha256 <x>, the manifest says <y>` | `the payload directory is damaged: write it again with scripts/build-remote.py` |
-| `unsupported_platform` | `<machine> runs <os> <arch>, which Nearshell does not support yet` | `add a Linux machine` |
-| `install_failed` | `on <machine>: <对端 stderr 最后一行>`（如 `the copy arrived incomplete`），或 `on <machine>: the install ended without a word`、`the remote core gave no install result`；对端：`cannot open install.lock: …`、`cannot lock install.lock: …`、`cannot put it at <路径>: …` | `nothing was changed there`（`uname` 失败）；`retry; the remote core there is replaced only by a whole copy that checked itself`；对端：`retry; nothing is replaced unless the install says so` |
-| `machine_newer` | 对端：`on <machine>: a newer Nearshell remote core is here (release I; this copy: release C)`；`update`：`<name>: <why>` | `update Nearshell on this Mac` |
-| `build_conflict` | 对端：`on <machine>: the remote core here is built as <config>, not <config>` 或 `on <machine>: another build of release N is here (<commit12> <patchset>; this copy: …)`；`update`：`<name>: <why>` | 同拨号 |
-| `incompatible` | `update`：`<name>: <why>` | 同拨号 |
-| `install_unverified` | `on <machine>: the remote core reports <描述>`；对端：`installed, but after its restart the core here runs <描述\|no core>`；hub：`<name> answers as <build> after its install`、`<name> is <state>[: <why>] after its install` | `its payload <file> says <描述>; write the payloads again`；``check `nhc server status` there; an update retries the restart``；``see `nhc machine ls`; `nhc machine update <name>` tries again`` |
-| `install_timeout` | `<machine> did not finish within <n> s: the link is down or too slow` | ``nothing is replaced there unless a whole copy arrived; check that `ssh <machine>` answers, then run it again`` |
+| `remote_payload_build` | `this copy is <描述>, not <描述>` | `pass --expect with this copy's own build-info` |
+| `machine_newer` | `a newer Nearshell remote core is here (release I; this copy: release C)` | `install a core of that release or newer` |
+| `build_conflict` | `the remote core here is built as <config>, not <config>` 或 `another build of release N is here (<commit12> <patchset>; this copy: …)` | `not handled automatically: compare the build-info of both copies` |
+| `install_failed` | `cannot open install.lock: …`、`cannot lock install.lock: …`、`cannot put it at <路径>: …` | `retry; nothing is replaced unless the install says so` |
+| `install_unverified` | `installed, but after its restart the core here runs <描述\|no core>` | ``check `nhc server status` there; an update retries the restart`` |
 | `invalid_params` | `install --from takes this nhc itself, sent to <bin> under a temp name`、`the --expect value is not a build identity` | — |
-| `managed_distribution` | 远端构建的 `update`；上游安装器 `machines::install` | 不变 |
 
-`<描述>` 为 `release <n> (<commit 前 12 位> <patchset>, <config>)`。对端返回的 JSON 错误由 hub 原样转发错误码与提示，消息前加 `on <machine>: `。
+`<描述>` 为 `release <n> (<commit 前 12 位> <patchset>, <config>)`。
 
-### 测试
-
-- 单元：manifest 校验（格式版本、未知或重复目标、文件名、sha256 形状、忽略多余字段）、目标映射、载荷选择与字节核对、安装命令文本（无单引号与反斜杠、`umask 077`、临时名）、对端结果解析、期望身份的编码往返；对端替换判定与陈旧临时文件判定。
-- macOS（`tests/managed_machines.rs`）：managed hub 经 `--via` 与脚本化对端（假 `uname` 报 `Linux aarch64`，载荷是模拟落位的脚本）：各种载荷错误在发送前拒绝且对端无文件；本机 `uname` 得到 `unsupported_platform`；安装后对端只有 `nhc`、字节一致、以 `nhc --json install --from <bin>/.nhc.new.<pid> --expect <hex>` 的参数执行；`machine update` 重拨成 `connected`；安装命令在本机存在的各登录 shell 下完整副本落位、缺一字节以 3 退出且不留文件。`tests/managed.rs` 确认上游安装器仍返回 `managed_distribution`，Nearshell 安装在未配置载荷时返回 `remote_payloads_unset`。
-- Linux（`tests/remote_install.rs`，经 `check-remote.sh`）：远端测试构建作 hub，经假 ssh 与 `--via`：载荷错误、`unsupported_platform`、陈旧临时文件清理、空账户安装（模式 0700、不写 `~/.local/bin`）、已是最新、损坏副本被替换且终端保留、短流以 3 退出、`update --from` 被拒；被忽略的矩阵测试用冻结的四个身份覆盖 hub CLI 与运行中 core 不符、旧版到新版更新且终端进程不变、降级与两种 `build_conflict` 拒绝（已装副本与仅运行中的 core 各一）、`update` 对 `build_conflict` 机器拒绝，以及两个并发安装在锁上排队、最终不留下旧版本与临时文件。
-
-## 机器：端到端（真实 ssh 与 systemd）
-
-`scripts/e2e-remote.py`（`just remote-e2e …`）在 Docker 里经真实 OpenSSH 与 `systemd --user` 验证添加、安装、使用、更新、登出与终端里的流程；不进 CI。用法、各轮覆盖与已观察到的行为见 [nearshell-remote-e2e.md](nearshell-remote-e2e.md)。
+测试：单元测试覆盖替换判定、陈旧临时文件判定与期望身份参数的解析；`tests/remote_install.rs` 覆盖空根目录安装与陈旧临时文件清理、已是最新、损坏副本被替换且终端保留、期望身份不符与临时名之外的 `--from` 被拒、`update --from` 被拒；被忽略的矩阵测试用 `check-remote.sh` 冻结的四个身份覆盖旧版到新版更新且终端进程不变、降级与两种 `build_conflict` 拒绝（已装副本与仅运行中的 core 各一），以及两个并发安装在锁上排队、最终不留下旧版本与临时文件。
 
 ## 布局、连接身份与归属
 
@@ -276,13 +160,7 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 - 每个 Space 默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建 Space 时归它；本机用户的连接接管则归还本机。归属只在内存里，core 重启后全部归本机。归属变化时布局版本加一并发 `layout` 事件。
 - 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
 - 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了 Space）立即生效，无需重新 attach。不在任何 Space 的终端谁都可以输入。
-- 机器上的终端由 hub 检查。机器那边的 core 不知道归属，由最近活跃的观看者决定尺寸，所以：
-  - 非归属方的流不向那边发任何尺寸。它以终端当前尺寸、`resumed` 加入；它自己的尺寸与显示参数（FACTS，按字段合并）留在 hub。
-  - 归属变到它时（接管、到期、释放、布局变化，或它下一帧时发现），hub 先发显示参数，再发它自己的尺寸，让它在那边成为决定尺寸的观看者。
-  - 可以决定尺寸的流（非 observe、归属方）离开某个终端、剩下的都是非归属方时，先把离开者的显示参数与尺寸交给剩下的流，再关闭离开者，所以终端不会换成旧尺寸。observe 流或非归属方离开时不交接。若那台机器上本地也有观看者，hub 看不到，交接仍会发生。
-  - 线路重连时，非归属方的流先恢复，按终端当前尺寸恢复，不重发尺寸。它带回的是它在那边最后显示的参数，所以在归属方的流恢复之前，颜色可能短暂变成它的；hub 没有归属方的流时，会一直保持它的颜色。
-  - 名字在 hub 按机器的规则解析：先地址，再同名的活终端，最后最近的同名终端。有归属时，转发出去的是解析出的地址，机器操作的就是 hub 检查过的那个终端。
-- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；hub 还不知道的名字对声明的连接返回 `unavailable`，attach 同样（observe 除外）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。
+- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。
 - 声明了设备的连接在 `hello` 里带的 core 身份不算另一台 core 接入（不建 peer 线路）。
 
 ### CLI
@@ -628,4 +506,4 @@ comparison test.
 
 managed命令为nhc，不提供旧名或hc别名；NEARSHELL_HC仍是绝对命令入口。App负责在programs.env里前置私有bin并写入NEARSHELL_HC。run/exec/keep均重新读取config，新程序采用新环境，已有PTY进程不受追溯修改。改名时App先验签安装nhc、按计划内restart保留旧PTY，再删除其私有bin旧入口。
 
-Nearshell 机器连接只拨对端远端构建的绝对路径（见[机器：拨号与版本校验](#机器拨号与版本校验)），不依赖对端 PATH，不回退 upstream hc/herdr-core。via 字符串只负责传输，远端命令行仍由 core 生成。默认构建的安装与远端行为保持上游。
+Nearshell 构建的 core 不拨号别的机器（见[core 不管理机器](#core-不管理机器)）；默认构建的安装与远端行为保持上游。

@@ -68,10 +68,6 @@ pub struct State {
     /// Who may type into each Space.
     #[cfg(feature = "nearshell")]
     pub owners: crate::layout::owners::Owners,
-    /// What relayed viewers asked for while their Space was another's, by
-    /// stream: sent there once they may type.
-    #[cfg(feature = "nearshell")]
-    pub relay_held: HashMap<(usize, u32), crate::remote::Held>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
@@ -208,7 +204,7 @@ impl Core {
         std::fs::create_dir_all(paths.state.join("screens"))?;
         // Nearshell: machines are its node service's; a machines.json left here stays unread.
         let machines =
-            if cfg!(feature = "nearshell") { Vec::new() } else { crate::machines::load(&paths.state, &info)? };
+            if cfg!(feature = "nearshell") { Vec::new() } else { read_state(&paths.state.join("machines.json"))? };
         let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let paint_limit = crate::config::load(&paths.config).unwrap_or_default().viewer_pending_bytes();

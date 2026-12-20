@@ -1,7 +1,7 @@
 //! The remote build (nearshell without managed): which HC_* fields its core and
 //! programs may carry, and how a program finds this core's own nhc. The user's
-//! hc may export HC_SESSION in a login profile, a hub forwards a caller's env
-//! unchecked; neither may steer this core or leak into its terminals.
+//! hc may export HC_SESSION in a login profile, and a caller's env may come
+//! along unchecked; neither may steer this core or leak into its terminals.
 //! Decisions only: callers apply them.
 
 use crate::rpc::RpcError;

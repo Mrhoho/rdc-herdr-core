@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     "connection-lifecycle",
     "paint-marks",
     "display-palette",
+    // Kept as a compatibility token: Nearshell's apps require it in the hello.
     "machine-events",
     "history-segments",
     #[cfg(feature = "nearshell")]
@@ -246,11 +247,11 @@ methods! { Ctx<'_>;
         "A framed channel of `notify` notifications: the records' epoch and revision and the activity's count, the latest only, whenever they change.",
         errors ["needs_framed", "connection_closed"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind (`documents: true` when only documents may have changed). Unfiltered subscriptions also get every added machine in snapshots and its changes as `machine` events. Document-only subscriptions receive empty terminal snapshots.",
+        "Snapshot of matching terminals, then every matching fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind. Document-only subscriptions receive empty terminal snapshots.",
         errors ["not_found", "machine_unknown", "connection_closed"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that hc answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "needs_login", "host_key_unknown", "host_key_changed", "hc_missing", "incompatible", "needs_update", "machine_newer", "build_conflict", "unsupported_platform"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "hc_missing", "incompatible"];
     "machine.list" => machine_list, Empty => MachineListResult,
         "The machines this core has added.",
         errors [];
@@ -451,13 +452,9 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             })
         })
         .collect();
-    for (m, ask) in machines.iter().zip(asks) {
+    for ask in asks {
         if let Ok(Some(r)) = ask.await {
-            terminals.extend(crate::remote::own_terminals(
-                core,
-                m,
-                r["terminals"].as_array().cloned().unwrap_or_default(),
-            ));
+            terminals.extend(r["terminals"].as_array().cloned().unwrap_or_default());
             hidden_finished += r["hidden_finished"].as_u64().unwrap_or(0) as usize;
         }
     }
@@ -774,33 +771,20 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         }
         (None, None) => return Err(RpcError::internal("no connection to deliver events on")),
     };
-    let (seq, terminals, machines) = {
+    let (seq, terminals) = {
         let mut st = core.lock();
         if let Sink::Framed { conn, channel } = &sink {
             conn.admit(&st)?;
             conn.with(|out| out.open(*channel));
         }
-        let (terminals, machines) = (core.matching(&st, &filter), core.machines(&st, &filter));
+        let terminals = core.matching(&st, &filter);
         core.subscribe(&mut st, filter, sink);
-        (st.events.seq, terminals, machines)
+        (st.events.seq, terminals)
     };
     if let Some(channel) = channel {
         crate::server::heartbeat(core.core.clone(), core.conn.expect("framed").clone(), channel);
     }
-    Ok(SubscribeResult { seq, terminals, machines, channel })
-}
-
-/// A machine name that is free: valid, not another machine's, not this core's own.
-fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), RpcError> {
-    crate::addr::check_machine_name(name)?;
-    if name == core.info.name || name == core.info.id || st.machines.iter().any(|m| m.name == name || m.id == name) {
-        return Err(RpcError::new(
-            "name_taken",
-            format!("{name:?} is already a machine here"),
-            "pick another with --name",
-        ));
-    }
-    Ok(())
+    Ok(SubscribeResult { seq, terminals, channel })
 }
 
 /// Nearshell's core keeps no machines: its node service does, and `nhc -m`
@@ -816,12 +800,17 @@ pub fn no_machines() -> Result<(), RpcError> {
     }
 }
 
-/// The machine a name or its id names (the id stays when it is renamed).
-fn machine_at(st: &crate::runtime::State, key: &str) -> Result<usize, RpcError> {
-    st.machines
-        .iter()
-        .position(|m| m.name == key || m.id == key)
-        .ok_or_else(|| crate::machines::unknown(&st.machines, key))
+/// A machine name that is free: valid, not another machine's, not this core's own.
+fn free_name(core: &Core, st: &crate::runtime::State, name: &str) -> Result<(), RpcError> {
+    crate::addr::check_name(name)?;
+    if name == core.info.name || name == core.info.id || st.machines.iter().any(|m| m.name == name) {
+        return Err(RpcError::new(
+            "name_taken",
+            format!("{name:?} is already a machine here"),
+            "pick another with --name",
+        ));
+    }
+    Ok(())
 }
 
 async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machines::Machine, RpcError> {
@@ -835,9 +824,6 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     crate::machines::check_target(to)?;
     if let Some(session) = &p.session {
         crate::addr::check_name(session)?;
-        if cfg!(feature = "nearshell") {
-            return Err(RpcError::invalid_params("a Nearshell machine runs one remote core: no session"));
-        }
     }
     let name = |st: &crate::runtime::State| match &p.name {
         Some(name) => free_name(core, st, name).map(|_| name.clone()),
@@ -861,10 +847,8 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         id: text("id"),
         host: text("name"),
         version: hello["version"].as_str().unwrap_or_default().into(),
-        build: serde_json::from_value(hello["build"].clone()).ok(),
         keeps_running_after_logout: hello["keeps_running_after_logout"].as_bool(),
         logout_linger_user: hello["logout_linger_user"].as_str().map(String::from),
-        features: crate::machines::features(&hello),
     };
     if machine.id == core.info.id {
         return Err(RpcError::invalid_params(format!("{} is this core", machine.target))
@@ -905,7 +889,11 @@ async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remot
     no_machines()?;
     let m = {
         let st = core.lock();
-        st.machines[machine_at(&st, &p.machine)?].clone()
+        st.machines
+            .iter()
+            .find(|m| m.name == p.machine)
+            .cloned()
+            .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?
     };
     let connected = matches!(core.lock().lines.get(&m.id), Some(crate::remote::LineState::Connected(_)));
     if !connected {
@@ -918,14 +906,18 @@ async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remot
 async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::machines::Machine, RpcError> {
     no_machines()?;
     let mut st = core.lock();
-    let i = machine_at(&st, &p.machine)?;
-    let (id, old) = (st.machines[i].id.clone(), st.machines[i].name.clone());
-    if p.new_name != old {
+    let i = st
+        .machines
+        .iter()
+        .position(|m| m.name == p.machine)
+        .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    if p.new_name != p.machine {
         free_name(core, &st, &p.new_name)?;
     }
+    let id = st.machines[i].id.clone();
     st.machines[i].name = p.new_name.clone();
-    if p.new_name != old {
-        crate::remote::rename_mirror(core, &mut st, &id, &old, &p.new_name);
+    if p.new_name != p.machine {
+        crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
     }
     crate::machines::save(&core.paths.state, &st.machines);
     Ok(st.machines[i].clone())
@@ -934,7 +926,11 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
 async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, RpcError> {
     no_machines()?;
     let mut st = core.lock();
-    let i = machine_at(&st, &p.machine)?;
+    let i = st
+        .machines
+        .iter()
+        .position(|m| m.name == p.machine)
+        .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
     let gone = st.machines.remove(i);
     crate::remote::forget(core, &mut st, &gone.id);
     crate::machines::save(&core.paths.state, &st.machines);
