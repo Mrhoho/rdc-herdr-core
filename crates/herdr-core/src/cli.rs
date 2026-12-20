@@ -1122,7 +1122,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// pieces of a put between cores, and history read in segments (framed only).
 pub const API_ONLY: &[&str] = &[
     "hello",
-    // Nearshell keeps no machines here: these only say so.
+    // Nearshell keeps no machines here: these only say so (`machine.list` lists none).
     #[cfg(feature = "nearshell")]
     "machine.add",
     #[cfg(feature = "nearshell")]

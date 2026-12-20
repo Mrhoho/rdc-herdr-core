@@ -788,7 +788,8 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
 }
 
 /// Nearshell's core keeps no machines: its node service does, and `nhc -m`
-/// reaches their cores. The machine methods say so in its builds.
+/// reaches their cores. The machine methods say so in its builds, except
+/// `machine.list`, which lists none.
 pub fn no_machines() -> Result<(), RpcError> {
     match cfg!(feature = "nearshell") {
         true => Err(RpcError::new(
@@ -880,7 +881,11 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
-    no_machines()?;
+    // An empty list, not `machines_moved`: 526's `nhc -m` reads it before
+    // every space, tab and pane command, and after creating one.
+    if cfg!(feature = "nearshell") {
+        return Ok(MachineListResult { machines: Vec::new() });
+    }
     let st = core.lock();
     Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
 }

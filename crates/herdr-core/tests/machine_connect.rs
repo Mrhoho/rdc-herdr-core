@@ -234,7 +234,6 @@ fn this_core_keeps_no_machines() {
     value(mac.cmd().args(["--json", "server", "restart"]).output().unwrap());
     let calls = [
         ("machine.add", json!({"target": "rohan"})),
-        ("machine.list", json!({})),
         ("machine.connect", json!({"machine": "rohan"})),
         ("machine.rename", json!({"machine": "rohan", "new_name": "gondor"})),
         ("machine.rm", json!({"machine": "rohan"})),
@@ -245,6 +244,13 @@ fn this_core_keeps_no_machines() {
         assert_eq!(e.kind, "machines_moved", "{method}: {}", e.message);
         assert!(e.hint.contains("nearshell-node --mac machine") && e.hint.contains("nhc -m"), "{}", e.hint);
     }
+    // 526's `nhc -m` names terminals from `machine.list` before every space,
+    // tab and pane command: as it read them, there are none.
+    let stream = herdr_core::platform::connect(&mac.root.join("run/c.sock")).unwrap();
+    let here = herdr_core::client::call(&stream, "server.status", json!({})).unwrap()["core"]["id"].clone();
+    assert!(here.is_string(), "{here}");
+    let listed = herdr_core::client::call(&stream, "machine.list", json!({})).unwrap();
+    assert_eq!(listed, json!({"machines": []}));
     for args in [&["machine", "ls"][..], &["machine", "add", "rohan", "--install", "--hold"], &["machine"]] {
         let (e, code) = error(mac.run(&[&["--json"][..], args].concat()));
         assert_eq!((e["kind"].as_str(), code), (Some("machines_moved"), 1), "{args:?}: {e}");

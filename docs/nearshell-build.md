@@ -171,7 +171,8 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 
 状态：已实现（2026-12-20），由 `tests/machine_connect.rs` 的 `this_core_keeps_no_machines` 验证。Nearshell 的机器由主机节点服务管理（Mac 上为 App 与 `nearshell-node --mac machine`），各端直连每台机器自己的 core；core 不再经 ssh 镜像、中继别的机器（原 hub）。
 
-- `machine.add`、`machine.list`、`machine.connect`、`machine.rename`、`machine.rm` 在 Nearshell 构建（managed 与远端构建）里一律返回 `machines_moved`，提示 `nearshell-node --mac machine` 与 `nhc -m`；方法仍在表里，只为给出这个错误。
+- `machine.add`、`machine.connect`、`machine.rename`、`machine.rm` 在 Nearshell 构建（managed 与远端构建）里一律返回 `machines_moved`，提示 `nearshell-node --mac machine` 与 `nhc -m`；方法仍在表里，只为给出这个错误。
+- `machine.list` 返回空列表 `{"machines": []}`，不报错：526 的 `nhc -m` 在每个 space、tab、pane 命令前（以及创建之后）都读它来显示终端名，报错会让这些命令失败，创建类命令建好后仍以非零退出。
 - `nhc machine`（后面跟什么都一样，命令在 help 中隐藏）不连 core，直接返回同一错误。
 - 启动时不读状态目录里的 `machines.json`（旧文件留着不动，从不拨号），所以没有线路、没有机器终端，`events.subscribe` 的快照里没有机器。`terminal.run`/`exec`/`file`/`doc` 的 `on` 只认本 core（其余为 `machine_unknown`）；`nhc` 的 `--on` 与地址前缀经 `-m`（下节）到那台机器自己的 core。
 - 默认（上游）构建的机器功能不变。
@@ -358,10 +359,7 @@ existing upstream namespace helper. Do not distribute managed-test builds.
 `terminal.attach {marks:true}`. The complete MARK payload, ordering, CREDIT,
 resync and resource contracts are in [the wire specification](../schema/README.md#ordered-paint-marks-fork-extension).
 This applies to both default and managed builds. CLI attach remains unmarked.
-A terminal on an added machine is relayed with its marks when the core there
-advertises `paint-marks` (otherwise `marks_local_only`); the stream stays open
-when the line drops, then reads a `discontinuity` and a `stitch` paint. No
-holder protocol or vendored Ghostty source changes are needed.
+No holder protocol or vendored Ghostty source changes are needed.
 
 The default shared pending limit is 64 MiB (`viewer_pending_bytes` in config,
 server restart to apply). A 4,600-row per-cell RGB history produced more than
