@@ -30,7 +30,7 @@ pub(super) fn piped(max: usize) -> Result<Vec<u8>, RpcError> {
 
 /// The caller's folder for a path here (the core's may be elsewhere).
 fn here_unless_on(at: &mut FileAt) {
-    if at.on.is_none() {
+    if at.on.is_none() && on_this_machine() {
         at.cwd = from_here(at.cwd.take());
     }
 }

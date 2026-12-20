@@ -223,7 +223,7 @@ methods! { Ctx<'_>;
         errors ["invalid_params", "not_found", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.presence" => layout_presence, LayoutPresenceParams => Empty,
-        "The caller's app went to the background (false) or came back (true). Connections start in front.",
+        "The caller's app went to the background (false) or came back (true). Connections start in front; one whose first request after `connection.declare` is the background never was.",
         errors [];
     #[cfg(feature = "nearshell")]
     "layout.release" => layout_release, LayoutReleaseParams => LayoutResult,

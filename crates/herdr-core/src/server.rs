@@ -320,6 +320,8 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         wrote?;
         #[cfg(feature = "nearshell")]
         plain.answered.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "nearshell")]
+        plain.replies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sub = plain.sub.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(sub) = sub {
             return plain_events(&core, sub, read, write).await;

@@ -194,7 +194,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         early.extend(carry);
     }
 
-    let stream = client::connect_or_start(paths)?;
+    let stream = client::connect_interactive(paths)?;
     let lost = |e: std::io::Error| RpcError::new("unavailable", format!("lost the core: {e}"), "");
     let mut reader = BufReader::new(stream.try_clone().map_err(lost)?);
     (&stream)
@@ -227,6 +227,9 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
         }
         early_frames.push((ch, kind, payload));
     };
+    #[cfg(all(unix, feature = "nearshell"))]
+    let address = crate::machine_link::shown_address(terminal);
+    #[cfg(not(all(unix, feature = "nearshell")))]
     let address = terminal.to_string();
     if tty {
         out(b"\x1b[?1004h"); // focus reports: switching back to this window makes it the active viewer
@@ -335,6 +338,11 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     Ok(match ending {
         Some(end) => format!("[{address} finished: {}]", end["reason"].as_str().unwrap_or("ended")),
         None if detached => format!("[detached from {address}]"),
+        #[cfg(all(unix, feature = "nearshell"))]
+        None if crate::machine_link::name().is_some() => {
+            let why = crate::machine_link::ended();
+            format!("[connection lost: {}; it keeps {address} running there: {CLI_NAME} attach {address}]", why.message)
+        }
         None => format!("[lost the core; it keeps {address} running: {CLI_NAME} attach {address}]"),
     })
 }

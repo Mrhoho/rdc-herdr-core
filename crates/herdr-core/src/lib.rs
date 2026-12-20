@@ -23,6 +23,8 @@ mod landing;
 #[cfg(feature = "nearshell")]
 pub mod layout;
 pub mod locale;
+#[cfg(all(unix, feature = "nearshell"))]
+pub mod machine_link;
 pub mod machines;
 pub mod notes;
 #[cfg(feature = "nearshell")]

@@ -32,6 +32,10 @@ pub fn text(source: &str) -> String {
     out.replace("~/.config/herdr-core", CONFIG_DIR)
         .replace("Tests need their own `HC_SESSION` and scratch XDG paths.", TESTS)
         .replace("latest release, at least X, or a build", "use Nearshell to update its bundled core")
+        .replace(
+            "Options: --json (default when piped",
+            "-m <machine>: run it on that machine's core (box/t7 and --on box too).\nOptions: --json (default when piped",
+        )
 }
 
 /// Where this build's config lives, for prose (the root is the account's, not HOME's).

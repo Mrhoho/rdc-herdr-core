@@ -393,3 +393,13 @@ handoffs: the launch agent supplies the clean launch environment. `server restar
 and RPC restart `environment` are rejected, and `restart_environment` is not advertised.
 These restrictions do not apply to upstream/default builds. Launcher and
 App integration details are in `docs/nearshell-build.md` in the source tree.
+
+With `machine_connect` set in the config (Nearshell writes it), `nhc -m box
+<command>` runs the command on machine `box`'s core; `--on box` and an
+address like `box/t7` do the same. Its addresses are box's own: `nhc -m box
+send t7 hi` equals `nhc send box/t7 hi`. One command reaches one machine
+(`cross_machine` otherwise); with `-m` nothing defaults to your terminal, so
+give the address. Human output prefixes box's addresses (`box/t7`); `--json`
+is box's own answer plus `"machine": "box"`. `not_owner` means a device of
+yours does not have that Space there: `nhc -m box space take <space>`, then
+send. `machine_unknown` means no machine has that name.

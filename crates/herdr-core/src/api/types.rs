@@ -537,6 +537,9 @@ pub struct Plain {
     /// A request was answered: too late to declare.
     #[cfg(feature = "nearshell")]
     pub answered: std::sync::atomic::AtomicBool,
+    /// Requests answered so far (a declaration's first word comes second).
+    #[cfg(feature = "nearshell")]
+    pub replies: std::sync::atomic::AtomicU32,
 }
 
 /// The device a connection acts for, as the host node that let it in knows

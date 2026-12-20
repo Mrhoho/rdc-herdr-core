@@ -20,6 +20,8 @@ mod machine;
 #[cfg(feature = "managed")]
 mod managed;
 mod output;
+#[cfg(all(unix, feature = "nearshell"))]
+mod route;
 mod run;
 mod server;
 mod update;
@@ -36,6 +38,12 @@ struct Cli {
     /// JSON output even in a terminal.
     #[arg(long, global = true)]
     json: bool,
+    /// Run the command on another machine's core (`machine_connect` in the
+    /// config reaches it); its addresses are that machine's own.
+    #[cfg(all(unix, feature = "nearshell"))]
+    // Its own id: subcommands have arguments called `machine` (machine update <machine>).
+    #[arg(id = "global_machine", short = 'm', long = "machine", global = true, value_name = "MACHINE")]
+    machine: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -253,6 +261,8 @@ pub fn main() -> i32 {
         Err(e) if !e.use_stderr() || !(piped || args.iter().any(|a| a == "--json")) => e.exit(),
         Err(e) => return fail(&RpcError::new("usage", usage_message(&e), format!("see `{CLI_NAME} --help`")), true),
     };
+    #[cfg(all(unix, feature = "nearshell"))]
+    let machine = cli.machine.clone();
     // A template's trailing flags may include --json: parse them before choosing how to print.
     let (cmd, asked) = match cli.cmd {
         Some(Cmd::Run(p)) => match Paths::from_env().and_then(|paths| flags_after_task(&paths, p)) {
@@ -268,6 +278,17 @@ pub fn main() -> i32 {
             false => e.exit(),
         }
     }
+    // Another machine's core, by -m or by what the command names.
+    #[cfg(all(unix, feature = "nearshell"))]
+    let cmd = {
+        let mut cmd = cmd;
+        if (machine.is_some() || route::names_a_machine(&mut cmd))
+            && let Err(err) = Paths::from_env().and_then(|paths| route::route(machine, &mut cmd, &paths))
+        {
+            return fail(&err, json);
+        }
+        cmd
+    };
     let hold = matches!(&cmd, Some(Cmd::Machine { action }) if action.holds());
     let code = match run(cmd, json, asked) {
         Ok(Some(out)) => {
@@ -275,12 +296,35 @@ pub fn main() -> i32 {
             0
         }
         Ok(None) => 0,
-        Err(err) => fail(&err, json),
+        Err(err) => fail(&elsewhere(err), json),
     };
+    #[cfg(all(unix, feature = "nearshell"))]
+    crate::machine_link::finish();
     if hold {
         machine::hold();
     }
     code
+}
+
+/// Whether this command runs on this machine's core (not on another
+/// machine's, `-m`).
+fn on_this_machine() -> bool {
+    #[cfg(all(unix, feature = "nearshell"))]
+    return crate::machine_link::name().is_none();
+    #[cfg(not(all(unix, feature = "nearshell")))]
+    true
+}
+
+/// An error from another machine's core, with hints that work from here.
+fn elsewhere(err: RpcError) -> RpcError {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if let Some(m) = crate::machine_link::name()
+        && err.kind == "not_owner"
+    {
+        let hint = format!("take its Space over from here first: {CLI_NAME} -m {m} space take <space>");
+        return RpcError { hint, ..err };
+    }
+    err
 }
 
 /// Clap's diagnostic without its usage footer, on one line: what is wrong and
@@ -300,6 +344,12 @@ struct Out {
 
 fn print(out: &Out, json: bool) {
     if json {
+        #[cfg(all(unix, feature = "nearshell"))]
+        if crate::machine_link::name().is_some() {
+            // As the machine's core gave it, and which machine that was.
+            println!("{}", crate::machine_link::raw(out.json.clone()));
+            return;
+        }
         println!("{}", out.json);
     } else {
         println!("{}", out.human);
@@ -327,7 +377,11 @@ fn interactive(json: bool) -> bool {
 
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
-    client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+    let r = client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))?;
+    // Another machine's addresses as people paste them (JSON gets them back raw).
+    #[cfg(all(unix, feature = "nearshell"))]
+    let r = crate::machine_link::shown(r);
+    Ok(r)
 }
 
 /// The given target, else a picker in a terminal, else an error naming the
@@ -335,6 +389,14 @@ fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
 fn target(paths: &Paths, given: Option<String>, json: bool, finished: bool) -> Result<String, RpcError> {
     if let Some(t) = given {
         return Ok(t);
+    }
+    // On another machine nothing here is meant: say which terminal there.
+    if !on_this_machine() {
+        return Err(RpcError::new(
+            "address_required",
+            "no terminal given: on another machine there is no current one",
+            "give its address, like t7 (see ls)",
+        ));
     }
     let list = call(paths, "terminal.list", json!({"all": finished}))?;
     let state = if finished { "finished" } else { "live" };
@@ -394,7 +456,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| m["state"] == "connected" && m["temporary"] != true);
+        .filter(|m| on_this_machine() && m["state"] == "connected" && m["temporary"] != true);
     choices.extend(connected.filter_map(|m| m["name"].as_str()).map(|name| picker::Item {
         value: format!("+{name}"),
         mark: "\x1b[36m+\x1b[39m".into(),
@@ -413,7 +475,9 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
     let address = if chosen.is_empty() {
         // Our shell if we have one, else the machine's own (Windows has no $SHELL).
         let argv: Vec<String> = std::env::var("SHELL").into_iter().filter(|s| !s.is_empty()).collect();
-        let r = call(paths, "terminal.run", json!({"argv": argv, "cwd": here()}))?;
+        // On another machine: its own shell, in its home.
+        let run = if on_this_machine() { json!({"argv": argv, "cwd": here()}) } else { json!({}) };
+        let r = call(paths, "terminal.run", run)?;
         r["address"].as_str().unwrap_or_default().to_string()
     } else if let Some(machine) = chosen.strip_prefix('+') {
         // No program: its own shell, whatever that is there.
@@ -422,7 +486,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
     } else {
         chosen
     };
-    eprintln!("{}", crate::attach::run(paths, &address, false, 0)?);
+    eprintln!("{}", crate::attach::run(paths, &address, false, 0).map_err(|e| client::explain_closed(paths, e))?);
     Ok(None)
 }
 
@@ -489,7 +553,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             return Ok(None);
         }
         Cmd::Attach(p) => {
-            let message = crate::attach::run(&paths, &pick(p.terminal)?, p.observe, p.history)?;
+            let message = crate::attach::run(&paths, &pick(p.terminal)?, p.observe, p.history)
+                .map_err(|e| client::explain_closed(&paths, e))?;
             eprintln!("{message}");
             return Ok(None);
         }
@@ -529,7 +594,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Run(mut p) => {
-            if p.on.is_none() {
+            if p.on.is_none() && on_this_machine() {
                 p.cwd = from_here(p.cwd); // our folder means nothing on another machine
             }
             p.caller = Some(caller());
@@ -636,7 +701,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Exec(mut p) => {
-            if p.on.is_none() {
+            if p.on.is_none() && on_this_machine() {
                 p.cwd = from_here(p.cwd);
             }
             if let Some(line) = shell_line(&p.argv) {
@@ -837,10 +902,15 @@ fn caller() -> String {
 fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
-    let snapshot = client::call(&stream, "events.subscribe", params)?;
+    let snapshot = client::call(&stream, "events.subscribe", params).map_err(|e| client::explain_closed(paths, e))?;
+    #[cfg(all(unix, feature = "nearshell"))]
+    let shown = crate::machine_link::shown;
+    #[cfg(not(all(unix, feature = "nearshell")))]
+    let shown = |v: Value| v;
     if json {
         println!("{snapshot}");
     } else {
+        let snapshot = shown(snapshot);
         println!("{}", table(&json!({"terminals": snapshot["terminals"], "machines": snapshot["machines"]})));
     }
     for line in std::io::BufReader::new(&stream).lines() {
@@ -849,7 +919,7 @@ fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcErro
             println!("{line}");
             continue;
         }
-        let msg: Value = serde_json::from_str(&line).unwrap_or_default();
+        let msg: Value = shown(serde_json::from_str(&line).unwrap_or_default());
         let p = &msg["params"];
         match msg["method"].as_str() {
             Some("event") if p["type"] == "doc" => {
@@ -1020,6 +1090,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("space rename", "layout.apply"),
     #[cfg(feature = "nearshell")]
     ("space rm", "layout.close"),
+    #[cfg(feature = "nearshell")]
+    ("space take", "layout.takeover"),
     #[cfg(feature = "nearshell")]
     ("takeover", "layout.takeover"),
 ];

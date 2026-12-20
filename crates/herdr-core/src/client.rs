@@ -70,6 +70,10 @@ fn unavailable(message: String) -> RpcError {
 }
 
 pub fn connect_existing(paths: &Paths) -> Option<Stream> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return crate::machine_link::stream(paths).ok();
+    }
     platform::connect(&paths.socket).ok()
 }
 
@@ -82,7 +86,21 @@ pub fn connect_or_start_explicit(paths: &Paths) -> Result<Stream, RpcError> {
     connect_starting(paths, true)
 }
 
+/// `connect_or_start` for a person at this terminal (attach): on another
+/// machine (`-m`) a connection of its own that stays in front.
+pub fn connect_interactive(paths: &Paths) -> Result<Stream, RpcError> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return crate::machine_link::interactive(paths);
+    }
+    connect_starting(paths, false)
+}
+
 fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return crate::machine_link::stream(paths);
+    }
     match platform::connect(&paths.socket) {
         Ok(stream) => return Ok(stream),
         Err(e) => {
@@ -127,6 +145,10 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
 }
 
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return crate::machine_link::stream(paths);
+    }
     platform::connect(&paths.socket)
         .map_err(|e| platform::connect_error(&e, true).unwrap_or_else(|| unavailable(e.to_string())))
 }
@@ -264,11 +286,16 @@ pub fn wait_for_socket(path: &std::path::Path, what: &str) -> Result<Stream, Str
     }
 }
 
-const CLOSED: &str = "the core closed the connection";
+pub(crate) const CLOSED: &str = "the core closed the connection";
 
 /// A call the core cut off: if a core answers again soon it was a restart
-/// (an update, usually) and the command can simply run again.
+/// (an update, usually) and the command can simply run again. On another
+/// machine (`-m`): why its stream ended.
 pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return if crate::machine_link::lost(&err) { crate::machine_link::ended() } else { err };
+    }
     if err.message != CLOSED {
         return err;
     }
@@ -312,6 +339,11 @@ pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcEr
 /// The hc terminal we run in, if it belongs to the core we talk to: its id
 /// means nothing to another session's core.
 pub fn terminal_id() -> Option<String> {
+    // A terminal here means nothing to another machine's core.
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return None;
+    }
     let own_core = std::env::var_os("HC_TERMINAL_SOCKET")
         .is_none_or(|s| Paths::from_env().is_ok_and(|p| p.socket.as_os_str() == s));
     std::env::var("HC_TERMINAL_ID").ok().filter(|_| own_core)

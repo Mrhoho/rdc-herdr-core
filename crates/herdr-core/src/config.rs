@@ -45,6 +45,12 @@ pub struct Config {
     /// manifest.json and the files it lists. Nearshell builds only.
     #[cfg(feature = "nearshell")]
     pub remote_payloads: Option<String>,
+    /// How `-m <machine>` reaches another machine's core: a command and its
+    /// arguments whose stdin and stdout become the stream there; `{machine}`
+    /// in an argument is replaced by the machine's name (checked, never
+    /// through a shell). Nearshell builds only.
+    #[cfg(feature = "nearshell")]
+    pub machine_connect: Option<Vec<String>>,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {

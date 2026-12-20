@@ -36,6 +36,12 @@ pub(super) enum SpaceCmd {
         #[arg(long)]
         before: Option<String>,
     },
+    /// Take a Space over on another machine (with -m): from then on this
+    /// device types into it, not whoever had it.
+    Take {
+        /// The Space: its name or the start of its id.
+        space: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -130,7 +136,7 @@ pub(super) enum PaneCmd {
 pub(super) struct NewPane {
     /// Run it on another machine (see `machine ls`).
     #[arg(long, value_name = "MACHINE")]
-    on: Option<String>,
+    pub(super) on: Option<String>,
     /// Working directory (default: where this runs; with --on, that machine's home).
     #[arg(long)]
     cwd: Option<String>,
@@ -141,7 +147,7 @@ pub(super) struct NewPane {
 
 impl NewPane {
     fn params(self) -> Value {
-        let cwd = if self.on.is_none() { from_here(self.cwd) } else { self.cwd };
+        let cwd = if self.on.is_none() && on_this_machine() { from_here(self.cwd) } else { self.cwd };
         let mut run = json!({"cwd": cwd, "on": self.on});
         match shell_line(&self.argv) {
             Some(line) => run["line"] = line.into(),
@@ -152,6 +158,37 @@ impl NewPane {
 }
 
 type Call<'a> = &'a dyn Fn(&str, Value) -> Result<Value, RpcError>;
+
+#[cfg(unix)]
+use super::route::Slot;
+
+/// Where these name a machine (`--on`).
+#[cfg(unix)]
+pub(super) fn space_slots(action: &mut SpaceCmd) -> Vec<Slot<'_>> {
+    match action {
+        SpaceCmd::New { run, .. } => vec![Slot::On(&mut run.on)],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn tab_slots(action: &mut TabCmd) -> Vec<Slot<'_>> {
+    match action {
+        TabCmd::New { run, .. } => vec![Slot::On(&mut run.on)],
+        _ => Vec::new(),
+    }
+}
+
+/// Panes given by address (`box/t7`) and `--on`.
+#[cfg(unix)]
+pub(super) fn pane_slots(action: &mut PaneCmd) -> Vec<Slot<'_>> {
+    match action {
+        PaneCmd::Split { pane, run, .. } => vec![Slot::Address(pane), Slot::On(&mut run.on)],
+        PaneCmd::Rm { pane } | PaneCmd::Zoom { pane, .. } | PaneCmd::Rename { pane, .. } => vec![Slot::Address(pane)],
+        PaneCmd::Swap { pane, other } => vec![Slot::Address(pane), Slot::Address(other)],
+        PaneCmd::Mv { pane, beside, .. } => vec![Slot::Address(pane), Slot::Address(beside)],
+    }
+}
 
 pub(super) fn space(action: SpaceCmd, call: Call) -> Result<Out, RpcError> {
     match action {
@@ -177,6 +214,20 @@ pub(super) fn space(action: SpaceCmd, call: Call) -> Result<Out, RpcError> {
             let l = call("layout.get", json!({}))?;
             let s = find_space(&l, &space)?;
             done(call("layout.close", json!({"spaces": [s["id"]]}))?, "closed")
+        }
+        SpaceCmd::Take { space } => {
+            if on_this_machine() {
+                return Err(RpcError::new(
+                    "only_devices",
+                    "only a device takes a Space over; here every Space is yours unless a device took it",
+                    format!(
+                        "take one on another machine: {CLI_NAME} -m <machine> space take <space>; back here from a device: {CLI_NAME} takeover <space>"
+                    ),
+                ));
+            }
+            let l = call("layout.get", json!({}))?;
+            let s = find_space(&l, &space)?;
+            done(call("layout.takeover", json!({"space": s["id"]}))?, "taken over: you type into it now")
         }
         SpaceCmd::Mv { space, before } => apply(call, |l| {
             let s = find_space(l, &space)?;
@@ -373,12 +424,17 @@ fn find_tab<'a>(l: &'a Value, given: &str) -> Result<(&'a Value, &'a Value), Rpc
 
 /// A pane that shows a terminal, and its tab.
 fn find_pane<'a>(l: &'a Value, names: &Names, given: &str) -> Result<(&'a Value, &'a Value), RpcError> {
+    // Addresses on another machine read as people see them (`box/t7`).
+    #[cfg(all(unix, feature = "nearshell"))]
+    let address = crate::machine_link::shown_address(given);
+    #[cfg(not(all(unix, feature = "nearshell")))]
+    let address = given.to_string();
     let mut found = Vec::new();
     for t in spaces(l).flat_map(tabs) {
         let mut panes = Vec::new();
         leaves(&t["root"], &mut panes);
         for p in panes {
-            if names_it(p, "displayName", given) || names.address(&p["terminal"]) == given {
+            if names_it(p, "displayName", given) || names.address(&p["terminal"]) == address {
                 found.push((t, p));
             }
         }

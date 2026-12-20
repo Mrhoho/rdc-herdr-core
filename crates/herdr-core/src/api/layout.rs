@@ -871,7 +871,14 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
 
 pub(super) async fn layout_presence(call: Ctx<'_>, p: LayoutPresenceParams) -> Result<Empty, RpcError> {
     if let Some(seat) = call.declared().and_then(|d| d.seat) {
-        call.lock().owners.presence(seat, p.foreground, crate::platform::clock_ms());
+        // Right after its declaration (a plain connection's second request):
+        // a connection that starts in the background never brought its device back.
+        let first = call.plain.is_some_and(|p| p.replies.load(std::sync::atomic::Ordering::Relaxed) == 1);
+        let now = crate::platform::clock_ms();
+        match (p.foreground, first) {
+            (false, true) => call.lock().owners.background_from_arrival(seat, now),
+            (foreground, _) => call.lock().owners.presence(seat, foreground, now),
+        }
         call.layout_due.notify_one();
     }
     Ok(Empty {})

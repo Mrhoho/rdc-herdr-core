@@ -273,7 +273,7 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 ### 归属
 
 - 每个 Space 默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建 Space 时归它；本机用户的连接接管则归还本机。归属只在内存里，core 重启后全部归本机。归属变化时布局版本加一并发 `layout` 事件。
-- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台。
+- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
 - 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了 Space）立即生效，无需重新 attach。不在任何 Space 的终端谁都可以输入。
 - 机器上的终端由 hub 检查。机器那边的 core 不知道归属，由最近活跃的观看者决定尺寸，所以：
   - 非归属方的流不向那边发任何尺寸。它以终端当前尺寸、`resumed` 加入；它自己的尺寸与显示参数（FACTS，按字段合并）留在 hub。
@@ -287,6 +287,20 @@ sh -c 'umask 077; unset HC_SESSION HC_SOCKET; d="$HOME/.local/share/nearshell/<b
 ### CLI
 
 `nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址（机器上的为 `<机器名>/tN`）；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on` 指定机器。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
+
+## 其他机器的 core（`-m`）
+
+状态：已实现，由 `src/cli/route.rs`、`src/machine_link.rs` 的单元测试与 `tests/machine_connect.rs`（两个 scratch core，连接命令为另一个 core 的 `nhc connect --device … --role admin`）验证。日期：2026-12-20。只在 `nearshell` 构建（Unix）里存在。
+
+config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另一台机器 core 的连接命令：一个 argv，`{machine}` 在各元素内替换为机器名，不经 shell；进程的 stdin/stdout 即那台 core 的 plain 连接（例如主机节点替设备执行的 `nhc connect --device … --role …`）。机器名先按 `check_machine_name` 校验（不合规返回 `invalid_params`，不启动任何进程）。没有配置时 `-m` 返回 `machines_unavailable`，地址前缀按原来的规则交给本机 core。
+
+- `nhc -m <机器> <命令>`（长选项 --machine，可写在命令前后；`run`/`exec` 尾部程序自己的 `-m` 不受影响）在那台机器的 core 上执行命令；`run --on <机器>`、`space new|tab new|pane split --on <机器>`、`exec`/`file --on <机器>` 与 `-m` 同义。未带 `-m` 时，地址的机器前缀（`box/t7`）若不是本机 core 的 id 或名字（读自状态目录 `core.json`），也按同一路径发往那台机器，前缀去掉。
+- 一条命令只在一台机器上执行：`-m` 与另一台机器的前缀，或两台机器的前缀，或本机前缀与机器前缀同时出现，返回 `cross_machine`。本机自己的命令（`server` 除 `status`、`update`、`machine`、`connect`、`serve`、`hold`、`build-info`）带 `-m` 返回 `usage`。
+- 经 `-m` 时不取当前终端（`HC_TERMINAL_ID`）作默认：需要终端的命令没给地址返回 `address_required`；本机目录不随 `run`、`exec`、`file`、`new`/`split` 发送；`nhc -m box` 不带命令时在那台机器上起它的 shell。
+- 每条命令启动一个连接命令进程，命令结束时关闭它的 stdin 并回收（2 秒后强制结束）。非交互命令在连接上先发 `layout.presence {foreground: false}`（见归属：不会把设备拉回前台），`attach` 另起一条前台连接。
+- 输出：人读输出里那台机器的地址带前缀（`box/t7`），可直接用于下一条命令；`--json` 保持那台 core 的原样输出并加 `"machine": "<机器>"`。
+- 错误：连接命令以非零退出时，stderr 最后一行若是 `{"error":{kind,message,hint}}` 就作为本命令的错误（退出码按 kind，如 `machine_unknown` 为 4）；否则为 `unavailable`，消息 `could not reach <机器> (exit N)`，提示为其 stderr 最后一行。连接中途断开为 `unavailable`（`the connection to <机器> ended`），attach 显示 `[connection lost: …; it keeps box/t7 running there: …]` 并恢复终端。不会报告“core 重启”。
+- 设备不是 Space 的归属方时，`send`、`keys`、`interrupt` 返回 `not_owner`，提示 `nhc -m <机器> space take <space>`；`nhc -m <机器> space take <space>` 调用 `layout.takeover`，此后由这台设备输入。不带 `-m` 时 `space take` 返回 `only_devices`（本机用 `nhc takeover`）。
 
 ## Managed program environments (P3)
 
