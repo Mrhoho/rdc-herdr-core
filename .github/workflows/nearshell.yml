@@ -139,8 +139,7 @@ jobs:
           python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" \
             --patchset ci-unreleased --release-seq 1 --config dev --bundle-id com.nearshell.ci.agent \
             --target ${{ matrix.target }} --target-dir ../nhc-target --output "$RUNNER_TEMP/nhc-ci"
-      # The driver ran the native product and checked its build-info. The
-      # output is a payload directory a hub installs from (remote_payloads).
+      # The driver ran the native product and checked its build-info.
       - name: Pack (remote nhc)
         if: runner.os != 'Windows'
         run: |

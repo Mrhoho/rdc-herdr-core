@@ -64,7 +64,7 @@ class RemoteGuards(unittest.TestCase):
                               "sha256": hashlib.sha256(b"\x7fELF payload").hexdigest(), "build": build,
                               "executed": False})
 
-    def test_the_manifest_lists_every_target_once_as_a_hub_reads_it(self):
+    def test_the_manifest_lists_every_target_once(self):
         x86, arm = ({"target": t, "file": f"nhc-{t}"} for t in ("x86_64-unknown-linux-musl",
                                                                 "aarch64-unknown-linux-musl"))
         doc = remote.manifest([x86, arm], {"source": {"commit": "c"}})
