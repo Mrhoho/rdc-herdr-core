@@ -1,3 +1,7 @@
+# Experiment branch h7-0a (never merged): this file's jobs are replaced by
+# probes of the Windows terminal layer, pipe security and cross builds; they
+# record results as artifacts instead of asserting. Main's version is unchanged.
+#
 # Nearshell fork only (ci.yml runs upstream's checks for our branches too):
 # the managed nhc contract suite on macOS, the remote nhc suite on Linux, and
 # release-profile builds of what the fork ships, kept as short-lived workflow
@@ -30,86 +34,14 @@ env:
   HC_TEST_SLOW_RUNNER: "1"
 
 jobs:
-  # `just managed-check` plus the release driver guards from `just lint`.
-  managed:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
-          targets: aarch64-apple-darwin
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.16.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: aarch64-apple-darwin-managed
-          cache-workspace-crates: true
-          cache-bin: false
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Release driver guards
-        run: python3 -B -m unittest discover -s scripts -p test_managed_release.py
-      # What `just managed-check` runs: default-build hc fixture, managed-test
-      # clippy, lib tests, and tests/managed.rs including the fixture test.
-      - name: Managed contract suite
-        run: sh scripts/check-managed.sh
-        env:
-          # ci.yml's macOS thread count: 3 cores, terminals keep their timing.
-          RUST_TEST_THREADS: "2"
-
-  # `scripts/check-remote.sh` plus the driver guards: the remote build's
-  # clippy, lib tests and contract suite, beside a frozen default-build hc.
-  remote:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.16.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: linux-remote
-          cache-workspace-crates: true
-          cache-bin: false
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Remote driver guards
-        run: python3 -B -m unittest discover -s scripts -p test_remote_release.py
-      - name: Remote contract suite
-        run: sh scripts/check-remote.sh
-        env:
-          RUST_TEST_THREADS: "4"
-
-  # Linux: the remote nhc through scripts/build-remote.py, natively, with the
-  # same CI-only identity as build-managed. Windows: the default flavor (hc),
-  # as release.yml builds it, until the Windows remote build exists.
-  build:
-    name: build (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest, artifact: nhc-ci-linux-x86_64 }
-          - { name: linux-aarch64, target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm, artifact: nhc-ci-linux-aarch64 }
-          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022, artifact: herdr-core-ci-windows-x86_64 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+  # ConPTY passthrough, keys, resize history, echo (tests/h7_probe.rs) and
+  # pipe owner/label (tests/h7_pipe_probe.rs) on the upstream default build.
+  probe-windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
     defaults:
       run:
-        shell: bash
+        shell: pwsh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,76 +50,62 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-          # A Zig cache restored into the checkout makes it dirty, which the
-          # remote driver refuses; it builds in a snapshot of its own anyway.
-          use-cache: ${{ runner.os == 'Windows' }}
-      # The remote driver needs its Cargo cache outside the source checkout.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.target }}-release
-          workspaces: ${{ runner.os == 'Windows' && '.' || '. -> ../nhc-target' }}
+          key: x86_64-pc-windows-msvc-dev
           cache-workspace-crates: true
           cache-bin: false
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Build (remote nhc)
-        if: runner.os != 'Windows'
+          save-if: false
+      - name: Facts
         run: |
-          python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" \
-            --patchset ci-unreleased --release-seq 1 --config dev --bundle-id com.nearshell.ci.agent \
-            --target ${{ matrix.target }} --target-dir ../nhc-target --output "$RUNNER_TEMP/nhc-ci"
-      # The driver ran the native product and checked its build-info.
-      - name: Pack (remote nhc)
-        if: runner.os != 'Windows'
+          [Environment]::OSVersion.VersionString
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          whoami /groups /fo csv | Select-String -Pattern 'Mandatory|Administrators'
+          (Get-Command python).Source
+          python --version
+      - name: A second local account (for the squatting probe)
         run: |
-          out="$RUNNER_TEMP/nhc-ci"
-          bin="$out/nhc-${{ matrix.target }}"
-          cat "$out/manifest.json"
-          python3 -c 'import hashlib, json, sys; m = json.load(open(sys.argv[1])); [e] = m["entries"]; assert m["schemaVersion"] == 2 and e["target"] == sys.argv[2] and e["executed"], m; assert e["sha256"] == hashlib.sha256(open(sys.argv[3], "rb").read()).hexdigest()' \
-            "$out/manifest.json" ${{ matrix.target }} "$bin"
-          "$bin" --version
-          "$bin" build-info --json | grep -q '"config":"dev:com.nearshell.ci.agent:remote"'
-          file "$bin" | grep -q 'static' || { file "$bin"; echo "not static"; exit 1; }
-          file "$bin" | grep -q 'BuildID\[sha1\]' || { file "$bin"; echo "no build id"; exit 1; }
-          mkdir -p dist
-          cp LICENSE crates/herdr-core/THIRD-PARTY-NOTICES "$out/"
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C "$out" "nhc-${{ matrix.target }}" manifest.json LICENSE THIRD-PARTY-NOTICES
-      - name: Build
-        if: runner.os == 'Windows'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
-      # As release.yml: the exe, Microsoft's ConPTY and the notices.
-      - name: Pack (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+          $pw = 'H7a!' + [guid]::NewGuid().ToString('N')
+          Write-Output "::add-mask::$pw"
+          net user h7probe $pw /add | Out-Null
+          if ($LASTEXITCODE) { throw "net user failed" }
+          "H7_OTHER_USER=h7probe" >> $env:GITHUB_ENV
+          "H7_OTHER_PW=$pw" >> $env:GITHUB_ENV
+      - name: Build tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc --test h7_probe --test h7_pipe_probe --no-run
+      - name: Microsoft's ConPTY beside herdr-core.exe
+        run: scripts/fetch-conpty.ps1 -Dest target/x86_64-pc-windows-msvc/debug
+      - name: Terminal probes
+        continue-on-error: true
+        env:
+          H7_OUT: ${{ runner.temp }}/h7-out
         run: |
-          $bin = "target/${{ matrix.target }}/release/herdr-core.exe"
-          & $bin --version
-          if ($LASTEXITCODE) { throw "it does not run" }
-          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin)).ToLower()
-          foreach ($dll in "vcruntime140", "msvcp140", "api-ms-win-crt-") { if ($text.Contains($dll)) { throw "herdr-core.exe imports $dll" } }
-          New-Item -ItemType Directory -Force stage/THIRD-PARTY-NOTICES, dist | Out-Null
-          Copy-Item $bin stage/
-          Copy-Item LICENSE stage/
-          Copy-Item crates/herdr-core/THIRD-PARTY-NOTICES stage/THIRD-PARTY-NOTICES/herdr-core.txt
-          scripts/fetch-conpty.ps1 -Dest stage
-          Copy-Item distribution/windows/* stage/THIRD-PARTY-NOTICES/
-          tar -a -cf dist/${{ matrix.artifact }}.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
-          if ($LASTEXITCODE) { throw "zip failed" }
+          $env:H7_PYTHON = (Get-Command python).Source
+          cargo test --locked --target x86_64-pc-windows-msvc --test h7_probe -- --ignored --nocapture --test-threads 1
+      - name: Pipe probes
+        continue-on-error: true
+        env:
+          H7_OUT: ${{ runner.temp }}/h7-out
+        run: cargo test --locked --target x86_64-pc-windows-msvc --test h7_pipe_probe h7_pipe_security -- --ignored --nocapture --test-threads 1
+      - name: Remove the second account
+        if: always()
+        run: net user h7probe /delete
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.*
-          if-no-files-found: error
-          retention-days: 7
+          name: h7-probe-windows
+          path: ${{ runner.temp }}/h7-out
+          if-no-files-found: warn
+          retention-days: 30
 
-  # Managed nhc through scripts/build-managed.py: universal, ad-hoc signed, with
-  # a CI-only identity no App accepts as a release (dev config, CI bundle ID).
-  build-managed:
-    runs-on: macos-15
-    timeout-minutes: 75
+  # The same terminal probes over a Linux PTY: the baseline to compare with.
+  probe-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,47 +114,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-          # As above: nothing may land in the checkout the driver snapshots.
-          use-cache: false
-      # The driver needs its Cargo cache outside the source checkout.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: macos-managed-release
-          workspaces: ". -> ../nhc-target"
+          key: linux-h7-probe
           cache-bin: false
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Build
-        run: |
-          python3 -B scripts/build-managed.py --commit "$(git rev-parse HEAD)" \
-            --patchset ci-unreleased --release-seq 1 --config dev --bundle-id com.nearshell.ci.agent \
-            --identity - --target-dir ../nhc-target --output "$RUNNER_TEMP/nhc-ci"
-      # The driver ran the native arm64 slice; run the x86_64 slice under Rosetta.
-      - name: Check
-        run: |
-          out="$RUNNER_TEMP/nhc-ci"
-          cat "$out/manifest.json"
-          arm=$(arch -arm64 "$out/nhc" build-info --json)
-          intel=$(arch -x86_64 "$out/nhc" build-info --json)
-          [ "$arm" = "$intel" ] || { echo "slices disagree: $arm / $intel"; exit 1; }
-          mkdir -p dist
-          cp LICENSE crates/herdr-core/THIRD-PARTY-NOTICES "$out/"
-          tar -czf dist/nhc-ci-macos-universal-adhoc.tar.gz -C "$out" nhc manifest.json LICENSE THIRD-PARTY-NOTICES
+          save-if: false
+      - name: Terminal probes
+        continue-on-error: true
+        env:
+          H7_OUT: ${{ runner.temp }}/h7-out
+          H7_PYTHON: python3
+        run: cargo test --locked --test h7_probe -- --ignored --nocapture --test-threads 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: nhc-ci-macos-universal-adhoc
-          path: dist/nhc-ci-macos-universal-adhoc.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
-  # One stable check name for branch protection.
-  nearshell-ok:
-    needs: [managed, remote, build, build-managed]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: '[ "${{ needs.managed.result }}" = success ] && [ "${{ needs.remote.result }}" = success ] && [ "${{ needs.build.result }}" = success ] && [ "${{ needs.build-managed.result }}" = success ]'
+          name: h7-probe-linux
+          path: ${{ runner.temp }}/h7-out
+          if-no-files-found: warn
+          retention-days: 30
