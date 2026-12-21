@@ -586,13 +586,19 @@ fn h7_pipe_security() {
             let made = impersonating(r, || {
                 let me = effective_token();
                 let sddl = pipe_sddl(me, owner);
-                (sddl.clone(), make_pipe(&name, &sddl, true), token_facts(me))
+                // Two listening instances: one for each client below.
+                let first = make_pipe(&name, &sddl, true);
+                let second = make_pipe(&name, &sddl, false).ok();
+                (sddl, first.map(|h| (h, second)), token_facts(me))
             });
             let v = match made {
-                Ok((sddl, Ok(h), facts)) => {
+                Ok((sddl, Ok((h, second)), facts)) => {
                     let seen = client_probe(&name);
                     let medium = imp_value(impersonating(r, || client_probe(&name)));
                     unsafe { CloseHandle(h) };
+                    if let Some(h2) = second {
+                        unsafe { CloseHandle(h2) };
+                    }
                     json!({"creator_token": facts, "sddl": sddl, "elevated_client": seen, "medium_client": medium})
                 }
                 Ok((sddl, Err(e), facts)) => json!({"creator_token": facts, "sddl": sddl, "create_error": e}),
@@ -698,6 +704,24 @@ fn h7_pipe_security() {
             Err(err) => json!(err),
         };
         e["by_name_from_elevated"] = name_sd(&other_pipe);
+        // Read by its own (standard) user: owner, label, owner check.
+        let own = public.join("e-client.json");
+        let _ = std::fs::remove_file(&own);
+        let mut env_c = env_e.clone();
+        env_c.extend([
+            ("H7_ROLE".into(), "client".into()),
+            ("H7_RESULT".into(), own.display().to_string()),
+            ("H7_PIPE".into(), other_pipe.clone()),
+        ]);
+        e["own_user_client"] = match start_as_other(&user, &pw, &child_cmdline(&copy.display().to_string()), &env_c) {
+            Ok(pi) => {
+                let code = finish(pi, Duration::from_secs(60));
+                let mut v = read_json(&own, Duration::from_secs(5));
+                v["exit"] = json!(format!("{code:?}"));
+                v
+            }
+            Err(err) => json!(err),
+        };
         e["elevated_client"] = client_probe(&other_pipe);
         if let Some(r) = restricted {
             e["medium_impersonated_client_same_user_as_us"] = imp_value(impersonating(r, || client_probe(&other_pipe)));
