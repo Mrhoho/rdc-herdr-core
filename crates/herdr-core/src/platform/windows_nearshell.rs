@@ -267,6 +267,19 @@ pub fn elevated_split_token() -> bool {
     ok != 0 && !implicit_start_allowed(kind)
 }
 
+/// Whether this process runs elevated (its pipes get the HI label).
+#[cfg(test)]
+pub(super) fn elevated() -> bool {
+    let Ok(token) = process_token() else { return false };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut n = 0u32;
+    let size = size_of::<TOKEN_ELEVATION>() as u32;
+    let ok = unsafe {
+        GetTokenInformation(token.as_raw_handle() as HANDLE, TokenElevation, (&raw mut elevation).cast(), size, &mut n)
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
 /// Default (no UAC split: UAC off, the built-in Administrator, a service)
 /// and Limited (a normal window) may start the core; Full may not.
 pub(crate) fn implicit_start_allowed(elevation_type: i32) -> bool {

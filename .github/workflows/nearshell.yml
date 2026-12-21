@@ -353,8 +353,15 @@ jobs:
           if (-not ($reply -match '"result"')) { throw "no reply over the pipe" }
           & $nhc server stop
           if ($LASTEXITCODE) { throw "stop failed" }
+      # A second local account for the pipe-squatting tests (this runner only).
       - name: Lib unit tests (MinGW)
         run: |
+          $pw = "Ns" + [guid]::NewGuid().ToString("N") + "!a1"
+          "::add-mask::$pw"
+          net user nsprobe $pw /add | Out-Null
+          if ($LASTEXITCODE) { throw "cannot add the second account" }
+          $env:NS_TEST_OTHER_USER = "nsprobe"
+          $env:NS_TEST_OTHER_PW = $pw
           python scripts/fetch-conpty.py --dest xbuild/unit
           & xbuild/unit/herdr-core-lib-tests.exe --test-threads 2
           if ($LASTEXITCODE) { throw "unit tests failed" }

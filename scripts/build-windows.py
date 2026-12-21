@@ -112,7 +112,7 @@ def main():
     toolchain = {"rustc": managed.output(["rustc", "--version"], env=env),
                  "cargo": managed.output(["cargo", "--version"], env=env),
                  "zig": managed.output([zig, "version"], env=env),
-                 "cargo-zigbuild": managed.output(["cargo", "zigbuild", "--version"], env=env),
+                 "cargo-zigbuild": managed.output(["cargo-zigbuild", "--version"], env=env),
                  "host": f"{platform.system()} {platform.machine()}"}
     check_toolchain(toolchain)
     cargo_home = pathlib.Path(env.get("CARGO_HOME") or pathlib.Path.home() / ".cargo").resolve()

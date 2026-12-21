@@ -279,6 +279,8 @@ pub use windows_swap::swap_in;
 mod windows_nearshell;
 #[cfg(all(windows, feature = "nearshell"))]
 pub use windows_nearshell::*;
+#[cfg(all(test, windows, feature = "nearshell"))]
+mod windows_pipe_tests;
 
 /// Before a core serves: what must sit beside it (Windows Nearshell: the
 /// ConPTY it ships, unchanged).
