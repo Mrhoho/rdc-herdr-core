@@ -291,18 +291,6 @@ pub fn core_preflight() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Why this process may not start a core, as the client reports it
-/// (Windows Nearshell: `core_job_bound`).
-pub fn spawn_refusal(error: &std::io::Error) -> Option<crate::rpc::RpcError> {
-    #[cfg(all(windows, feature = "nearshell"))]
-    return windows_nearshell::job_bound_error(error);
-    #[cfg(not(all(windows, feature = "nearshell")))]
-    {
-        let _ = error;
-        None
-    }
-}
-
 /// A folder's long name (Windows: not its 8.3 short one), as is elsewhere.
 #[cfg(all(feature = "nearshell", not(windows)))]
 pub fn long_path(path: &str) -> String {

@@ -291,32 +291,6 @@ pub fn elevated_split_token() -> bool {
     ok != 0 && !implicit_start_allowed(kind)
 }
 
-/// Starting a core here would leave it inside a job it can't leave and that
-/// ends its processes when it closes (a service's or an ssh session's).
-#[derive(Debug)]
-pub struct JobBound;
-
-impl std::fmt::Display for JobBound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("core_job_bound")
-    }
-}
-
-impl std::error::Error for JobBound {}
-
-/// The client error for a core this process may not start in its job.
-pub(crate) fn job_bound_error(error: &io::Error) -> Option<crate::rpc::RpcError> {
-    error.get_ref()?.downcast_ref::<JobBound>()?;
-    Some(crate::rpc::RpcError::new(
-        "core_job_bound",
-        "this process runs in a job that ends everything it starts when it closes, and won't let the core leave it",
-        format!(
-            "start the core from this computer's Nearshell service, or from a normal window ({} server start)",
-            crate::branding::COMMAND
-        ),
-    ))
-}
-
 /// Whether this process runs elevated (its pipes get the HI label).
 #[cfg(test)]
 pub(super) fn elevated() -> bool {
@@ -766,13 +740,6 @@ mod tests {
             eprintln!("no pinned ConPTY beside this test program: the passing case is CI's");
         }
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_core_bound_to_a_closing_job_is_reported_by_its_code() {
-        let e = io::Error::other(JobBound);
-        assert_eq!(job_bound_error(&e).map(|r| r.kind), Some("core_job_bound".to_string()));
-        assert!(job_bound_error(&io::Error::other("x")).is_none());
     }
 
     #[test]
