@@ -1085,3 +1085,68 @@ fn a_framed_caller_that_read_its_replies_ends_cleanly_when_its_input_ends() {
     std::io::Read::read_to_end(&mut stdout, &mut rest).unwrap();
     assert!(rest.is_empty(), "{rest:?}");
 }
+
+/// A viewer's RESIZE reaches the program through ResizePseudoConsole: what
+/// the console reports changes to the new size, and back.
+#[test]
+fn a_viewer_resizes_the_console_its_program_sees() {
+    use herdr_core::wire;
+    use std::io::{BufRead, Read, Write};
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let t = s.bg(&[
+        "powershell.exe",
+        "-NoProfile",
+        "-Command",
+        "while ($true) { Write-Host (\"size=\" + [Console]::WindowWidth + \"x\" + [Console]::WindowHeight); Start-Sleep -Milliseconds 200 }",
+    ]);
+    s.shows(&t, "size=");
+    let mut child = cmd(&s.name, &s.root)
+        .arg("connect")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    // Frames arrive on a thread: a pipe read has no timeout.
+    let (tx, frames) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let mut header = [0u8; wire::HEADER];
+            if stdout.read_exact(&mut header).is_err() {
+                return;
+            }
+            let (channel, kind, len) = wire::decode_header(&header).unwrap();
+            let mut payload = vec![0; len];
+            if stdout.read_exact(&mut payload).is_err() || tx.send((channel, kind, payload)).is_err() {
+                return;
+            }
+        }
+    });
+    let attach = json!({"jsonrpc": "2.0", "id": 2, "method": "terminal.attach",
+        "params": {"terminal": t, "cols": 100, "rows": 30}});
+    stdin.write_all(&wire::encode(0, wire::DATA, attach.to_string().as_bytes())).unwrap();
+    let channel = loop {
+        let (ch, kind, payload) = frames.recv_timeout(Duration::from_secs(20)).expect("attach reply");
+        if (ch, kind) == (0, wire::DATA) {
+            let reply: Value = serde_json::from_slice(&payload).unwrap();
+            break reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32;
+        }
+    };
+    for (cols, rows) in [(100u16, 30u16), (72, 20), (100, 30)] {
+        let mut size = cols.to_le_bytes().to_vec();
+        size.extend_from_slice(&rows.to_le_bytes());
+        stdin.write_all(&wire::encode(channel, wire::RESIZE, &size)).unwrap();
+        let want = format!("size={cols}x{rows}");
+        wait_until(&format!("{t} reports {want}"), || {
+            while frames.try_recv().is_ok() {}
+            s.read(&t).lines().rfind(|l| l.contains("size=")).is_some_and(|l| l.contains(&want))
+        });
+    }
+    drop(stdin);
+    let _ = child.wait();
+}

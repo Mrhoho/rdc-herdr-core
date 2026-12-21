@@ -378,6 +378,17 @@ jobs:
           $t = Get-ChildItem "$dir/deps/windows-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           & $t.FullName --test-threads 2
           if ($LASTEXITCODE) { throw "tests failed" }
+      # After the upstream tests: this build replaces their exe.
+      - name: Nearshell Windows tests (MinGW nearshell-test exe)
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --features nearshell-test --test windows_nearshell --no-run
+          if ($LASTEXITCODE) { throw "build failed" }
+          $dir = "target/x86_64-pc-windows-msvc/debug"
+          Copy-Item -Force xbuild/nearshell-test/herdr-core.exe "$dir/herdr-core.exe"
+          (Get-FileHash "$dir/herdr-core.exe").Hash
+          $t = Get-ChildItem "$dir/deps/windows_nearshell-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          & $t.FullName --test-threads 2
+          if ($LASTEXITCODE) { throw "tests failed" }
 
   # One stable check name for branch protection.
   nearshell-ok:

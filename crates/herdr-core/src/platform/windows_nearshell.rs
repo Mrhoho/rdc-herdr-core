@@ -91,7 +91,7 @@ pub fn pipe_name(prefix: &str, sid: &str, suffix: &str) -> PathBuf {
 
 // --- ConPTY ------------------------------------------------------------------
 
-pub(super) const CONPTY_MISSING: &str = "conpty_missing: the ConPTY this build ships (conpty\\conpty.dll, conpty\\x64\\OpenConsole.exe beside it) is missing";
+pub(super) const CONPTY_MISSING: &str = "conpty_missing: the ConPTY this build ships (conpty\\conpty.dll, conpty\\x64\\OpenConsole.exe beside it) is missing or not the one it was built with";
 
 /// Before a core serves: the ConPTY beside it is the one this build ships,
 /// byte for byte (checked once here; terminals only find the files).
@@ -671,6 +671,31 @@ mod tests {
         sweep_aside(&bin);
         assert!(!aside.exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_core_needs_the_conpty_it_was_built_with_beside_it() {
+        let dir = std::env::temp_dir().join(format!("ns-conpty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(r"conpty\x64")).unwrap();
+        let exe = dir.join("nhc.exe");
+        let missing = check_conpty(&exe).unwrap_err().to_string();
+        assert!(missing.starts_with("conpty_missing:"), "{missing}");
+        for (file, _) in crate::remote_build::CONPTY {
+            std::fs::write(dir.join(file), "not ConPTY").unwrap();
+        }
+        assert!(check_conpty(&exe).unwrap_err().to_string().starts_with("conpty_missing:"));
+        // CI puts the pinned ConPTY beside this test program.
+        let here = std::env::current_exe().unwrap();
+        if check_conpty(&here).is_ok() {
+            for (file, _) in crate::remote_build::CONPTY {
+                std::fs::copy(here.parent().unwrap().join(file), dir.join(file)).unwrap();
+            }
+            check_conpty(&exe).unwrap();
+        } else {
+            eprintln!("no pinned ConPTY beside this test program: the passing case is CI's");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
