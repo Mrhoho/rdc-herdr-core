@@ -264,11 +264,10 @@ impl Holder {
                 proto::FOREGROUND => {
                     let mut st = self.lock();
                     let live = st.terms.get(&id).filter(|t| t.exit.is_none());
-                    let pgid = live.map_or(-1, |t| t.pty.foreground());
                     #[cfg(windows)]
-                    let alone = live.is_some_and(|t| t.pty.alone());
+                    let (pgid, alone) = live.map_or((-1, false), |t| t.pty.foreground());
                     #[cfg(not(windows))]
-                    let alone = false;
+                    let (pgid, alone) = (live.map_or(-1, |t| t.pty.foreground()), false);
                     let reply = proto::Foreground { pgid, alone };
                     self.to_core(&mut st, &proto::json_frame(proto::FOREGROUND_IS, id, &reply));
                 }

@@ -203,7 +203,7 @@ impl Core {
         let relay = relays.entry(id).or_default();
         let recovering = viewers.get(&id).into_iter().flatten().any(|v| v.recovering);
         let (out, recovered) = if recovering {
-            let kitty_keys = reg.terminals.get(&id).is_some_and(|t| t.win32_keys());
+            let kitty_keys = cfg!(windows) && reg.terminals.get(&id).is_some_and(|t| t.win32_keys());
             relay.feed_to_ground(screen, bytes, kitty_keys)
         } else {
             (relay.feed(screen, bytes), None)
@@ -695,9 +695,11 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
     let screen = &st.screens[&id];
-    // Both screens' kitty flags as the core's (the repaint sets only the active one's).
-    let mut bytes = if st.reg.terminals[&id].win32_keys() { screen.repaint_kitty_keys() } else { Vec::new() };
-    bytes.extend(screen.paint(history));
+    let mut bytes = screen.paint(history);
+    if cfg!(windows) && st.reg.terminals[&id].win32_keys() {
+        // Both screens' kitty flags as the core's (the repaint sets only the active one's).
+        bytes.splice(0..0, screen.repaint_kitty_keys());
+    }
     let mut paint = paint_state(st, id, bytes);
     if let Some(continuation) = screen.continuation() {
         paint.extend(continuation);

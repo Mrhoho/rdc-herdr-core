@@ -1004,14 +1004,11 @@ impl Pty {
     }
 
     /// No process groups on a pseudo console: a known shell's newest child,
-    /// else the terminal's first process.
-    pub fn foreground(&self) -> i32 {
-        super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid) as i32
-    }
-
-    /// Nothing but the first process (and console hosts) runs in the job.
-    pub fn alone(&self) -> bool {
-        super::windows_foreground::alone(self.job.as_raw_handle() as HANDLE, self.pid)
+    /// else the terminal's first process; and whether nothing but that first
+    /// process (and console hosts) runs in the job.
+    pub fn foreground(&self) -> (i32, bool) {
+        let (pid, alone) = super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid);
+        (pid as i32, alone)
     }
 
     /// Ctrl+C through the console for an interrupt; anything harder ends the

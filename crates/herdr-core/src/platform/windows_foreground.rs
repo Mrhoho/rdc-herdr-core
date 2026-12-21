@@ -18,23 +18,27 @@ struct Proc {
     name: String,
 }
 
-/// The pid in front of terminal `root`, whose job holds everything it started.
-pub(super) fn in_front(job: HANDLE, root: u32) -> u32 {
-    newest_child(root, &unsafe { job_processes(job) }).unwrap_or(root)
-}
-
-/// Nothing but `root` and console hosts runs in the job: no program it
-/// started, nor any they started, is left. Not when in doubt (a process that
-/// could not be read, or more than the list holds).
-pub(super) fn alone(job: HANDLE, root: u32) -> bool {
+/// The pid in front of terminal `root`, whose job holds everything it
+/// started; and whether nothing but `root` and console hosts runs there: no
+/// program it started, nor any they started, is left (not when in doubt: a
+/// process that could not be read, or more than the list holds). One read of
+/// the job answers both.
+pub(super) fn in_front(job: HANDLE, root: u32) -> (u32, bool) {
+    // The live processes, a few per terminal: read one by one (a whole-system
+    // snapshot would cost more, twice a second per terminal). More than fit:
+    // the first ones are enough to find the one in front.
     let (ids, complete) = unsafe { job_ids(job) };
-    complete && only_root(root, &ids, |pid| unsafe { about(pid) }.map(|p| p.name))
+    let read: Vec<(u32, Option<Proc>)> = ids.into_iter().map(|pid| (pid, unsafe { about(pid) })).collect();
+    let alone = complete && only_root(root, read.iter().map(|(pid, p)| (*pid, p.as_ref().map(|p| p.name.as_str()))));
+    let procs: Vec<Proc> = read.into_iter().filter_map(|(_, p)| p).collect();
+    (newest_child(root, &procs).unwrap_or(root), alone)
 }
 
-/// `ids` holds `root`, and every other is a console host (`name`: None
-/// when it could not be read).
-fn only_root(root: u32, ids: &[u32], name: impl Fn(u32) -> Option<String>) -> bool {
-    ids.contains(&root) && ids.iter().all(|&pid| pid == root || name(pid).is_some_and(|n| host(&n)))
+/// Processes (pid, name; None when it could not be read): `root` is among
+/// them, and every other is a console host.
+fn only_root<'a>(root: u32, procs: impl Iterator<Item = (u32, Option<&'a str>)> + Clone) -> bool {
+    procs.clone().any(|(pid, _)| pid == root)
+        && procs.into_iter().all(|(pid, name)| pid == root || name.is_some_and(host))
 }
 
 /// Started by Windows for console programs; never what a person is using.
@@ -94,13 +98,6 @@ fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {
         .filter(|p| p.parent == root && p.pid != root && !host(&p.name))
         .max_by_key(|p| p.started)
         .map(|p| p.pid)
-}
-
-/// The job's live processes: a few per terminal, so read one by one (a
-/// whole-system snapshot would cost more, twice a second per terminal).
-unsafe fn job_processes(job: HANDLE) -> Vec<Proc> {
-    // More than fit: the first ones are enough.
-    unsafe { job_ids(job).0.into_iter().filter_map(|pid| about(pid)).collect() }
 }
 
 /// The ids of the job's live processes, as many as fit, and whether that
@@ -181,18 +178,19 @@ mod tests {
     #[test]
     fn only_console_hosts_may_be_left_with_the_shell() {
         let name = |pid: u32| match pid {
-            10 => Some("pwsh.exe".to_string()),
-            11 => Some("conhost.exe".into()),
-            12 => Some("OpenConsole.exe".into()),
-            13 => Some("node.exe".into()),
+            10 => Some("pwsh.exe"),
+            11 => Some("conhost.exe"),
+            12 => Some("OpenConsole.exe"),
+            13 => Some("node.exe"),
             _ => None,
         };
-        assert!(only_root(10, &[10], name));
-        assert!(only_root(10, &[11, 10, 12], name));
-        assert!(!only_root(10, &[10, 13], name), "a program outlived its parent");
-        assert!(!only_root(10, &[10, 14], name), "one that could not be read");
-        assert!(!only_root(10, &[11], name), "not the job asked about");
-        assert!(!only_root(10, &[], name));
+        let only = |ids: &[u32]| only_root(10, ids.iter().map(|&pid| (pid, name(pid))));
+        assert!(only(&[10]));
+        assert!(only(&[11, 10, 12]));
+        assert!(!only(&[10, 13]), "a program outlived its parent");
+        assert!(!only(&[10, 14]), "one that could not be read");
+        assert!(!only(&[11]), "not the job asked about");
+        assert!(!only(&[]));
     }
 
     #[test]

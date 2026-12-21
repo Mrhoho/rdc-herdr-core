@@ -216,8 +216,10 @@ impl Relay {
         if let Some(keep) = self.apc.take() {
             screen.drop_responses_after(keep);
         }
-        let mut paint = if kitty_keys { screen.repaint_kitty_keys() } else { Vec::new() };
-        paint.extend(screen.paint(0));
+        let mut paint = screen.paint(0);
+        if kitty_keys {
+            paint.splice(0..0, screen.repaint_kitty_keys());
+        }
         let mut out = bytes[..n].to_vec();
         out.extend(self.feed(screen, &bytes[n..]));
         (out, Some((n, paint)))
