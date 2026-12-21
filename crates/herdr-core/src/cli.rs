@@ -989,7 +989,7 @@ fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
             let next = owed.end.ended();
             owed.end.step(next, &to_core);
         }
-        if cfg!(unix) || (owed.replies == 0 && owed.end == End::Unsupported) {
+        if cfg!(unix) || (owed.replies == 0 && !owed.end.awaits_close()) {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
