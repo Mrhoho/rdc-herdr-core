@@ -123,7 +123,12 @@ fn land(w: &World, bin: &Path, n: u32) -> Output {
 
 /// `<installed nhc> --json <args>`.
 fn installed(w: &World, args: &[&str]) -> Value {
-    value(w.cli_as(&w.installed(), args))
+    installed_as(w, &w.installed(), args)
+}
+
+/// `<exe> --json <args>` against the installed core.
+fn installed_as(w: &World, exe: &Path, args: &[&str]) -> Value {
+    value(w.cli_as(exe, args))
 }
 
 /// The files in `<root>\bin` (folders walked), relative and sorted, but for
@@ -179,13 +184,30 @@ fn a_copy_lands_with_its_conpty_and_the_running_core_keeps_its_terminal() {
     let running = w.root.join(format!("bin\\nhc.exe{ASIDE}test-0"));
     std::fs::rename(w.installed(), &running).unwrap();
     std::fs::write(w.installed(), b"MZ but cut short").unwrap();
+    let aside = |w: &World| bin_files(w).into_iter().filter(|f| f.contains(ASIDE)).collect::<Vec<_>>();
+    // The group's last file held (open without letting it move): the swap
+    // fails part way, and the files it had swapped go back.
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = w.root.join("bin").join(LANDED[LANDED.len() - 1]);
+        let _hold = std::fs::OpenOptions::new().read(true).share_mode(1 /* FILE_SHARE_READ */).open(&held).unwrap();
+        let e = error(land(&w, Path::new(NHC), 30));
+        assert_eq!(e["kind"], "install_failed", "{e}");
+        assert_eq!(std::fs::read(w.installed()).unwrap(), b"MZ but cut short", "nhc.exe back as it was");
+        assert_eq!(aside(&w), [format!("nhc.exe{ASIDE}test-0")], "nothing else left aside");
+        // Asked with a copy of the running core's file (nhc.exe is the broken one).
+        let probe = w.root.join("probe.exe");
+        std::fs::copy(&running, &probe).unwrap();
+        let kept = installed_as(&w, &probe, &["get", &address]);
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!((&kept["state"], &kept["pid"]), (&json!("live"), &pid), "the terminal outlived the failed swap");
+    }
     let fixed = value(land(&w, Path::new(NHC), 3));
     assert_eq!(fixed, json!({"build": here, "was": null, "replaced": true, "restarted": false}));
     let kept = installed(&w, &["get", &address]);
     assert_eq!((&kept["state"], &kept["pid"]), (&json!("live"), &pid), "the terminal outlived the swap");
     // What the swap moved aside goes on a later install, unless it still runs:
     // the broken copy goes; the core's file and the ConPTY in use stay.
-    let aside = |w: &World| bin_files(w).into_iter().filter(|f| f.contains(ASIDE)).collect::<Vec<_>>();
     assert!(aside(&w).len() >= 2, "{:?}", aside(&w));
     value(land(&w, Path::new(NHC), 4));
     let left = aside(&w);
