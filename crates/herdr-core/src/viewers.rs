@@ -515,8 +515,9 @@ impl Core {
         self.part(conn, channel, channel.is_none());
     }
 
-    /// Its viewers and subscriptions leave as its input ends; the replies it
-    /// still has coming are kept (`detach` with None follows).
+    /// Its viewers and subscriptions leave as its input ends, and no new ones
+    /// are let in; the replies it still has coming are kept (`detach` with
+    /// None follows).
     pub fn leave(&self, conn: &Arc<Conn>) {
         self.part(conn, None, false);
     }
@@ -525,6 +526,8 @@ impl Core {
         let mut st = self.lock();
         if closing {
             conn.begin_close(&st);
+        } else if channel.is_none() {
+            conn.end_input(&st);
         }
         self.unsubscribe(&mut st, conn, channel);
         let mut touched = Vec::new();

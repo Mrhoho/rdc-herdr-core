@@ -143,6 +143,9 @@ pub struct Conn {
     // 0 = open, 1 = closing, 2 = closed. Admission and transitions hold
     // Core::State; the atomic also lets writers discard late replies.
     lifecycle: std::sync::atomic::AtomicU8,
+    /// Its input ended: no new viewers or subscriptions, while the replies
+    /// of calls it already made still go out. Set holding Core::State.
+    input_ended: std::sync::atomic::AtomicBool,
     /// Who it acts for, declared before it switched to frames.
     #[cfg(feature = "nearshell")]
     pub declared: std::sync::OnceLock<crate::api::Declaration>,
@@ -151,7 +154,9 @@ pub struct Conn {
 impl Conn {
     /// Caller holds Core::State until registration is complete.
     pub(crate) fn admit(&self, _st: &crate::runtime::State) -> Result<(), crate::rpc::RpcError> {
-        if self.lifecycle.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        if self.lifecycle.load(std::sync::atomic::Ordering::Acquire) != 0
+            || self.input_ended.load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(crate::rpc::RpcError::new(
                 "connection_closed",
                 "connection is closed",
@@ -159,6 +164,10 @@ impl Conn {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn end_input(&self, _st: &crate::runtime::State) {
+        self.input_ended.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn begin_close(&self, _st: &crate::runtime::State) {

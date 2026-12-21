@@ -351,13 +351,16 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let finish = async {
+        let calls = tokio::select! {
+            calls = read_frames(&core, &conn, &mut read) => calls?,
+            _ = &mut writer => return Ok(()),
+        };
+        // Its viewers and streams, here and relayed from other machines, end
+        // with its input; only its calls are waited on, while it can be written to.
+        core.leave(&conn);
+        crate::remote::conn_gone(&core, &conn);
         let until = tokio::select! {
-            calls = read_frames(&core, &conn, &mut read) => {
-                let calls = calls?;
-                // Its viewers and streams end with its input; only its calls are waited on.
-                core.leave(&conn);
-                answered(calls).await
-            }
+            until = answered(calls) => until,
             _ = &mut writer => return Ok(()),
         };
         // Its input ended and its calls are answered: their replies go out, then it closes.
