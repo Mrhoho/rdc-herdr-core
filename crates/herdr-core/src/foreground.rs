@@ -107,6 +107,9 @@ pub fn about(pid: i32) -> Option<Foreground> {
     if cwd.len() > 3 && cwd.ends_with('\\') {
         cwd.pop(); // Windows keeps C:\dir\; only a drive's root has one
     }
+    // Nearshell: never an 8.3 short name (`RUNNER~1`) where a client shows or compares it.
+    #[cfg(feature = "nearshell")]
+    let cwd = crate::platform::long_path(&cwd);
     let image = String::from_utf16(&text(params.ImagePathName)?).ok()?;
     let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
 

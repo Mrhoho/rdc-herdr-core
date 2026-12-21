@@ -522,13 +522,13 @@ fn reconcile(core: &Core) {
             cwd: [t.foreground.as_ref().map(|f| &f.cwd), t.last_cwd.as_ref(), Some(&t.cwd)]
                 .into_iter()
                 .flatten()
-                .find(|c| c.starts_with('/'))
-                .cloned(),
+                .find(|c| crate::platform::is_absolute_folder(c))
+                .map(|c| crate::platform::long_path(c)),
             pane: t.labels.contains_key(PANE_LABEL),
             app: t.labels.contains_key(PANE_LABEL) || t.labels.get(APP_LABEL.0).is_some_and(|v| v == APP_LABEL.1),
         })
         .collect();
-    let home = crate::platform::home();
+    let home = crate::platform::long_path(&crate::platform::home());
     let world = World { here: &core.info.id, home: &home, terminals: seen };
     let mut doc = st.layout.doc.clone();
     if !crate::layout::reconcile::reconcile(&mut doc, &st.layout.closing, &world, &mut new_uuid) {

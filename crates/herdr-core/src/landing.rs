@@ -124,24 +124,46 @@ fn failed(why: String) -> RpcError {
     RpcError::new("install_failed", why, "retry; nothing is replaced unless the install says so")
 }
 
+/// The installed nhc in `<root>/bin`.
+fn installed(bin: &Path) -> PathBuf {
+    bin.join(if cfg!(windows) { "nhc.exe" } else { "nhc" })
+}
+
 /// `nhc install --from <copy> --expect <build>`: what the installer reads back.
 pub fn land(paths: &Paths, from: &Path, expect: &str) -> Result<Value, RpcError> {
     let bin = paths.root().join("bin");
     let staged = staged(from, &bin)?;
     let landed = land_staged(paths, &staged, &bin, expect);
-    // Never left behind; once in place this name is gone already.
+    // Never left behind; once in place this name is gone already. On Windows
+    // the staged folder goes once empty (this running copy, unreplaced, stays
+    // until a later install's sweep).
     let _ = std::fs::remove_file(&staged);
+    if cfg!(windows)
+        && let Some(dir) = staged.parent()
+    {
+        let _ = std::fs::remove_dir(dir.join(r"conpty\x64"));
+        let _ = std::fs::remove_dir(dir.join("conpty"));
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(serde_json::to_value(landed?).expect("result serializes"))
 }
 
-/// `from` must be this very binary, sent into `<root>/bin` under a temp name.
+/// `from` must be this very binary, sent into `<root>/bin` under a temp name
+/// (Windows: `<root>\bin\<temp name>\nhc.exe`, its ConPTY beside it).
 fn staged(from: &Path, bin: &Path) -> Result<PathBuf, RpcError> {
     let exe = std::env::current_exe().and_then(|e| e.canonicalize()).ok();
     let from = from.canonicalize().ok();
     let named =
         |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(crate::branding::STAGED_PREFIX));
+    let temp = |from: &Path| if cfg!(windows) { from.parent().map(Path::to_path_buf) } else { Some(from.into()) };
     match (exe, from, bin.canonicalize().ok()) {
-        (Some(exe), Some(from), Some(bin)) if exe == from && from.parent() == Some(&bin) && named(&from) => Ok(from),
+        (Some(exe), Some(from), Some(bin))
+            if exe == from
+                && temp(&from).is_some_and(|t| t.parent() == Some(&bin) && named(&t))
+                && (!cfg!(windows) || from.file_name().is_some_and(|n| n == "nhc.exe")) =>
+        {
+            Ok(from)
+        }
         _ => Err(RpcError::invalid_params(format!(
             "install --from takes this nhc itself, sent to {} under a temp name",
             bin.display()
@@ -177,11 +199,11 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     if let Some(Some(core)) = &running {
         replaces(&candidate, Some(core)).map_err(|r| refused(r, core, &candidate))?;
     }
-    let dest = bin.join("nhc");
+    let dest = installed(bin);
     let was = build_of(&dest);
     let replaced = replaces(&candidate, was.as_ref()).map_err(|r| refused(r, was.as_ref().unwrap(), &candidate))?;
     if replaced {
-        std::fs::rename(staged, &dest).map_err(|e| failed(format!("cannot put it at {}: {e}", dest.display())))?;
+        put(staged, bin, &dest).map_err(|e| failed(format!("cannot put it at {}: {e}", dest.display())))?;
     }
     let restarted = match running {
         Some(core) if core.as_ref() != Some(&candidate) => restart_onto(paths, &dest, &candidate)?,
@@ -191,16 +213,39 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     Ok(Landed { build: candidate, was, replaced, restarted })
 }
 
-/// Removes temp copies of failed earlier installs, never one still arriving.
+/// Puts the staged copy in place: one rename on Unix; on Windows nhc.exe and
+/// its ConPTY together (checked against the pins first), all or none.
+fn put(staged: &Path, bin: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = bin;
+        std::fs::rename(staged, dest)
+    }
+    #[cfg(windows)]
+    {
+        let _ = dest;
+        crate::platform::land_files(staged.parent().expect("staged in a folder"), bin)
+    }
+}
+
+/// Removes temp copies of failed earlier installs, never one still arriving,
+/// and (Windows) what earlier installs moved aside, once nothing runs it.
 fn sweep(bin: &Path, own: &Path) {
+    let own = if cfg!(windows) { own.parent().unwrap_or(own) } else { own };
     let own = own.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for entry in std::fs::read_dir(bin).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if stale(&name, &own, crate::platform::process_gone, age.unwrap_or_default()) {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = if entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            };
         }
     }
+    #[cfg(windows)]
+    crate::platform::sweep_aside(bin);
 }
 
 /// What the installed binary says it is; None when it is missing or does not run.

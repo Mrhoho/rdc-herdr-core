@@ -17,6 +17,8 @@ pub struct Paths {
 mod managed;
 #[cfg(all(feature = "nearshell", not(feature = "managed")))]
 mod remote;
+#[cfg(all(feature = "nearshell-test", not(feature = "managed")))]
+pub use remote::test_socket;
 
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {

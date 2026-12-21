@@ -13,8 +13,7 @@ pub(super) fn from_env() -> Result<Paths, RpcError> {
             "use a shorter root",
         ));
     }
-    let dir = socket.parent().expect("socket has a parent");
-    crate::platform::managed_private_dir(dir).map_err(|_| socket_dir(dir))?;
+    private(&root, &socket)?;
     Ok(Paths {
         holder_socket: socket.with_extension("holder.sock"),
         socket,
@@ -31,11 +30,20 @@ fn locate() -> Result<(PathBuf, PathBuf), RpcError> {
     })?;
     crate::platform::private_dir(&root)
         .map_err(|e| address(format!("cannot create {}: {e}", root.display()), "check the scratch root"))?;
-    let socket = root.join("run/c.sock");
+    let socket = test_socket(&root).map_err(|e| address(format!("no pipe name: {e}"), "check the account"))?;
     Ok((root, socket))
 }
 
-#[cfg(not(feature = "nearshell-test"))]
+/// A test build's socket: `<root>/run/c.sock`; on Windows a pipe named after the root.
+#[cfg(feature = "nearshell-test")]
+pub fn test_socket(root: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    return Ok(root.join("run/c.sock"));
+    #[cfg(windows)]
+    return crate::platform::nearshell_test_socket(root);
+}
+
+#[cfg(all(unix, not(feature = "nearshell-test")))]
 fn locate() -> Result<(PathBuf, PathBuf), RpcError> {
     const BUNDLE: &str = env!("NEARSHELL_CORE_BUNDLE_ID");
     let home = crate::platform::account_home().map_err(|_| {
@@ -45,8 +53,36 @@ fn locate() -> Result<(PathBuf, PathBuf), RpcError> {
     Ok((root_in(&home, BUNDLE), socket))
 }
 
+/// Windows: `<Local AppData>\nearshell\<bundle-id>`, and a pipe named for the
+/// user and the bundle (`platform::nearshell_socket`).
+#[cfg(all(windows, not(feature = "nearshell-test")))]
+fn locate() -> Result<(PathBuf, PathBuf), RpcError> {
+    const BUNDLE: &str = env!("NEARSHELL_CORE_BUNDLE_ID");
+    let root = crate::platform::nearshell_root(BUNDLE).map_err(|_| {
+        address("this account has no local application data folder".into(), "check the account's profile")
+    })?;
+    let socket = crate::platform::nearshell_socket(&socket_suffix(BUNDLE))
+        .map_err(|e| address(format!("cannot read this account's SID: {e}"), "check the account"))?;
+    Ok((root, socket))
+}
+
+/// The socket's folder is private (Unix); on Windows the root is, and the pipe's owner is checked on every dial.
+fn private(root: &Path, socket: &Path) -> Result<(), RpcError> {
+    #[cfg(unix)]
+    {
+        let _ = root;
+        let dir = socket.parent().expect("socket has a parent");
+        crate::platform::managed_private_dir(dir).map_err(|_| socket_dir(dir))
+    }
+    #[cfg(windows)]
+    {
+        let _ = socket;
+        crate::platform::nearshell_private_root(root)
+    }
+}
+
 /// `<home>/.local/share/nearshell/<bundle-id>`: Release and every Dev bundle apart.
-#[cfg_attr(feature = "nearshell-test", allow(dead_code))]
+#[cfg_attr(any(windows, feature = "nearshell-test"), allow(dead_code))]
 pub(crate) fn root_in(home: &Path, bundle: &str) -> PathBuf {
     home.join(".local/share/nearshell").join(bundle)
 }
@@ -64,6 +100,7 @@ fn address(message: String, hint: &str) -> RpcError {
 }
 
 /// Predictable in /tmp: another account can take the name first. Refused, never repaired.
+#[cfg(unix)]
 fn socket_dir(dir: &Path) -> RpcError {
     RpcError::new(
         "nearshell_socket_dir",
@@ -72,7 +109,7 @@ fn socket_dir(dir: &Path) -> RpcError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

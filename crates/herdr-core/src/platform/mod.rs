@@ -25,8 +25,12 @@ pub use macos_procs::AgentProcs;
 mod linux_procs;
 #[cfg(all(feature = "nearshell", target_os = "linux"))]
 pub use linux_procs::AgentProcs;
-#[cfg(all(feature = "nearshell", not(any(target_os = "macos", target_os = "linux"))))]
-compile_error!("Nearshell's agent walk reads processes on macOS and Linux only");
+#[cfg(all(feature = "nearshell", windows))]
+mod windows_procs;
+#[cfg(all(feature = "nearshell", windows))]
+pub use windows_procs::AgentProcs;
+#[cfg(all(feature = "nearshell", not(any(target_os = "macos", target_os = "linux", windows))))]
+compile_error!("Nearshell's agent walk reads processes on macOS, Linux and Windows only");
 /// Only a new SSH-started Linux core imports login settings; holders inherit the core.
 #[allow(unused_variables)]
 pub fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path) {
@@ -267,6 +271,41 @@ mod windows_env;
 mod windows_foreground;
 #[cfg(windows)]
 mod windows_session;
+#[cfg(windows)]
+mod windows_swap;
+#[cfg(windows)]
+pub use windows_swap::swap_in;
+#[cfg(all(windows, feature = "nearshell"))]
+mod windows_nearshell;
+#[cfg(all(windows, feature = "nearshell"))]
+pub use windows_nearshell::*;
+
+/// Before a core serves: what must sit beside it (Windows Nearshell: the
+/// ConPTY it ships, unchanged).
+pub fn core_preflight() -> std::io::Result<()> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::check_conpty(&std::env::current_exe()?);
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    Ok(())
+}
+
+/// A folder's long name (Windows: not its 8.3 short one), as is elsewhere.
+#[cfg(all(feature = "nearshell", not(windows)))]
+pub fn long_path(path: &str) -> String {
+    path.into()
+}
+
+/// An absolute folder as a program reports one on this system.
+#[cfg(all(feature = "nearshell", not(windows)))]
+pub fn is_absolute_folder(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+/// Two names of the same folder (Windows ignores case).
+#[cfg(all(feature = "nearshell", not(windows)))]
+pub fn same_folder(a: &str, b: &str) -> bool {
+    a == b
+}
 
 /// Whether the host is shutting down (Windows also includes logout).
 pub fn host_shutdown_in_progress() -> bool {

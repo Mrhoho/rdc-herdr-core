@@ -47,6 +47,7 @@ type Writer = platform::AsyncWrite;
 /// was dropped (registry writers flushed).
 pub fn serve() -> io::Result<i32> {
     platform::raise_nofile_limit();
+    platform::core_preflight()?;
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     #[cfg(feature = "managed")]
     {

@@ -14,8 +14,8 @@ fn main() {
         assert!(os.as_deref() == Ok("macos"), "managed distribution currently targets macOS only");
     }
     assert!(
-        !remote || os.as_deref() == Ok("linux"),
-        "the remote build (feature nearshell without managed) targets Linux only; on macOS build with managed"
+        !remote || matches!(os.as_deref(), Ok("linux" | "windows")),
+        "the remote build (feature nearshell without managed) targets Linux and Windows only; on macOS build with managed"
     );
     println!("cargo:rerun-if-env-changed=NEARSHELL_CORE_BUNDLE_ID");
     let bundle = env::var("NEARSHELL_CORE_BUNDLE_ID").unwrap_or_else(|_| {

@@ -1,0 +1,674 @@
+//! Nearshell's remote build on Windows: its root and pipe names, who may own
+//! its pipes, the clock, install locking, and the ConPTY it ships.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Authorization::*;
+use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Threading::*;
+
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+/// Milliseconds since boot, sleep included (as Linux's CLOCK_BOOTTIME).
+pub fn clock_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Waits for the lock on `file` (installs take turns on install.lock).
+#[cfg(not(feature = "managed"))]
+pub fn lock(file: &File) -> io::Result<()> {
+    unsafe {
+        let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = zeroed();
+        match LockFileEx(file.as_raw_handle() as HANDLE, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// No process has this pid here (a live or foreign one is not gone).
+#[cfg(not(feature = "managed"))]
+pub fn process_gone(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let h = OwnedHandle::from_raw_handle(h as RawHandle);
+        let mut code = 0u32;
+        GetExitCodeProcess(h.as_raw_handle() as HANDLE, &mut code) != 0 && code != STILL_ACTIVE as u32
+    }
+}
+
+/// `<Local AppData>\nearshell\<bundle-id>`, from the account's known folder
+/// (not LOCALAPPDATA: a program's environment moves nothing).
+#[cfg(not(feature = "nearshell-test"))]
+pub fn nearshell_root(bundle: &str) -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{CSIDL_LOCAL_APPDATA, SHGetFolderPathW};
+    let mut buf = [0u16; MAX_PATH as usize];
+    let hr = unsafe { SHGetFolderPathW(null_mut(), CSIDL_LOCAL_APPDATA as i32, null_mut(), 0, buf.as_mut_ptr()) };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    if hr != 0 || len == 0 {
+        return Err(io::Error::other("local application data folder unavailable"));
+    }
+    let local = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    if !local.is_absolute() {
+        return Err(io::Error::other("invalid local application data folder"));
+    }
+    Ok(local.join("nearshell").join(bundle))
+}
+
+/// The core's pipe: `\\.\pipe\nearshell-<user SID>-<bundle hash>-c`; holders
+/// beside it (`…-c.holder.<id>.sock`). Pipe names are machine-wide, so the
+/// user's SID keeps two accounts apart, and the owner check keeps them honest.
+#[cfg(not(feature = "nearshell-test"))]
+pub fn nearshell_socket(suffix: &str) -> io::Result<PathBuf> {
+    Ok(pipe_name("nearshell", &user_sid_text()?, suffix))
+}
+
+/// A test build's pipe, named after its scratch root (the root holds no sockets on Windows).
+#[cfg(feature = "nearshell-test")]
+pub fn nearshell_test_socket(root: &Path) -> io::Result<PathBuf> {
+    use sha2::Digest;
+    let key = root.to_string_lossy().to_lowercase();
+    let hash: String = sha2::Sha256::digest(key.as_bytes())[..4].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(pipe_name("nearshell-test", &user_sid_text()?, &hash))
+}
+
+pub fn pipe_name(prefix: &str, sid: &str, suffix: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\{prefix}-{sid}-{suffix}-c"))
+}
+
+// --- ConPTY ------------------------------------------------------------------
+
+pub(super) const CONPTY_MISSING: &str = "conpty_missing: the ConPTY this build ships (conpty\\conpty.dll, conpty\\x64\\OpenConsole.exe beside it) is missing";
+
+/// Before a core serves: the ConPTY beside it is the one this build ships,
+/// byte for byte (checked once here; terminals only find the files).
+pub fn check_conpty(exe: &Path) -> io::Result<()> {
+    use sha2::Digest;
+    let dir = exe.parent().ok_or_else(|| io::Error::other("no folder"))?;
+    for (file, want) in crate::remote_build::CONPTY {
+        let got = std::fs::read(dir.join(file)).map(|b| hex(&sha2::Sha256::digest(&b)));
+        if got.as_deref().ok() != Some(want) {
+            return Err(io::Error::other(CONPTY_MISSING));
+        }
+    }
+    Ok(())
+}
+
+/// The files an install puts in `<root>\bin`, as they sit in the staged folder.
+const LANDED: [&str; 3] = ["nhc.exe", r"conpty\conpty.dll", r"conpty\x64\OpenConsole.exe"];
+/// What an install moves aside: `<file>.nhc.old.<pid>-<8 hex>`.
+const ASIDE: &str = ".nhc.old.";
+
+/// Puts the staged folder's nhc.exe and ConPTY in `bin` as one: its ConPTY
+/// checked against the pins, each file in place moved aside, the new one
+/// moved in; any failure moves everything back. What runs now (a holder,
+/// its terminals' OpenConsole) keeps running from the moved-aside files.
+#[cfg(not(feature = "managed"))]
+pub fn land_files(staged: &Path, bin: &Path) -> io::Result<()> {
+    check_conpty(&staged.join("nhc.exe"))?;
+    let tag = format!("{}-{}", std::process::id(), &super::random_hex()[..8]);
+    let pairs: Vec<(PathBuf, PathBuf)> = LANDED.iter().map(|f| (staged.join(f), bin.join(f))).collect();
+    swap_group(&pairs, &tag)
+}
+
+/// Each (new, final) pair: the final one moved aside, the new one moved in;
+/// on failure every step so far is undone, newest first.
+pub(crate) fn swap_group(pairs: &[(PathBuf, PathBuf)], tag: &str) -> io::Result<()> {
+    use super::windows_swap::retry;
+    let aside = |p: &Path| PathBuf::from(format!("{}{ASIDE}{tag}", p.display()));
+    // (final, its moved-aside old one) for each file swapped so far.
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (new, to) in pairs {
+        let step = (|| {
+            std::fs::create_dir_all(to.parent().expect("a folder"))?;
+            let old = to.exists().then(|| aside(to));
+            if let Some(old) = &old {
+                retry(|| std::fs::rename(to, old))?;
+            }
+            if let Err(e) = retry(|| std::fs::rename(new, to)) {
+                if let Some(old) = &old {
+                    let _ = retry(|| std::fs::rename(old, to));
+                }
+                return Err(e);
+            }
+            Ok(old)
+        })();
+        match step {
+            Ok(old) => done.push((to.clone(), old)),
+            Err(e) => {
+                let mut stuck = 0;
+                for ((to, old), (new, _)) in done.iter().rev().zip(pairs.iter().rev().skip(pairs.len() - done.len())) {
+                    // The new file goes back where it was staged; the old one back in place.
+                    let back = retry(|| std::fs::rename(to, new));
+                    if let Some(old) = old
+                        && (back.is_err() || retry(|| std::fs::rename(old, to)).is_err())
+                    {
+                        stuck += 1;
+                    }
+                }
+                if stuck > 0 {
+                    return Err(io::Error::other(format!("{e}; and {stuck} file(s) could not be put back")));
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes what earlier installs moved aside, unless something still runs it.
+#[cfg(not(feature = "managed"))]
+pub fn sweep_aside(bin: &Path) {
+    for dir in [bin.to_path_buf(), bin.join("conpty"), bin.join(r"conpty\x64")] {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().contains(ASIDE) {
+                let _ = std::fs::remove_file(entry.path()); // still mapped: next time
+            }
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// --- Tokens and SIDs ---------------------------------------------------------
+
+/// A token's TOKEN_USER (the SID points into the buffer).
+fn token_user(token: HANDLE) -> io::Result<Vec<usize>> {
+    unsafe {
+        let mut n = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut n);
+        let mut user = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), n, &mut n) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(user)
+    }
+}
+
+fn sid_of(user: &[usize]) -> PSID {
+    unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+}
+
+fn process_token() -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(token as RawHandle) })
+}
+
+/// Who this thread acts as: its own token when it impersonates, else the process's.
+fn effective_token() -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } != 0 {
+        return Ok(unsafe { OwnedHandle::from_raw_handle(token as RawHandle) });
+    }
+    process_token()
+}
+
+fn sid_text(sid: PSID) -> io::Result<String> {
+    unsafe {
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(out)
+    }
+}
+
+/// This process's user, as `S-1-5-21-…`.
+pub fn user_sid_text() -> io::Result<String> {
+    let token = process_token()?;
+    sid_text(sid_of(&token_user(token.as_raw_handle() as HANDLE)?))
+}
+
+/// The SDDL of every Nearshell pipe: owned by the user whatever the creator's
+/// elevation (an elevated creator's default owner is Administrators, which
+/// the owner check would refuse), open to the user and SYSTEM, and labelled
+/// as upstream labels them: an elevated core's pipe is out of a normal
+/// process's reach.
+pub(super) fn pipe_sddl(sid: &str, level: &str) -> String {
+    format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{level})")
+}
+
+/// Whether this process is the elevated half of a UAC split token (an
+/// administrator's elevated window): it must not start the core others share.
+pub fn elevated_split_token() -> bool {
+    let Ok(token) = process_token() else { return false };
+    let mut kind = 0i32;
+    let mut n = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenElevationType,
+            (&raw mut kind).cast(),
+            size_of::<i32>() as u32,
+            &mut n,
+        )
+    };
+    ok != 0 && !implicit_start_allowed(kind)
+}
+
+/// Default (no UAC split: UAC off, the built-in Administrator, a service)
+/// and Limited (a normal window) may start the core; Full may not.
+pub(crate) fn implicit_start_allowed(elevation_type: i32) -> bool {
+    elevation_type != TokenElevationTypeFull
+}
+
+// --- Pipe owners -----------------------------------------------------------
+
+/// Why a Nearshell client would not use a pipe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PipeRefusal {
+    /// Another account owns a pipe by this name.
+    NameTaken,
+    /// The user's own core, started elevated: this process can't open it.
+    Elevated,
+    /// Access denied and its owner unreadable: either of the above.
+    Denied,
+}
+
+impl std::fmt::Display for PipeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PipeRefusal::NameTaken => "pipe_name_taken",
+            PipeRefusal::Elevated | PipeRefusal::Denied => "pipe_access_denied",
+        })
+    }
+}
+
+impl std::error::Error for PipeRefusal {}
+
+pub(super) fn refused(why: PipeRefusal) -> io::Error {
+    let kind = if why == PipeRefusal::NameTaken { io::ErrorKind::AddrInUse } else { io::ErrorKind::PermissionDenied };
+    io::Error::new(kind, why)
+}
+
+/// Whether `handle`'s owner is the user this thread acts as.
+fn owned_by_me(handle: HANDLE) -> io::Result<bool> {
+    unsafe {
+        let (mut owner, mut sd) = (null_mut(), null_mut());
+        let status = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let token = effective_token();
+        let user = token.and_then(|t| token_user(t.as_raw_handle() as HANDLE));
+        let mine = user.map(|u| EqualSid(owner, sid_of(&u)) != 0);
+        LocalFree(sd);
+        mine
+    }
+}
+
+/// An opened pipe is ours only if the user owns it: by SID, never by
+/// SDDL text (the built-in Administrator's shows as an alias).
+pub(super) fn check_owner(handle: HANDLE) -> io::Result<()> {
+    match owned_by_me(handle) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(refused(PipeRefusal::NameTaken)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Access denied opening `name`: ours elevated, or another account's.
+/// Asked by opening it again for its owner alone (this takes one of its
+/// instances for a moment).
+pub(super) fn denied(name: &[u16]) -> io::Error {
+    let h = unsafe {
+        let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        CreateFileW(name.as_ptr(), READ_CONTROL, 0, null(), OPEN_EXISTING, flags, null_mut())
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return refused(PipeRefusal::Denied);
+    }
+    let h = unsafe { OwnedHandle::from_raw_handle(h as RawHandle) };
+    refused(match owned_by_me(h.as_raw_handle() as HANDLE) {
+        Ok(true) => PipeRefusal::Elevated,
+        Ok(false) => PipeRefusal::NameTaken,
+        Err(_) => PipeRefusal::Denied,
+    })
+}
+
+/// The client error for a refused pipe, if this is one.
+pub(super) fn refusal_error(error: &io::Error) -> Option<crate::rpc::RpcError> {
+    let why = error.get_ref()?.downcast_ref::<PipeRefusal>()?;
+    let cli = crate::branding::COMMAND;
+    let (message, hint) = match why {
+        PipeRefusal::NameTaken => (
+            "another account on this computer holds the name of this core's pipe".to_string(),
+            "an administrator can end that account's processes, or that account can sign out; then retry".to_string(),
+        ),
+        PipeRefusal::Elevated => (
+            "this computer's core was started from an elevated (administrator) window: this process cannot open its pipe".into(),
+            format!("stop it from an elevated window ({cli} server stop), or retry from a normal window"),
+        ),
+        PipeRefusal::Denied => (
+            "this process cannot open the core's pipe: a core started from an elevated (administrator) window, or another account holding its name".into(),
+            format!(
+                "stop an elevated core from an elevated window ({cli} server stop), or have an administrator end the other account's processes; then retry"
+            ),
+        ),
+    };
+    Some(crate::rpc::RpcError::new(&why.to_string(), message, hint))
+}
+
+/// An elevated window does not start the core: the service's normal-integrity
+/// node could never open what it would start.
+pub(super) fn may_start_core() -> Result<(), crate::rpc::RpcError> {
+    if !elevated_split_token() {
+        return Ok(());
+    }
+    Err(crate::rpc::RpcError::new(
+        "core_unavailable",
+        "no core runs here, and an elevated (administrator) window does not start one",
+        format!(
+            "run {} from a normal window, or wait for this computer's Nearshell service to start the core",
+            crate::branding::COMMAND
+        ),
+    ))
+}
+
+// --- The root's ACL ----------------------------------------------------------
+
+const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// The rule Go and Rust share for state and core roots: owned by the user or
+/// Administrators, and no one but the user, SYSTEM and Administrators allowed in.
+pub fn acl_ok(user: &str, owner: &str, allowed: &[String]) -> bool {
+    let known = |sid: &str| sid == user || sid == SYSTEM || sid == ADMINISTRATORS;
+    (owner == user || owner == ADMINISTRATORS) && allowed.iter().all(|sid| known(sid))
+}
+
+/// `O:<user>D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;<user>)`: what the root is made with.
+fn root_sddl(sid: &str) -> String {
+    format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
+}
+
+/// The root: made private if missing (with its parents), refused if anyone
+/// else may get in. Never repaired.
+pub fn nearshell_private_root(root: &Path) -> Result<(), crate::rpc::RpcError> {
+    let insecure = || {
+        crate::rpc::RpcError::new(
+            "state_dir_insecure",
+            "the Nearshell folder of this account is open to other accounts",
+            "only this account, SYSTEM and Administrators may have access to it; fix its permissions or remove it, then retry",
+        )
+    };
+    let unusable = |e: io::Error| {
+        crate::rpc::RpcError::new(
+            "nearshell_address",
+            format!("cannot create the Nearshell folder of this account: {e}"),
+            "check the account's local application data folder",
+        )
+    };
+    let user = user_sid_text().map_err(unusable)?;
+    if !root.exists() {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(unusable)?;
+        }
+        create_private_dir(root, &user).map_err(unusable)?;
+    }
+    let (owner, allowed) = dir_security(root).map_err(|_| insecure())?;
+    if acl_ok(&user, &owner, &allowed) { Ok(()) } else { Err(insecure()) }
+}
+
+fn create_private_dir(path: &Path, sid: &str) -> io::Result<()> {
+    unsafe {
+        let sddl = wide(root_sddl(sid).as_ref());
+        let mut sd = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let made = CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &sa);
+        let err = io::Error::last_os_error();
+        LocalFree(sd);
+        match made {
+            0 if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) => Ok(()),
+            0 => Err(err),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A folder's owner and the SIDs its DACL allows anything.
+fn dir_security(path: &Path) -> io::Result<(String, Vec<String>)> {
+    unsafe {
+        let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+        let status = GetNamedSecurityInfoW(
+            wide(path.as_os_str()).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let result = (|| {
+            let owner = sid_text(owner)?;
+            // A missing DACL lets everyone in.
+            if dacl.is_null() {
+                return Ok((owner, vec!["S-1-1-0".into()]));
+            }
+            let mut size: ACL_SIZE_INFORMATION = zeroed();
+            if GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut allowed = Vec::new();
+            for i in 0..size.AceCount {
+                let mut ace: *mut c_void = null_mut();
+                if GetAce(dacl, i, &mut ace) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let header = &*ace.cast::<ACE_HEADER>();
+                match header.AceType {
+                    0 => {
+                        // ACCESS_ALLOWED_ACE: the SID starts at SidStart.
+                        let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                        allowed.push(sid_text((&raw mut (*ace).SidStart).cast())?);
+                    }
+                    1 => {} // denies only take away
+                    // Any other kind that might allow: unknown here, so not ours.
+                    _ => allowed.push(format!("ace-type-{}", header.AceType)),
+                }
+            }
+            Ok((owner, allowed))
+        })();
+        LocalFree(sd);
+        result
+    }
+}
+
+// --- Paths -------------------------------------------------------------------
+
+/// The long form of a folder Windows may name by its 8.3 short name
+/// (`C:\Users\RUNNER~1`): as is when it can't be expanded.
+pub fn long_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.into();
+    }
+    let short = wide(path.as_ref());
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetLongPathNameW(short.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return path.into();
+    }
+    String::from_utf16(&buf[..n]).unwrap_or_else(|_| path.into())
+}
+
+/// An absolute folder as a program reports one here: `C:\…` or `\\server\share\…`.
+pub fn is_absolute_folder(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || path.starts_with(r"\\")
+}
+
+/// Two folder names for the same folder: Windows ignores case.
+pub fn same_folder(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_names_are_per_user_and_bundle_and_fit() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let name = pipe_name("nearshell", sid, "445dd0fd");
+        assert_eq!(name, Path::new(r"\\.\pipe\nearshell-S-1-5-21-1004336348-1177238915-682003330-1001-445dd0fd-c"));
+        assert_eq!(
+            name.with_extension("holder.sock"),
+            Path::new(r"\\.\pipe\nearshell-S-1-5-21-1004336348-1177238915-682003330-1001-445dd0fd-c.holder.sock")
+        );
+        // The longest SID there can be (15 sub-authorities) still leaves a holder room.
+        let longest = format!("S-1-{}{}", u64::MAX, format!("-{}", u32::MAX).repeat(15));
+        let holder = pipe_name("nearshell-test", &longest, "ffffffff").with_extension("holder.sock");
+        assert!(holder.as_os_str().len() + 1 + crate::paths::HOLDER_ID + 5 <= super::super::MAX_SOCKET_PATH);
+    }
+
+    #[test]
+    fn the_pipe_is_always_the_users_and_labelled_by_elevation() {
+        assert_eq!(
+            pipe_sddl("S-1-5-21-1-2-3-1001", "HI"),
+            "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NRNW;;;HI)"
+        );
+    }
+
+    #[test]
+    fn only_an_elevated_split_token_does_not_start_the_core() {
+        assert!(implicit_start_allowed(TokenElevationTypeDefault));
+        assert!(implicit_start_allowed(TokenElevationTypeLimited));
+        assert!(!implicit_start_allowed(TokenElevationTypeFull));
+    }
+
+    #[test]
+    fn a_root_is_private_to_the_user_system_and_administrators() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(acl_ok(me, me, &v(&[SYSTEM, me])));
+        assert!(acl_ok(me, ADMINISTRATORS, &v(&[SYSTEM, ADMINISTRATORS, me])));
+        assert!(!acl_ok(me, "S-1-5-21-1-2-3-1002", &v(&[me])), "another user owns it");
+        assert!(!acl_ok(me, SYSTEM, &v(&[me])), "SYSTEM is not an owner we expect");
+        for other in ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-21-1-2-3-1002", "ace-type-9"] {
+            assert!(!acl_ok(me, me, &v(&[me, other])), "{other}");
+        }
+    }
+
+    #[test]
+    fn short_folder_names_expand_and_compare_without_case() {
+        let temp = std::env::temp_dir().display().to_string();
+        let long = long_path(&temp);
+        assert!(!long.contains('~') || !std::path::Path::new(&temp).exists(), "{long}");
+        assert_eq!(long_path(r"C:\no\such\D~1"), r"C:\no\such\D~1", "unexpandable: as is");
+        assert!(
+            is_absolute_folder(r"C:\Users\me") && is_absolute_folder(r"\\srv\share") && !is_absolute_folder("rel\\x")
+        );
+        assert!(!is_absolute_folder("/home/me"));
+        assert!(same_folder(r"C:\Users\Me", r"c:\users\me"));
+    }
+
+    #[test]
+    fn a_made_root_passes_and_an_open_one_is_refused() {
+        let base = std::env::temp_dir().join(format!("ns-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("nearshell").join("com.example");
+        nearshell_private_root(&root).unwrap();
+        nearshell_private_root(&root).unwrap();
+        let open = base.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let status =
+            std::process::Command::new("icacls").arg(&open).args(["/grant", "*S-1-5-11:(OI)(CI)R"]).output().unwrap();
+        assert!(status.status.success(), "{status:?}");
+        assert_eq!(nearshell_private_root(&open).unwrap_err().kind, "state_dir_insecure");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_group_swaps_in_whole_or_not_at_all_and_moved_aside_files_go_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("ns-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (staged, bin) = (base.join("staged"), base.join("bin"));
+        let write = |dir: &Path, text: &str| {
+            for f in LANDED {
+                std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(f), format!("{text} {f}")).unwrap();
+            }
+        };
+        let read = |dir: &Path| LANDED.map(|f| std::fs::read_to_string(dir.join(f)).unwrap_or_default());
+        let pairs = || LANDED.iter().map(|f| (staged.join(f), bin.join(f))).collect::<Vec<_>>();
+        write(&bin, "old");
+        write(&staged, "new");
+        // The last file can't be moved (held without delete sharing): nothing changes.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(bin.join(LANDED[2])).unwrap();
+        assert!(swap_group(&pairs(), "1-aaaaaaaa").is_err());
+        drop(held);
+        assert_eq!(read(&bin), LANDED.map(|f| format!("old {f}")));
+        assert_eq!(read(&staged), LANDED.map(|f| format!("new {f}")));
+        // Free: all three move in, the old ones aside; a sweep takes those.
+        swap_group(&pairs(), "1-bbbbbbbb").unwrap();
+        assert_eq!(read(&bin), LANDED.map(|f| format!("new {f}")));
+        let aside = PathBuf::from(format!("{}{ASIDE}1-bbbbbbbb", bin.join(LANDED[0]).display()));
+        assert!(aside.is_file());
+        sweep_aside(&bin);
+        assert!(!aside.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_gone_process_and_a_live_one() {
+        assert!(!process_gone(std::process::id()));
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        // Reused or not, a pid whose process ended reads as gone or as another live one.
+        let _ = process_gone(pid);
+        assert!(process_gone(u32::MAX - 3));
+    }
+}

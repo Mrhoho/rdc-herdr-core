@@ -187,7 +187,7 @@ fn first_64(s: &str) -> String {
 pub fn folder_name(path: &str, home: &str) -> String {
     let trim = |s: &str| s.trim_matches(['/', '\\']).to_string();
     let clean = trim(path);
-    if path.is_empty() || clean == trim(home) {
+    if path.is_empty() || crate::platform::same_folder(&clean, &trim(home)) {
         return "~".into();
     }
     if clean.is_empty() {
