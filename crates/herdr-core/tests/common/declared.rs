@@ -1,17 +1,17 @@
 //! A framed connection that may act for a device (Nearshell ownership tests).
 #![allow(dead_code)] // Each test binary uses part of it.
+use herdr_core::platform::Stream;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 /// Calls on channel 0, frames to attached viewers.
-pub struct Framed(BufReader<UnixStream>);
+pub struct Framed(BufReader<Stream>);
 
 impl Framed {
     /// Declaring a device first, as the host node does, if `device` is given.
     pub fn new(socket: &Path, device: Option<&str>) -> Framed {
-        let stream = UnixStream::connect(socket).unwrap();
+        let stream = herdr_core::platform::connect(socket).unwrap();
         stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
         let mut c = BufReader::new(stream);
         let mut plain = |id: u64, method: &str, params: Value| {

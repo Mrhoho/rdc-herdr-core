@@ -12,6 +12,8 @@ use std::time::Duration;
 #[path = "common/guardian.rs"]
 #[allow(dead_code)] // Its stop modes are for other builds.
 mod guardian;
+#[path = "common/os.rs"]
+mod os;
 #[path = "common/remote.rs"]
 mod remote;
 use remote::{NHC, World, build_info, error, eventually, value, variants};

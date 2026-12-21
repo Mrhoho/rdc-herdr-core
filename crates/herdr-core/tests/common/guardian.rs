@@ -1,14 +1,23 @@
-//! Test support only. A detached guardian survives SIGKILL of the test binary.
+//! Test support only. A detached guardian survives SIGKILL of the test binary
+//! (Unix). Windows has no such guardian: the test stops its core itself
+//! when it ends, and a test binary that hangs stops them all before it
+//! aborts ([`stop_all`]).
+#[cfg(unix)]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/test_session_guardian.py");
 
+#[cfg(unix)]
 pub struct Guardian {
     root: PathBuf,
     pub nonce: String,
 }
+#[cfg(unix)]
 impl Guardian {
     /// `managed`: stop the core as a managed one (`server stop` with its scratch root).
     pub fn new(root: &Path, binary: &Path, managed: bool) -> Self {
@@ -75,4 +84,79 @@ impl Guardian {
             "test_guardian_observation_failed"
         );
     }
+}
+
+/// The core of one test, stopped when it ends: its stop command and the
+/// environment that reaches it.
+#[cfg(windows)]
+pub struct Guardian {
+    cleanup: Vec<String>,
+    environment: serde_json::Value,
+    pub nonce: String,
+}
+
+/// Every guardian not yet finished, for [`stop_all`].
+#[cfg(windows)]
+static LIVE: std::sync::Mutex<Vec<(Vec<String>, serde_json::Value)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+impl Guardian {
+    /// An upstream core of `root` (`managed` cores are macOS only).
+    pub fn new(root: &Path, binary: &Path, managed: bool) -> Self {
+        assert!(!managed, "managed cores are macOS only");
+        let environment = super::os::env_json(serde_json::json!({
+            "HOME": root, "HC_SESSION": "test", "HC_SOCKET": super::os::upstream_socket(root),
+            "XDG_CONFIG_HOME": root.join("config"), "XDG_STATE_HOME": root.join("state"),
+            "XDG_RUNTIME_DIR": root.join("run"),
+        }));
+        let cleanup = vec![binary.display().to_string(), "server".into(), "stop".into()];
+        Self::with_spec(cleanup, environment)
+    }
+    /// A cleanup command of the caller's own, run with exactly `environment`.
+    #[allow(dead_code)] // Only the remote-build tests stop their core this way.
+    pub fn with_command(_root: &Path, cleanup: &[&str], environment: serde_json::Value) -> Self {
+        Self::with_spec(cleanup.iter().map(|s| s.to_string()).collect(), environment)
+    }
+    fn with_spec(cleanup: Vec<String>, environment: serde_json::Value) -> Self {
+        LIVE.lock().unwrap().push((cleanup.clone(), environment.clone()));
+        Self { cleanup, environment, nonce: herdr_core::platform::random_hex() }
+    }
+    /// Stops the core; true once its stop succeeded.
+    pub fn finish(&self) -> bool {
+        LIVE.lock().unwrap_or_else(|p| p.into_inner()).retain(|(c, e)| (c, e) != (&self.cleanup, &self.environment));
+        stop(&self.cleanup, &self.environment)
+    }
+    #[allow(dead_code)] // This helper is also included by the managed test binary.
+    pub fn observe(&self, _pids: &[i64]) {}
+}
+
+/// Stops every core a guardian still has (a hung test binary, before it aborts).
+#[cfg(windows)]
+#[allow(dead_code)] // Only binaries with a watchdog call it.
+pub fn stop_all() {
+    let live = LIVE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for (cleanup, environment) in live {
+        stop(&cleanup, &environment);
+    }
+}
+
+/// Runs `cleanup` with exactly `environment`, 40 s at most (a core's stop is
+/// bounded but not quick).
+#[cfg(windows)]
+fn stop(cleanup: &[String], environment: &serde_json::Value) -> bool {
+    let mut cmd = Command::new(&cleanup[0]);
+    cmd.args(&cleanup[1..]).env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (k, v) in environment.as_object().into_iter().flatten() {
+        cmd.env(k, v.as_str().map_or_else(|| v.to_string(), str::to_string));
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(40) {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    false
 }

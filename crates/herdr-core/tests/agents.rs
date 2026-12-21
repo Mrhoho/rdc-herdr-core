@@ -1,11 +1,13 @@
 // Nearshell: the coding agent in a terminal's foreground group, named by the
 // core. Runs as the hub's build on macOS (managed-test) and as a machine's on
 // Linux (nearshell-test): real PTYs and processes either way.
-#![cfg(all(unix, feature = "nearshell-test"))]
+#![cfg(feature = "nearshell-test")]
 
 #[allow(dead_code)] // Each build uses part of it.
 #[path = "common/guardian.rs"]
 mod guardian;
+#[path = "common/os.rs"]
+mod os;
 #[cfg(feature = "managed")]
 #[path = "common/managed.rs"]
 mod scratch;
@@ -44,9 +46,9 @@ struct Core(PathBuf, guardian::Guardian);
 #[cfg(not(feature = "managed"))]
 impl Core {
     fn new() -> Core {
-        let root = PathBuf::from(format!("/var/tmp/nr-{}", &herdr_core::platform::random_hex()[..12]));
+        let root = os::scratch("nr");
         std::fs::create_dir_all(root.join("home")).unwrap();
-        let env = json!({"PATH": "/usr/bin:/bin", "HOME": root.join("home"), "NEARSHELL_HC_TEST_ROOT": root});
+        let env = os::env_json(json!({"HOME": root.join("home"), "NEARSHELL_HC_TEST_ROOT": root}));
         let guardian = guardian::Guardian::with_command(&root, &[env!("CARGO_BIN_EXE_nhc"), "server", "stop"], env);
         let core = Core(root, guardian);
         core.json(&["server", "start"]);
@@ -56,9 +58,7 @@ impl Core {
         &self.0
     }
     fn json(&self, args: &[&str]) -> Value {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nhc"))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        let out = os::clear_env(&mut std::process::Command::new(env!("CARGO_BIN_EXE_nhc")))
             .env("NEARSHELL_HC_TEST_ROOT", &self.0)
             .env("NEARSHELL_TEST_SESSION_ID", &self.1.nonce)
             .env("HOME", self.0.join("home"))
@@ -73,7 +73,7 @@ impl Core {
         serde_json::from_slice(&out.stdout).unwrap()
     }
     fn hello(&self) -> Value {
-        let stream = herdr_core::platform::connect(&self.0.join("run/c.sock")).unwrap();
+        let stream = herdr_core::platform::connect(&herdr_core::paths::test_socket(&self.0).unwrap()).unwrap();
         herdr_core::client::call(&stream, "hello", json!({})).unwrap()
     }
 }
@@ -100,15 +100,11 @@ impl Core {
     /// `sleep`: a multicall coreutils (uutils, Ubuntu 26.04's) refuses to run
     /// under a name it does not know.
     fn named(&self, name: &str, to: &str) -> String {
-        let bin = self.root().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let path = bin.join(name);
-        std::os::unix::fs::symlink(to, &path).unwrap();
-        path.to_str().unwrap().into()
+        os::named(&self.root().join("bin"), name, to)
     }
     /// A shell line that waits until `touch(name)`.
     fn wait_for(&self, name: &str) -> String {
-        format!("while [ ! -e {} ]; do sleep 0.02; done", self.file(name).display())
+        format!("while [ ! -e {} ]; do sleep 0.02; done", os::sh_path(&self.file(name)))
     }
     fn touch(&self, name: &str) {
         std::fs::write(self.file(name), "").unwrap();
@@ -167,7 +163,7 @@ fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
     wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
     let wrapper = core.foreground(&t)["pid"].clone();
     let agent = instance_pid(&core.foreground(&t));
-    assert_eq!(unsafe { libc::kill(agent as i32, libc::SIGKILL) }, 0);
+    os::kill(agent);
     wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
     let fg = core.foreground(&t);
     assert!(fg["instance"].is_null() && fg["pid"] == wrapper, "{fg}");

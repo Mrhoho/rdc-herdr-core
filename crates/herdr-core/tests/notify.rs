@@ -1,18 +1,20 @@
 // Nearshell: agent notifications kept by the core, read, marked read and
 // muted over its socket, and watch-only connections. Runs as the hub's build
 // on macOS (managed-test) and as a machine's on Linux (nearshell-test).
-#![cfg(all(unix, feature = "nearshell-test"))]
+#![cfg(feature = "nearshell-test")]
 
 #[allow(dead_code)] // Each build uses part of it.
 #[path = "common/guardian.rs"]
 mod guardian;
+#[path = "common/os.rs"]
+mod os;
 #[cfg(feature = "managed")]
 #[path = "common/managed.rs"]
 mod scratch;
 
+use herdr_core::platform::Stream;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -45,9 +47,9 @@ struct Core(PathBuf, guardian::Guardian);
 #[cfg(not(feature = "managed"))]
 impl Core {
     fn new() -> Core {
-        let root = PathBuf::from(format!("/var/tmp/nr-{}", &herdr_core::platform::random_hex()[..12]));
+        let root = os::scratch("nr");
         std::fs::create_dir_all(root.join("home")).unwrap();
-        let env = json!({"PATH": "/usr/bin:/bin", "HOME": root.join("home"), "NEARSHELL_HC_TEST_ROOT": root});
+        let env = os::env_json(json!({"HOME": root.join("home"), "NEARSHELL_HC_TEST_ROOT": root}));
         let guardian = guardian::Guardian::with_command(&root, &[env!("CARGO_BIN_EXE_nhc"), "server", "stop"], env);
         let core = Core(root, guardian);
         core.json(&["server", "start"]);
@@ -57,12 +59,10 @@ impl Core {
         &self.0
     }
     fn socket(&self) -> PathBuf {
-        self.0.join("run/c.sock")
+        herdr_core::paths::test_socket(&self.0).unwrap()
     }
     fn json(&self, args: &[&str]) -> Value {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nhc"))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        let out = os::clear_env(&mut std::process::Command::new(env!("CARGO_BIN_EXE_nhc")))
             .env("NEARSHELL_HC_TEST_ROOT", &self.0)
             .env("NEARSHELL_TEST_SESSION_ID", &self.1.nonce)
             .env("HOME", self.0.join("home"))
@@ -94,14 +94,10 @@ impl Core {
     }
     /// `<root>/bin/<name>`, a link to `to`: a process the OS names `name`.
     fn named(&self, name: &str, to: &str) -> String {
-        let bin = self.root().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let path = bin.join(name);
-        std::os::unix::fs::symlink(to, &path).unwrap();
-        path.to_str().unwrap().into()
+        os::named(&self.root().join("bin"), name, to)
     }
     fn wait_for(&self, name: &str) -> String {
-        format!("while [ ! -e {} ]; do sleep 0.02; done", self.file(name).display())
+        format!("while [ ! -e {} ]; do sleep 0.02; done", os::sh_path(&self.file(name)))
     }
     fn touch(&self, name: &str) {
         std::fs::write(self.file(name), "").unwrap();
@@ -111,7 +107,7 @@ impl Core {
     }
     /// A plain connection, declared for `device` (watching only, if `watch`).
     fn plain(&self, declare: Option<(&str, bool)>) -> Plain {
-        let stream = UnixStream::connect(self.socket()).unwrap();
+        let stream = herdr_core::platform::connect(&self.socket()).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut plain = Plain(BufReader::new(stream), 0);
         if let Some((device, watch)) = declare {
@@ -134,7 +130,7 @@ impl Core {
     }
 }
 
-struct Plain(BufReader<UnixStream>, u64);
+struct Plain(BufReader<Stream>, u64);
 impl Plain {
     fn call(&mut self, method: &str, params: Value) -> Value {
         self.1 += 1;
@@ -192,7 +188,7 @@ fn an_agent_past_the_ninth_terminal_is_an_activity() {
     read_all(&mut c);
     // Past t9 addresses take letters: the twentieth terminal is t1b.
     for _ in 0..19 {
-        core.run(&["/bin/sh", "-c", "exit 0"]);
+        core.run(&[if cfg!(windows) { "sh" } else { "/bin/sh" }, "-c", "exit 0"]);
     }
     let claude = core.named("claude", "/bin/sh");
     let t = core.run(&[&claude, "-c", "read x"]);
@@ -284,14 +280,14 @@ fn a_mute_applies_only_against_the_policy_it_was_chosen_from() {
 #[test]
 fn a_subscriber_hears_the_latest_revision() {
     let core = Core::new();
-    let stream = UnixStream::connect(core.socket()).unwrap();
+    let stream = herdr_core::platform::connect(&core.socket()).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut c = BufReader::new(stream);
     writeln!(c.get_mut(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"framed": true}}))
         .unwrap();
     let mut reply = String::new();
     c.read_line(&mut reply).unwrap();
-    let call = |c: &mut BufReader<UnixStream>, method: &str| {
+    let call = |c: &mut BufReader<Stream>, method: &str| {
         let line = json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": {}});
         c.get_mut()
             .write_all(&herdr_core::wire::encode(0, herdr_core::wire::DATA, line.to_string().as_bytes()))
@@ -372,7 +368,7 @@ fn a_devices_new_watch_ends_its_previous_one() {
 /// A framed connection: a thread reads its frames (granting credit for
 /// stream data) and hands them over with when they came.
 struct Framed {
-    write: UnixStream,
+    write: Stream,
     frames: std::sync::mpsc::Receiver<(Instant, u32, u8, Vec<u8>)>,
     id: u64,
 }

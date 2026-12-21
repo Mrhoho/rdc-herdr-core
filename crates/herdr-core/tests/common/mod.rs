@@ -2,10 +2,11 @@
 
 pub mod framed;
 pub mod guardian;
+pub mod os;
 
+use herdr_core::platform::Stream;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,9 +19,11 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_herdr-core");
 pub const BYTES: &str = "stty raw -echo; while :; do dd bs=1 count=1 2>/dev/null | od -An -tx1; done";
 
 /// The folder tests put their scratch data in: `HC_TEST_TMPDIR` if set, else
-/// /var/tmp, whose short path keeps socket paths under the macOS limit.
+/// /var/tmp, whose short path keeps socket paths under the macOS limit
+/// (Windows: the temp folder).
 pub fn test_tmp() -> PathBuf {
-    std::env::var_os("HC_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
+    let here = if cfg!(windows) { std::env::temp_dir() } else { "/var/tmp".into() };
+    std::env::var_os("HC_TEST_TMPDIR").map_or(here, Into::into)
 }
 
 /// An isolated core: its own HC_SESSION and XDG dirs under [`test_tmp`].
@@ -43,6 +46,8 @@ impl Session {
                 std::thread::sleep(Duration::from_secs(limit));
                 eprintln!("test binary still running after {limit} s: cleaning up and aborting");
                 // The detached guardian owns cleanup, even if this binary is SIGKILLed.
+                #[cfg(windows)]
+                guardian::stop_all();
                 std::process::abort();
             });
         });
@@ -53,7 +58,12 @@ impl Session {
         }
         // Sends don't wait for fake agents to settle unless a test asks.
         let guardian = guardian::Guardian::new(&root, std::path::Path::new(BIN), false);
-        Session { root, env: vec![("HC_SETTLE_MS".into(), "0".into())], bin: BIN.into(), guardian }
+        let mut env = vec![("HC_SETTLE_MS".to_string(), "0".to_string())];
+        // Windows: pipe names are machine-wide, so each core gets its own.
+        if cfg!(windows) {
+            env.push(("HC_SOCKET".into(), os::upstream_socket(&root).display().to_string()));
+        }
+        Session { root, env, bin: BIN.into(), guardian }
     }
 
     pub fn cmd(&self) -> Command {
@@ -63,8 +73,12 @@ impl Session {
     /// Any program with this session's environment (its HOME, XDG dirs, env).
     pub fn program(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
-        cmd.env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+        let path = std::env::var("PATH").unwrap_or_default();
+        // Windows: the Unix tools the tests' scripts use come first.
+        #[cfg(windows)]
+        let path = format!("{};{path}", os::unix_tools().display());
+        os::clear_env(&mut cmd)
+            .env("PATH", path)
             .env("HOME", &self.root)
             .env("HC_SESSION", "test")
             .env("NEARSHELL_TEST_SESSION_ID", &self.guardian.nonce)
@@ -81,6 +95,7 @@ impl Session {
 
     /// Runs `hc`, retrying while a binary copied by a test is briefly held open by
     /// a process another test thread is starting ("text file busy").
+    #[cfg(unix)]
     fn try_hc(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut tries = 0;
         loop {
@@ -92,6 +107,12 @@ impl Session {
                 result => return result,
             }
         }
+    }
+
+    /// Runs `hc` (Windows has no "text file busy").
+    #[cfg(windows)]
+    fn try_hc(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.cmd().args(args).stdin(Stdio::null()).output()
     }
 
     /// Runs `hc` with `input` piped into it.
@@ -125,16 +146,16 @@ impl Session {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.root.join("run/herdr-core/test.sock")
+        os::upstream_socket(&self.root)
     }
 
     pub fn connect_ok(&self) -> bool {
-        UnixStream::connect(self.socket()).is_ok()
+        herdr_core::platform::connect(&self.socket()).is_ok()
     }
 
     /// A raw plain-mode connection to an already running core.
     pub fn connect(&self) -> Conn {
-        let stream = UnixStream::connect(self.socket()).unwrap();
+        let stream = herdr_core::platform::connect(&self.socket()).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         Conn { reader: BufReader::new(stream.try_clone().unwrap()), writer: stream }
     }
@@ -164,8 +185,8 @@ pub fn next_event(conn: &mut Conn, mut want: impl FnMut(&Value) -> bool) -> Valu
 }
 
 pub struct Conn {
-    pub reader: BufReader<UnixStream>,
-    pub writer: UnixStream,
+    pub reader: BufReader<Stream>,
+    pub writer: Stream,
 }
 
 impl Conn {
@@ -186,6 +207,7 @@ impl Conn {
 /// later calls in); `noisy-` targets print a banner before anything. While
 /// `<local root>/down` exists, nothing can be reached. HC_TEST_SSH_DELAY
 /// (seconds) makes every login take that long, like a real one.
+#[cfg(unix)]
 pub fn fake_ssh(local: &Session, hosts: &[(&str, &Session)]) -> (String, String) {
     let mut cases = String::new();
     for (host, s) in hosts {
@@ -240,6 +262,7 @@ pub fn script(s: &Session, body: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 /// A named executable fixture, so reporting agents are distinct from root shells.
 pub fn executable(s: &Session, source: &str) -> String {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -254,6 +277,7 @@ pub fn touch(s: &Session, name: &str) {
     std::fs::write(s.root.join(name), "").unwrap();
 }
 
+#[cfg(unix)]
 /// Writes hc to `to` as another build, the way an update brings one: on Linux
 /// a copy is the same build, so the copy gets another linker build id.
 pub fn write_new_build(to: &std::path::Path) {
@@ -277,6 +301,7 @@ pub fn wait_until_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> boo
     }
 }
 
+#[cfg(unix)]
 pub fn pid_alive(pid: i64) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }

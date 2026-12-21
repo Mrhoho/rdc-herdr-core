@@ -1,4 +1,5 @@
-#![cfg(all(unix, feature = "nearshell"))]
+// Windows: the test build (its root's own pipe).
+#![cfg(all(feature = "nearshell", any(unix, feature = "nearshell-test")))]
 
 #[path = "common/declared.rs"]
 mod declared;
@@ -9,6 +10,9 @@ mod guardian;
 #[cfg(feature = "managed-test")]
 #[path = "common/guardian.rs"]
 mod guardian;
+#[cfg(not(feature = "managed"))]
+#[path = "common/os.rs"]
+mod os;
 #[cfg(not(feature = "managed"))]
 #[path = "common/remote.rs"]
 mod remote;
@@ -71,11 +75,11 @@ impl Core {
 }
 
 /// One plain connection: calls answered in order, then events after a subscribe.
-struct Conn(BufReader<std::os::unix::net::UnixStream>);
+struct Conn(BufReader<herdr_core::platform::Stream>);
 
 impl Conn {
     fn new(s: &Core) -> Conn {
-        Conn(BufReader::new(std::os::unix::net::UnixStream::connect(s.socket()).unwrap()))
+        Conn(BufReader::new(herdr_core::platform::connect(&s.socket()).unwrap()))
     }
     fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -377,9 +381,11 @@ fn panes_follow_their_terminals() {
     let mut c = Conn::new(&s);
     let edit =
         json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});
-    c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "cwd": "/"}}));
+    // A folder outside home is named by its path's end (Unix: the root, "/").
+    let (cwd, name) = if cfg!(windows) { (r"C:\Windows", "Windows") } else { ("/", "/") };
+    c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "cwd": cwd}}));
     // An automatic name follows the first terminal's folder.
-    until(&mut c, "named after its folder", |l| l["spaces"][0]["name"] == "/");
+    until(&mut c, "named after its folder", |l| l["spaces"][0]["name"] == name);
     // A helper started from it joins its tab.
     c.call(2, "terminal.run", json!({"argv": ["sleep", "100"], "parent": "t1"}));
     let joined = until(&mut c, "the helper joined", |l| {
@@ -519,6 +525,37 @@ fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
 }
 
 #[test]
+fn a_terminal_past_the_ninth_is_placed_and_owned_by_its_address() {
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let s = Core::start();
+    for _ in 0..20 {
+        s.cli(&["run", "--bg", "sleep", "100"]);
+    }
+    // Addresses go t9, t10, ... t1a is not one (no vowels): the 20th is t1b.
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let unplaced = phone.call("layout.get", json!({}))["result"]["unplaced"].clone();
+    let addresses: Vec<&str> = unplaced.as_array().unwrap().iter().map(|i| i["address"].as_str().unwrap()).collect();
+    assert_eq!(addresses.len(), 20, "{unplaced}");
+    assert!(addresses.contains(&"t10") && !addresses.contains(&"t1a"), "{addresses:?}");
+    let identity = unplaced.as_array().unwrap().iter().find(|i| i["address"] == "t1b").unwrap().clone();
+    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
+    assert_eq!(placed["spaces"][0]["tabs"][0]["root"]["terminal"], identity);
+    assert_eq!(placed["unplaced"].as_array().unwrap().len(), 19);
+    // Its owner alone types into it; another device may still type into one it does not own.
+    let mut other = Conn::new(&s);
+    other.call(1, "connection.declare", json!({"device": OTHER, "role": "admin"}));
+    let refused = other.call(2, "terminal.keys", json!({"terminal": "t1b", "keys": ["a"]}));
+    assert_eq!(refused["error"]["data"]["kind"], "not_owner", "{refused}");
+    assert!(other.call(3, "terminal.keys", json!({"terminal": "t10", "keys": ["a"]}))["result"].is_object());
+    let typed = phone.call("terminal.keys", json!({"terminal": "t1b", "keys": ["a"]}));
+    assert!(typed["result"].is_object(), "{typed}");
+    // Taken back by this machine's user, by the same address.
+    assert_eq!(s.cli(&["takeover", "work"])["owners"], json!({}));
+    assert_eq!(s.cli(&["get", "t1b"])["state"], "live");
+}
+
+#[test]
 fn a_viewer_that_may_not_size_its_terminal_is_painted_at_the_size_it_has() {
     let s = Core::start();
     s.cli(&["run", "--bg", "cat"]);
@@ -599,7 +636,10 @@ fn layout_file(s: &Core) -> PathBuf {
         }
         None
     }
+    #[cfg(unix)]
     let root = s.socket().parent().unwrap().parent().unwrap().to_path_buf();
+    #[cfg(windows)]
+    let root = s.0.root.clone();
     find(&root).expect("the core saved its layout")
 }
 

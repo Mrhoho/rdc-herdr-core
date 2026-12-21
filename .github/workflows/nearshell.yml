@@ -275,11 +275,11 @@ jobs:
         run: |
           t=x86_64-pc-windows-gnu d=../win-target
           export ZIG="$(command -v zig)" CARGO_ZIGBUILD_ZIG_PATH="$(command -v zig)"
-          mkdir -p dist/default dist/nearshell-test dist/unit
+          mkdir -p dist/default dist/nearshell-test dist/unit dist/variants
           cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --bin herdr-core
           cp $d/$t/debug/herdr-core.exe dist/default/
-          cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --bin herdr-core
-          cp $d/$t/debug/herdr-core.exe dist/nearshell-test/
+          cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --bin herdr-core --bin nhc
+          cp $d/$t/debug/herdr-core.exe $d/$t/debug/nhc.exe dist/nearshell-test/
           # The lib's unit tests (the integration tests build natively on Windows).
           cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --tests \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
@@ -289,6 +289,17 @@ jobs:
               if m.get("reason") == "compiler-artifact" and m["target"]["kind"] == ["lib"] and m["profile"]["test"]:
                   print(m["executable"])' "$RUNNER_TEMP/tests.json")
           cp "$unit" dist/unit/herdr-core-lib-tests.exe
+          # Builds of differing identity for the install tests (scripts/check-remote.sh's).
+          variant() {
+            NEARSHELL_CORE_RELEASE_SEQ=$2 NEARSHELL_CORE_COMMIT=$(printf "%040d" "$3") NEARSHELL_CORE_BUNDLE_ID=$4 \
+              NEARSHELL_CORE_PATCHSET=check-remote NEARSHELL_CORE_CONFIG=dev \
+              cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --bin nhc
+            cp $d/$t/debug/nhc.exe "dist/variants/nhc-$1.exe"
+          }
+          variant cur 2 1 com.nearshell.remote-test
+          variant old 1 0 com.nearshell.remote-test
+          variant fork 2 9 com.nearshell.remote-test
+          variant other 2 1 com.nearshell.remote-test-other
           cp -r "$RUNNER_TEMP/nhc-win" dist/product
           sha256sum dist/*/*.exe | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -333,7 +344,7 @@ jobs:
         run: Get-Command sh, python, python3 -ErrorAction SilentlyContinue | Format-Table Name, Source
       - name: Import tables
         run: |
-          python scripts/check-imports.py --env gnu xbuild/product/nhc.exe xbuild/default/herdr-core.exe xbuild/nearshell-test/herdr-core.exe
+          python scripts/check-imports.py --env gnu xbuild/product/nhc.exe xbuild/default/herdr-core.exe xbuild/nearshell-test/herdr-core.exe xbuild/nearshell-test/nhc.exe
           if ($LASTEXITCODE) { throw "an exe imports what Windows does not ship" }
       # The product with its release features and toolchain: identity, a
       # terminal on its ConPTY, a connection over its pipe, stop.
@@ -369,29 +380,45 @@ jobs:
           # What the pipe tests measured (they accept either documented outcome).
           & xbuild/unit/herdr-core-lib-tests.exe platform::windows_pipe_tests --test-threads 1 --nocapture
       - name: Upstream Windows tests (MinGW default exe)
+        # Each suite runs whatever failed before it: one run shows every failure.
+        if: ${{ !cancelled() }}
         env:
           HC_TEST_EXE_TARGET_ENV: gnu
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --test windows --no-run
+          cargo test --locked --target x86_64-pc-windows-msvc --test windows --test history --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"
           scripts/fetch-conpty.ps1 -Dest $dir
           Copy-Item -Force xbuild/default/herdr-core.exe "$dir/herdr-core.exe"
           (Get-FileHash "$dir/herdr-core.exe").Hash
-          $t = Get-ChildItem "$dir/deps/windows-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          & $t.FullName --test-threads 2
-          if ($LASTEXITCODE) { throw "tests failed" }
+          $failed = @()
+          foreach ($name in "windows", "history") {
+            $t = Get-ChildItem "$dir/deps/$name-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            & $t.FullName --test-threads 2
+            if ($LASTEXITCODE) { $failed += $name }
+          }
+          if ($failed) { throw "tests failed: $failed" }
       # After the upstream tests: this build replaces their exe.
       - name: Nearshell Windows tests (MinGW nearshell-test exe)
+        # Each suite runs whatever failed before it: one run shows every failure.
+        if: ${{ !cancelled() }}
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --features nearshell-test --test windows_nearshell --no-run
+          $suites = "windows_nearshell", "layout", "notify", "agents"
+          cargo test --locked --target x86_64-pc-windows-msvc --features nearshell-test @($suites | ForEach-Object { "--test", $_ }) --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"
           Copy-Item -Force xbuild/nearshell-test/herdr-core.exe "$dir/herdr-core.exe"
+          Copy-Item -Force xbuild/nearshell-test/nhc.exe "$dir/nhc.exe"
           (Get-FileHash "$dir/herdr-core.exe").Hash
-          $t = Get-ChildItem "$dir/deps/windows_nearshell-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          & $t.FullName --test-threads 2
-          if ($LASTEXITCODE) { throw "tests failed" }
+          (Get-FileHash "$dir/nhc.exe").Hash
+          $env:NEARSHELL_REMOTE_TEST_BINS = (Resolve-Path xbuild/variants).Path
+          $failed = @()
+          foreach ($name in $suites) {
+            $t = Get-ChildItem "$dir/deps/$name-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            & $t.FullName --test-threads 2 --include-ignored
+            if ($LASTEXITCODE) { $failed += $name }
+          }
+          if ($failed) { throw "tests failed: $failed" }
 
   # One stable check name for branch protection.
   nearshell-ok:

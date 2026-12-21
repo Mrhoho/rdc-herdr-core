@@ -1,18 +1,24 @@
 //! A framed-mode test client and a viewer that renders what it receives.
 
 use super::Session;
+use herdr_core::platform::Stream;
 use herdr_core::wire;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 pub type Frame = (u32, u8, Vec<u8>);
 
 pub struct Framed {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    #[cfg(unix)]
+    reader: BufReader<Stream>,
+    /// Windows pipes have no read timeout: a thread reads, frames wait here.
+    #[cfg(windows)]
+    frames: std::sync::mpsc::Receiver<Frame>,
+    writer: Stream,
     next_id: u64,
     /// Frames read while waiting for something else.
     pub stash: VecDeque<Frame>,
@@ -21,13 +27,34 @@ pub struct Framed {
 impl Framed {
     pub fn open(s: &Session) -> Framed {
         s.json(&["server", "start"]);
-        let stream = UnixStream::connect(s.socket()).unwrap();
+        let stream = herdr_core::platform::connect(&s.socket()).unwrap();
+        #[cfg(unix)]
         let mut reader = BufReader::new(stream.try_clone().unwrap());
+        #[cfg(windows)]
+        let mut reader = stream.try_clone().unwrap();
         let mut writer = stream;
         writeln!(writer, r#"{{"jsonrpc":"2.0","id":0,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        Framed { reader, writer, next_id: 1, stash: VecDeque::new() }
+        #[cfg(unix)]
+        {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            Framed { reader, writer, next_id: 1, stash: VecDeque::new() }
+        }
+        #[cfg(windows)]
+        {
+            // The reply line, a byte at a time: frames follow it at once.
+            let mut byte = [0u8];
+            while reader.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {}
+            let (tx, frames) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Some(frame) = read_frame(&mut reader) {
+                    if tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            Framed { frames, writer, next_id: 1, stash: VecDeque::new() }
+        }
     }
 
     pub fn send(&mut self, channel: u32, kind: u8, payload: &[u8]) {
@@ -35,6 +62,13 @@ impl Framed {
     }
 
     /// The next frame from the wire, or None after `timeout`.
+    #[cfg(windows)]
+    pub fn read(&mut self, timeout: Duration) -> Option<Frame> {
+        self.frames.recv_timeout(timeout).ok()
+    }
+
+    /// The next frame from the wire, or None after `timeout`.
+    #[cfg(unix)]
     pub fn read(&mut self, timeout: Duration) -> Option<Frame> {
         self.reader.get_ref().set_read_timeout(Some(timeout)).unwrap();
         let mut header = [0u8; wire::HEADER];
@@ -65,6 +99,17 @@ impl Framed {
             self.stash.push_back(frame);
         }
     }
+}
+
+/// One whole frame, or None once the connection ends.
+#[cfg(windows)]
+fn read_frame(from: &mut Stream) -> Option<Frame> {
+    let mut header = [0u8; wire::HEADER];
+    from.read_exact(&mut header).ok()?;
+    let (channel, kind, len) = wire::decode_header(&header).ok()?;
+    let mut payload = vec![0; len];
+    from.read_exact(&mut payload).ok()?;
+    Some((channel, kind, payload))
 }
 
 pub struct Viewer {

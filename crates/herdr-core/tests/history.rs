@@ -1,6 +1,5 @@
 //! History in segments: a frozen copy read a piece at a time, only over the
 //! framed connection that opened it.
-#![cfg(unix)] // The helpers in tests/common are Unix-only.
 
 mod common;
 

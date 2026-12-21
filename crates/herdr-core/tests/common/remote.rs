@@ -1,8 +1,8 @@
-//! A scratch root of the remote build (`--features nearshell-test`, Linux), as
+//! A scratch root of the remote build (`--features nearshell-test`), as
 //! `<home>/.local/share/nearshell/<bundle>` is on a machine: empty, or with a
 //! core that `serve` runs here.
 #![allow(dead_code)] // Each test binary uses part of it.
-use super::guardian;
+use super::{guardian, os};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -20,19 +20,19 @@ pub struct World {
 }
 
 pub fn build_info(bin: &Path) -> Value {
-    value(Command::new(bin).args(["build-info", "--json"]).env_clear().output().unwrap())
+    value(os::clear_env(&mut Command::new(bin)).args(["build-info", "--json"]).output().unwrap())
 }
 
 impl World {
     /// A root no core runs in yet.
     pub fn empty(bin: &Path) -> World {
-        let dir = PathBuf::from(format!("/var/tmp/nm-{}", &herdr_core::platform::random_hex()[..8]));
+        let dir = os::scratch("nm");
         let root = dir.join("r");
         std::fs::create_dir_all(&root).unwrap();
         // Stops the core whatever build runs there (the installed binary changes).
-        let stop = dir.join("stop-nhc");
+        let stop = dir.join(os::exe("stop-nhc"));
         std::fs::copy(NHC, &stop).unwrap();
-        let env = json!({"PATH": "/usr/bin:/bin", "NEARSHELL_HC_TEST_ROOT": root});
+        let env = os::env_json(json!({"NEARSHELL_HC_TEST_ROOT": root}));
         let guardian = guardian::Guardian::with_command(&root, &[stop.to_str().unwrap(), "server", "stop"], env);
         World { dir, root, bin: bin.into(), serve: None, guardian }
     }
@@ -41,10 +41,8 @@ impl World {
     pub fn new(bin: &Path) -> World {
         let mut world = World::empty(bin);
         let log = std::fs::File::create(world.dir.join("core.log")).unwrap();
-        let serve = Command::new(bin)
+        let serve = os::clear_env(&mut Command::new(bin))
             .arg("serve")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("HOME", world.dir.join("home"))
             .env("XDG_RUNTIME_DIR", world.dir.join("run"))
             .env("NEARSHELL_HC_TEST_ROOT", &world.root)
@@ -61,7 +59,10 @@ impl World {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.root.join("run/c.sock")
+        #[cfg(unix)]
+        return self.root.join("run/c.sock");
+        #[cfg(windows)]
+        return herdr_core::paths::test_socket(&self.root).unwrap();
     }
 
     pub fn rpc(&self, method: &str, params: Value) -> Result<Value, herdr_core::rpc::RpcError> {
@@ -72,8 +73,7 @@ impl World {
     /// `<bin>` as a person's shell there runs it (a core it needs starts on its own).
     pub fn command(&self, bin: &Path) -> Command {
         let mut c = Command::new(bin);
-        c.env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        os::clear_env(&mut c)
             .env("HOME", self.dir.join("home"))
             .env("NEARSHELL_HC_TEST_ROOT", &self.root)
             .env("NEARSHELL_TEST_SESSION_ID", &self.guardian.nonce)
@@ -96,7 +96,7 @@ impl World {
 
     /// Where the core is installed in the root.
     pub fn installed(&self) -> PathBuf {
-        self.root.join("bin/nhc")
+        self.root.join("bin").join(os::exe("nhc"))
     }
 
     /// Puts `bin` (a build, or anything else) where the core is installed, swapped in whole.
@@ -110,10 +110,8 @@ impl World {
 
     /// Stops whatever core runs there, as its own stop does.
     pub fn stop(&self) {
-        let out = Command::new(self.dir.join("stop-nhc"))
+        let out = os::clear_env(&mut Command::new(self.dir.join(os::exe("stop-nhc"))))
             .args(["--json", "server", "stop"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("NEARSHELL_HC_TEST_ROOT", &self.root)
             .output()
             .unwrap();
@@ -163,7 +161,7 @@ pub fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 pub fn variants() -> [(PathBuf, Value); 4] {
     let dir = PathBuf::from(std::env::var("NEARSHELL_REMOTE_TEST_BINS").expect("run scripts/check-remote.sh"));
     ["cur", "old", "fork", "other"].map(|name| {
-        let bin = dir.join(format!("nhc-{name}"));
+        let bin = dir.join(os::exe(&format!("nhc-{name}")));
         let build = build_info(&bin);
         (bin, build)
     })
