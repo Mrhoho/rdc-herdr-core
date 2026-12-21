@@ -310,14 +310,25 @@ fn making_a_held_name_says_whose_it_is() {
         rt.block_on(async { super::AsyncListener::serve(name.into()).map(drop) })
     };
     let sid = user_sid_text().unwrap();
-    let name = pipe("held-forged");
-    let _p = make(&name, &format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;HI)"));
+    // A name each: reading the owner opens the held pipe's one instance.
+    let forged = |n: &str| {
+        let name = pipe(n);
+        let p = make(&name, &format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;HI)"));
+        (name, p)
+    };
+    let (name, _p) = forged("held-forged-h");
     assert_eq!(kind(super::listen(&name).map(drop).unwrap_err()), "pipe_name_taken");
+    let (name, _p) = forged("held-forged-c");
     assert_eq!(kind(make_async(&name).unwrap_err()), "pipe_name_taken");
-    let name = pipe("held-elevated");
-    let _p = make(&name, &pipe_sddl(&sid, "HI"));
+    let elevated = |n: &str| {
+        let name = pipe(n);
+        let p = make(&name, &pipe_sddl(&sid, "HI"));
+        (name, p)
+    };
+    let (name, _p) = elevated("held-elevated-h");
     let holder = impersonating(medium_token(), || super::listen(&name).map(drop));
     assert_eq!(kind(holder.unwrap_err()), "pipe_access_denied");
+    let (name, _p) = elevated("held-elevated-c");
     let core = impersonating(medium_token(), || make_async(&name));
     assert_eq!(kind(core.unwrap_err()), "pipe_access_denied");
 }
