@@ -64,10 +64,11 @@ most 16 MiB.
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
 A client that is done sending half-closes its socket; the core then ends the
-connection as when it closes. Windows named pipes cannot half-close: there a
-client sends END instead (`connect` does, when its input ends between two
-frames) and keeps reading until the core closes. Only Windows cores read END;
-others ignore it like any unknown channel-0 kind.
+connection as when it closes. Windows named pipes cannot half-close: a core
+that lists `input-end` in its hello features (Windows cores) reads END
+instead, and `connect` sends it when its input ends between two frames, then
+keeps reading until the core closes. Without that feature `connect` closes as
+before. Other cores ignore END like any unknown channel-0 kind.
 
 ### Attach streams
 

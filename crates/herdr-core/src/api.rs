@@ -33,6 +33,9 @@ pub const FEATURES: &[&str] = &[
     // Kept as a compatibility token: Nearshell's apps require it in the hello.
     "machine-events",
     "history-segments",
+    // Reads `wire::END` (Windows: pipes can't half-close).
+    #[cfg(windows)]
+    "input-end",
     #[cfg(feature = "nearshell")]
     "agents",
     #[cfg(feature = "nearshell")]

@@ -980,14 +980,16 @@ fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
             forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
-        // A pipe can't half-close. Framed (ended between frames): an END
-        // frame says it, and every byte the core sends until it closes still
-        // comes through. Plain: close once every request has its reply.
+        // A pipe can't half-close. Framed, ended between frames, with a core
+        // that reads END: END says it, and every byte the core sends until it
+        // closes still comes through (whichever of this and the hello's reply
+        // comes last sends it). Otherwise close once every plain request has
+        // its reply.
         if crate::platform::INPUT_END_FRAME && ended == Ended::BetweenFrames {
-            owed.awaits_close =
-                std::io::Write::write_all(&mut to_core, &crate::wire::encode(0, crate::wire::END, &[])).is_ok();
+            let next = owed.end.ended();
+            owed.end.step(next, &to_core);
         }
-        if cfg!(unix) || (owed.replies == 0 && !owed.awaits_close) {
+        if cfg!(unix) || (owed.replies == 0 && owed.end == End::Unsupported) {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
@@ -995,24 +997,87 @@ fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
     let mut out = crate::platform::console::stdout();
     let mut buf = [0u8; 64 * 1024];
     let mut counting = true;
+    let mut line = Vec::new();
     while let Ok(n @ 1..) = (&stream).read(&mut buf) {
         if std::io::Write::write_all(&mut *out, &buf[..n]).is_err() {
             break;
         }
         let mut owed = owed.lock().unwrap();
-        // Plain replies are one line each, in order.
-        for _ in buf[..n].iter().filter(|b| **b == b'\n') {
-            if !counting {
-                break;
-            }
+        // Plain replies are one line each, in order; after a framed hello its
+        // reply is the last.
+        let mut rest = &buf[..n];
+        while counting && let Some(at) = rest.iter().position(|b| *b == b'\n') {
             owed.replies = owed.replies.saturating_sub(1);
             counting = !(owed.plain_ended && owed.replies == 0);
+            if owed.framed && !counting {
+                line.extend_from_slice(&rest[..at]);
+                let reply: Value = serde_json::from_slice(&line).unwrap_or_default();
+                let reads_end = reply["result"]["features"].as_array().is_some_and(|f| f.contains(&json!("input-end")));
+                let next = owed.end.replied(reads_end);
+                owed.end.step(next, &stream);
+            }
+            line.clear();
+            rest = &rest[at + 1..];
         }
-        if cfg!(windows) && owed.input_done && owed.replies == 0 && !owed.awaits_close {
+        if counting && owed.framed {
+            line.extend_from_slice(rest);
+        }
+        if cfg!(windows) && owed.input_done && owed.replies == 0 && !owed.end.awaits_close() {
             break;
         }
     }
     Ok(())
+}
+
+/// Whether framed input ends with `wire::END` (Windows) and how far it got.
+#[derive(Default, PartialEq, Debug, Clone, Copy)]
+enum End {
+    /// Neither the hello's reply nor the end of input yet.
+    #[default]
+    Unknown,
+    /// The core reads END; the input goes on.
+    Supported,
+    /// The input ended; the hello's reply is still to come.
+    Pending,
+    /// END sent: read until the core closes.
+    Sent,
+    /// The core doesn't read END (or sending it failed): close as before.
+    Unsupported,
+}
+
+impl End {
+    /// The input ended between frames.
+    fn ended(self) -> End {
+        match self {
+            End::Unknown => End::Pending,
+            End::Supported => End::Sent,
+            other => other,
+        }
+    }
+
+    /// The framed hello's reply came: whether the core reads END.
+    fn replied(self, reads_end: bool) -> End {
+        match (self, reads_end) {
+            (_, false) => End::Unsupported,
+            (End::Pending, true) => End::Sent,
+            (End::Unknown, true) => End::Supported,
+            (other, true) => other,
+        }
+    }
+
+    /// Moves to `next`, sending END on the way to `Sent`.
+    fn step(&mut self, next: End, stream: &crate::platform::Stream) {
+        if next == End::Sent && *self != End::Sent {
+            let frame = crate::wire::encode(0, crate::wire::END, &[]);
+            *self = if std::io::Write::write_all(&mut &*stream, &frame).is_ok() { End::Sent } else { End::Unsupported };
+        } else {
+            *self = next;
+        }
+    }
+
+    fn awaits_close(self) -> bool {
+        matches!(self, End::Sent | End::Pending)
+    }
 }
 
 /// Plain-mode replies the caller is still owed.
@@ -1022,8 +1087,9 @@ struct Owed {
     /// A framed `hello` or `events.subscribe` was sent: nothing after it is a plain reply.
     plain_ended: bool,
     input_done: bool,
-    /// Framed input ended with an END frame: read until the core closes.
-    awaits_close: bool,
+    /// A framed hello was sent.
+    framed: bool,
+    end: End,
 }
 
 /// How the caller's input ended.
@@ -1050,16 +1116,17 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
             line.push(b'\n');
         }
         let (answered, last) = plain_line(&line);
+        let framed = last && line_is_framed_hello(&line);
         {
             let mut owed = owed.lock().unwrap();
             owed.replies += usize::from(answered);
             owed.plain_ended |= last;
+            owed.framed |= framed;
         }
         if to.write_all(&line).is_err() {
             return Ended::Plain;
         }
         if last {
-            let framed = line_is_framed_hello(&line);
             let mut frames = Frames::default();
             let whole = pump(from, to, |bytes| frames.feed(bytes));
             return match framed {

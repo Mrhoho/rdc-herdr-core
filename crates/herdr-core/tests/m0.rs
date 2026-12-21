@@ -272,3 +272,63 @@ fn read_frame(r: &mut impl Read) -> (u32, u8, Vec<u8>) {
     r.read_exact(&mut payload).unwrap();
     (channel, kind, payload)
 }
+
+/// The goodbye: a framed caller that has read every reply and then closes its
+/// input sees `connect` exit cleanly (the same case on Unix and Windows).
+#[test]
+fn a_framed_caller_that_read_its_replies_ends_cleanly_when_its_input_ends() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut child = s
+        .cmd()
+        .arg("connect")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    std::io::Write::write_all(
+        &mut stdin,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n",
+    )
+    .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+    let hello: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(hello["result"]["framed"], true, "{hello}");
+    // Windows pipes can't half-close: the core says it reads END instead.
+    let reads_end = hello["result"]["features"].as_array().unwrap().contains(&json!("input-end"));
+    assert_eq!(reads_end, cfg!(windows), "{hello}");
+    for id in 2..22 {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": "server.status"});
+        std::io::Write::write_all(
+            &mut stdin,
+            &herdr_core::wire::encode(0, herdr_core::wire::DATA, req.to_string().as_bytes()),
+        )
+        .unwrap();
+    }
+    let mut ids: Vec<u64> = (2..22)
+        .map(|_| {
+            let mut header = [0u8; herdr_core::wire::HEADER];
+            std::io::Read::read_exact(&mut stdout, &mut header).unwrap();
+            let (channel, kind, len) = herdr_core::wire::decode_header(&header).unwrap();
+            let mut payload = vec![0; len];
+            std::io::Read::read_exact(&mut stdout, &mut payload).unwrap();
+            assert_eq!((channel, kind), (0, herdr_core::wire::DATA));
+            serde_json::from_slice::<Value>(&payload).unwrap()["id"].as_u64().unwrap()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, (2..22).collect::<Vec<u64>>());
+    drop(stdin);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait()));
+    let status =
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("connect did not exit after its input ended");
+    assert!(status.unwrap().success());
+    // Nothing more came after the replies.
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut stdout, &mut rest).unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+}

@@ -182,3 +182,16 @@ fn connect_tells_whether_framed_input_ended_between_frames() {
     assert_eq!(ended(subscribe.as_bytes()), Ended::Plain);
     assert_eq!(ended(b"{\"id\":1,\"method\":\"terminal.list\"}\n"), Ended::Plain);
 }
+
+#[test]
+fn connect_ends_framed_input_with_end_only_for_a_core_that_reads_it() {
+    // Input first, then the reply; and the other way round.
+    assert_eq!(End::Unknown.ended().replied(true), End::Sent);
+    assert_eq!(End::Unknown.replied(true).ended(), End::Sent);
+    // A core that doesn't read END (older, or not Windows): close as before.
+    assert_eq!(End::Unknown.ended().replied(false), End::Unsupported);
+    assert_eq!(End::Unknown.replied(false).ended(), End::Unsupported);
+    // Waiting for the reply, or for the core to close after END: keep reading.
+    assert!(End::Pending.awaits_close() && End::Sent.awaits_close());
+    assert!(!End::Unknown.awaits_close() && !End::Supported.awaits_close() && !End::Unsupported.awaits_close());
+}
