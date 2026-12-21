@@ -103,18 +103,22 @@ impl Core {
         os::named(&self.root().join("bin"), name, to)
     }
     /// A shell line that waits until `touch(name)`.
+    #[cfg_attr(windows, allow(dead_code))] // Its tests are Unix only.
     fn wait_for(&self, name: &str) -> String {
         format!("while [ ! -e {} ]; do sleep 0.02; done", os::sh_path(&self.file(name)))
     }
+    #[cfg_attr(windows, allow(dead_code))]
     fn touch(&self, name: &str) {
         std::fs::write(self.file(name), "").unwrap();
     }
+    #[cfg_attr(windows, allow(dead_code))]
     fn file(&self, name: &str) -> PathBuf {
         self.root().join(format!("go-{name}"))
     }
 }
 
 /// A fake agent's arguments: wait, with no child, until killed.
+#[cfg_attr(windows, allow(dead_code))]
 const WAITS: &str = "-c 'read x'";
 
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -156,6 +160,10 @@ fn hello_says_the_core_names_agents() {
 }
 
 #[test]
+// Unix: on Windows, Git's sh (MSYS) runs a program from a short-lived
+// process of its own, so the program's Windows parent is gone and the shell
+// is not its parent there; a Windows shell is below.
+#[cfg(unix)]
 fn an_agent_started_by_a_wrapper_is_named_with_its_own_process() {
     let core = Core::new();
     let claude = core.named("claude", "/bin/sh");
@@ -170,6 +178,10 @@ fn an_agent_started_by_a_wrapper_is_named_with_its_own_process() {
 }
 
 #[test]
+// Unix: on Windows, Git's sh (MSYS) runs a program from a short-lived
+// process of its own, so the program's Windows parent is gone and the shell
+// is not its parent there; a Windows shell is below.
+#[cfg(unix)]
 fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
     let core = Core::new();
     let claude = core.named("claude", "/bin/sh");
@@ -185,6 +197,8 @@ fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
 }
 
 #[test]
+// Unix: Windows runtimes start their scripts by other paths (not named yet).
+#[cfg(unix)]
 fn a_script_runtime_names_the_agent_by_its_script() {
     let core = Core::new();
     let node = core.named("node", "/bin/sh");
@@ -199,6 +213,8 @@ fn a_script_runtime_names_the_agent_by_its_script() {
 }
 
 #[test]
+// Unix: Windows has no exec (a program replacing itself is a new process there).
+#[cfg(unix)]
 fn an_exec_into_another_agent_renames_it_and_a_prompt_has_none() {
     let core = Core::new();
     let codex = core.named("codex", "/bin/sh");
@@ -218,4 +234,23 @@ fn an_exec_into_another_agent_renames_it_and_a_prompt_has_none() {
     wait_until("back at the prompt", || core.foreground(&t)["pid"] == program);
     let fg = core.foreground(&t);
     assert!(fg["agent"].is_null() && fg["instance"].is_null(), "{fg}");
+}
+
+/// Windows: a pseudo console has no process groups. What a shell started
+/// last is in front: an agent cmd started is named by its own process, not
+/// the shell's, and not once it ended.
+#[test]
+#[cfg(windows)]
+fn on_windows_an_agent_a_shell_started_is_named_until_it_ends() {
+    let core = Core::new();
+    let claude = core.named("claude", "/bin/sh").replace('/', "\\");
+    let t = core.run(&["cmd", "/c", &format!("{claude} -c \"read x\" & ping -n 300 127.0.0.1 >NUL")]);
+    wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
+    let shell = core.json(&["get", &t])["pid"].as_i64().unwrap();
+    let agent = instance_pid(&core.foreground(&t));
+    assert_ne!(agent, shell, "the agent's process, not the shell's");
+    os::kill(agent);
+    wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
+    let fg = core.foreground(&t);
+    assert!(fg["instance"].is_null() && fg["pid"].as_i64() != Some(agent), "{fg}");
 }

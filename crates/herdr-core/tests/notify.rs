@@ -502,8 +502,9 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
         page["activities"].as_array().unwrap().iter().find(|a| a["terminal"] == t).cloned()
     };
     wait_until("the activity working", || activity(&mut c).is_some_and(|a| a["status"] == "working"));
-    // Whatever was due for the start is out.
-    sub.notifies(channel, Instant::now() + Duration::from_millis(1500));
+    // Whatever was due for the start is out (Windows starts the shell's tools slower).
+    let settle = if cfg!(windows) { 4000 } else { 1500 };
+    sub.notifies(channel, Instant::now() + Duration::from_millis(settle));
     core.touch("spin");
     let start = Instant::now();
     wait_until("the spinner done", || core.file("spun").exists());
