@@ -269,3 +269,29 @@ fn another_account_holding_the_name_is_reported_as_holding_it() {
     }
     drop(squatter);
 }
+
+fn paths_at(name: &Path) -> crate::paths::Paths {
+    let dir = std::env::temp_dir();
+    crate::paths::Paths { socket: name.into(), holder_socket: name.into(), state: dir.clone(), config: dir }
+}
+
+/// Stop, restart and install ask whether a core runs: one that is there but
+/// refuses this caller is said so, never taken for none.
+#[test]
+fn a_core_that_is_there_but_refuses_is_not_taken_for_none() {
+    assert!(crate::client::existing(&paths_at(&pipe("nobody"))).unwrap().is_none());
+    if !super::windows_nearshell::elevated() {
+        eprintln!("not elevated: no forged owner or HI pipe to make");
+        return;
+    }
+    let sid = user_sid_text().unwrap();
+    let name = pipe("forged");
+    let _p = make(&name, &format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;HI)"));
+    let e = crate::client::existing(&paths_at(&name)).map(|s| s.is_some()).unwrap_err();
+    assert_eq!(e.kind, "pipe_name_taken", "{}", e.message);
+    let name = pipe("elevated");
+    let _p = make(&name, &pipe_sddl(&sid, "HI"));
+    let e =
+        impersonating(medium_token(), || crate::client::existing(&paths_at(&name)).map(|s| s.is_some())).unwrap_err();
+    assert_eq!(e.kind, "pipe_access_denied", "{}", e.message);
+}

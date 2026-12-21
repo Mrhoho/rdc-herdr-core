@@ -77,6 +77,19 @@ pub fn connect_existing(paths: &Paths) -> Option<Stream> {
     platform::connect(&paths.socket).ok()
 }
 
+/// The running core, None when there is none; an error when something is
+/// there that is not ours to use (`platform::refusal`), never taken for none.
+pub fn existing(paths: &Paths) -> Result<Option<Stream>, RpcError> {
+    #[cfg(all(unix, feature = "nearshell"))]
+    if crate::machine_link::name().is_some() {
+        return Ok(crate::machine_link::stream(paths).ok());
+    }
+    match platform::connect(&paths.socket) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e) => platform::refusal(&e).map_or(Ok(None), Err),
+    }
+}
+
 /// Connects to this session's core, starting it if nobody is listening.
 pub fn connect_or_start(paths: &Paths) -> Result<Stream, RpcError> {
     connect_starting(paths, false)

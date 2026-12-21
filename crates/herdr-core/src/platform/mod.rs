@@ -303,6 +303,19 @@ pub fn conpty_ready(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
     }
 }
 
+/// Why something listening where the core should be is not ours to use, if
+/// so (Windows Nearshell: `pipe_access_denied`, `pipe_name_taken`); None:
+/// nobody is there, or this system tells no more.
+pub fn refusal(error: &std::io::Error) -> Option<crate::rpc::RpcError> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::refusal_error(error);
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    {
+        let _ = error;
+        None
+    }
+}
+
 /// A folder's long name (Windows: not its 8.3 short one), as is elsewhere.
 #[cfg(all(feature = "nearshell", not(windows)))]
 pub fn long_path(path: &str) -> String {

@@ -193,8 +193,9 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     sweep(bin, staged);
     // A copy lands with all it needs beside it (Windows: its ConPTY).
     crate::platform::conpty_ready(staged)?;
-    // The running core counts too: a newer one stays even when its file is gone.
-    let running = crate::client::connect_existing(paths)
+    // The running core counts too: a newer one stays even when its file is
+    // gone. One that is there but not ours to reach stops the install.
+    let running = crate::client::existing(paths)?
         .map(|stream| crate::client::call(&stream, "server.status", json!({})))
         .transpose()?
         .map(|status| serde_json::from_value::<BuildInfo>(status["build"].clone()).ok());
@@ -249,7 +250,7 @@ fn build_of(bin: &Path) -> Option<BuildInfo> {
 /// terminals stay with the holder) and must come back as the candidate. The
 /// new core starts from `<root>/bin/nhc`: this process's own path is gone.
 fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<bool, RpcError> {
-    let Some(stream) = crate::client::connect_existing(paths) else { return Ok(false) };
+    let Some(stream) = crate::client::existing(paths)? else { return Ok(false) };
     crate::client::call(&stream, "server.restart", json!({}))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let _ = std::io::Read::read_to_end(&mut &stream, &mut Vec::new());
