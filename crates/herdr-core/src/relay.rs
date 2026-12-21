@@ -39,6 +39,8 @@ pub struct Relay {
     /// The program set kitty key flags (`CSI > … u`, `CSI = … u`) or reset
     /// the terminal, until taken.
     pub kitty_set: bool,
+    /// The program popped kitty key flags (`CSI < … u`), until taken.
+    pub kitty_popped: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.
@@ -147,6 +149,9 @@ impl Relay {
                 if (seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u") || seq == b"\x1bc"
                 {
                     self.kitty_set = true;
+                }
+                if seq.starts_with(b"\x1b[<") && seq.ends_with(b"u") {
+                    self.kitty_popped = true;
                 }
                 if maybe_query {
                     let before = screen.pending_responses();
@@ -366,6 +371,7 @@ mod tests {
                 let out =
                     if split { feed_bytewise(&mut relay, &mut screen, input) } else { relay.feed(&mut screen, input) };
                 assert_eq!(relay.kitty_set, set, "{input:?}");
+                assert_eq!(relay.kitty_popped, input.starts_with(b"\x1b[<"), "{input:?}");
                 if set {
                     assert_eq!(out, input);
                 }

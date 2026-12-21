@@ -207,10 +207,11 @@ impl Core {
             if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
         let win32_input = relay.win32_input.take();
         let kitty_set = std::mem::take(&mut relay.kitty_set);
+        let kitty_changed = std::mem::take(&mut relay.kitty_popped) || kitty_set;
         // Windows: the alternate screen's flags as they stand, for repaints
         // from the primary one, once they may have changed.
         let w32 = win32_input.unwrap_or_else(|| reg.terminals.get(&id).is_some_and(|t| t.win32_input));
-        if w32 && !screen.alt_screen() && (kitty_set || was_alt || !kitty_alt.contains_key(&id)) {
+        if w32 && !screen.alt_screen() && (kitty_changed || was_alt || !kitty_alt.contains_key(&id)) {
             match screen.other_kitty_flags_in_place() {
                 Some(flags) => kitty_alt.insert(id, flags),
                 None => kitty_alt.remove(&id),

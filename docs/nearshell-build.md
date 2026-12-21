@@ -183,9 +183,9 @@ ConPTY 在每个终端开头请求 win32-input-mode（`CSI ?9001h`），core 记
 
 Ctrl+C：Windows CI 实测 9001 的 Ctrl+C 事件与 VT 的 `0x03` 都能打断 pwsh 与 cmd 里的 `ping -t`（交给 Windows 处理 Ctrl+C 的程序），所以 Ctrl+C 不单列例外，同样发 9001 事件（`tests/windows_keys.rs`）。
 
-kitty 标志残留：程序推了 kitty 标志后被杀或崩溃、没有弹出，标志会留在屏幕上，回到的 pwsh、cmd、Windows PowerShell 会把 Esc 读成文字。只对开着 9001 的终端：core 记下推标志后第一次采样时在前台的程序（pid 与创建时间）；该程序已退出、且前台回到终端自己的 shell（根 shell，在提示符处）时，在解析处于两个序列之间、且没有在拼接读取时，清掉 core 两屏的 kitty 标志（模式 47 切屏，内容与光标不变）。查看端：在线只发作用于当前屏的 `CSI =0;1u`，不切屏；另一屏也有标志（或在线那条没发出去）时再排一次整帧重绘（`Resync`），9001 终端的首帧与整帧重绘一律以 `CSI ?1049h CSI =A;1u CSI ?1049l CSI =0;1u` 开头，先把查看端两屏的标志设成 core 的再画（重绘本身只带出当前屏的标志；core 在主屏时 `A` 是它备用屏的标志，每当输出改了标志或离开备用屏时在两序列之间以模式 47 切过去读一次，在备用屏时 `A` 为 0）。推标志时前台就是 shell（推的程序已在一次采样内结束，或 shell 不等它）时不知道是谁推的，不清；推标志的程序还在而前台短暂回到 shell 时也不清。实测 pwsh、cmd、Windows PowerShell 自己不推 kitty 标志。Linux 与 macOS 上 shell 会自己推（fish），不清。
+kitty 标志残留：程序推了 kitty 标志后被杀或崩溃、没有弹出，标志会留在屏幕上，回到的 pwsh、cmd、Windows PowerShell 会把 Esc 读成文字。只对开着 9001 的终端：程序推或设了标志（`CSI > … u`、`CSI = … u`，或终端重置）后，core 记下第一次采样时在前台的程序（pid 与创建时间）；该程序已退出、且前台回到终端自己的 shell（根 shell，在提示符处）时，在解析处于两个序列之间、且没有在拼接读取时，清掉 core 两屏的 kitty 标志（模式 47 切屏，内容与光标不变）。查看端：在线只发作用于当前屏的 `CSI =0;1u`，不切屏；另一屏也有标志（或在线那条没发出去）时再给它一次整帧重绘：用 marks 的查看端排 `Resync`，不用 marks 的把首帧作为数据发给它（同落后时的做法），正等改尺寸重绘的查看端不另发（那次重绘带出）；9001 终端的首帧与整帧重绘一律以 `CSI ?1049h CSI =A;1u CSI ?1049l CSI =0;1u` 开头，先把查看端两屏的标志设成 core 的再画（重绘本身只带出当前屏的标志；core 在主屏时 `A` 是它备用屏的标志，每当输出推、弹、设了标志，重置了终端（RIS），或离开备用屏时，在两序列之间以模式 47 切过去读一次，在备用屏时 `A` 为 0）。推标志时前台就是 shell（推的程序已在一次采样内结束，或 shell 不等它）时不知道是谁推的，不清；推标志的程序还在而前台短暂回到 shell 时也不清。实测 pwsh、cmd、Windows PowerShell 自己不推 kitty 标志。Linux 与 macOS 上 shell 会自己推（fish），不清。
 
-shell 的判定（Windows）：pwsh 与 powershell 带 `-Command`/`-c`、`-File`/`-f`、`-EncodedCommand`/`-e`、`-CommandWithArgs`/`-cwa`（不分大小写、`-` 或 `/`、可带 `:值`，接受无歧义的前缀缩写）或带一个不是参数的词时不算根 shell，同时带 `-NoExit` 仍算；`-NoLogo`、`-NoProfile`、`-ExecutionPolicy <值>` 等不影响；认不出的参数判为不是根。cmd 带 `/c`、`/r` 不算，`/k` 仍算。
+shell 的判定（Windows）：pwsh 与 powershell 带 `-Command`/`-c`、`-File`/`-f`、`-EncodedCommand`/`-e`、`-CommandWithArgs`/`-cwa`（不分大小写、`-` 或 `/`、可带 `:值`，接受无歧义的前缀缩写）或带一个不是参数的词时不算根 shell，同时带 `-NoExit` 仍算；`-NoLogo`、`-NoProfile`、`-ExecutionPolicy <值>` 等不影响；认不出的参数判为不是根。cmd 带 `/c`、`/r` 不算，`/k` 仍算。bash、sh 等 Unix shell（如 Git Bash）在 Windows 上照 Unix 的规则（带 `-c`、`--command` 或脚本即不算）。
 
 ### 平台事实
 

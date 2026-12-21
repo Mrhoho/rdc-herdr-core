@@ -242,6 +242,7 @@ fn kitty_flags_a_killed_program_left_are_cleared_when_pwsh_is_back() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     wait_until("pwsh back in front", || front_pid(&s, &t) == shell_pid);
     v.until("flags cleared", |v| v.screen.kitty_flags() == 0 && v.screen.other_kitty_flags() == 0);
+    assert!(v.screen.alt_screen(), "the viewer stays on the alternate screen the program left it on");
     // A new viewer sees the core's screens: no flags, and the screen the
     // first one shows (clearing switched nobody's).
     let mut fresh = Viewer::attach(&s, &t, 100, 30, json!({}));
