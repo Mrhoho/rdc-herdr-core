@@ -144,7 +144,7 @@ python3 -B scripts/build-windows.py --commit "$(git rev-parse HEAD)" --patchset 
 
 驱动用与 `build-remote.py` 相同的干净快照与身份规则，构建前断言工具链版本（同一个 Zig 既编 Ghostty 又做链接），以 `cargo zigbuild` 编 `x86_64-pc-windows-gnu` 的 `nhc.exe`，用 `scripts/check-imports.py --env gnu` 检查导入表（普通与延迟加载，DLL 须在写死的 Windows 自带名单内；MinGW 另许 UCRT；VC++ 与 MinGW 运行库一律拒绝），放上 ConPTY（`fetch-conpty.py`），写 `manifest.json`（`os`、`target`、`build`、`executed:false`、各文件 sha256、导入的 DLL、源码、驱动 hash、工具链、profile）。
 
-CI：`windows-build`（Linux）按 `--pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。
+CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。
 
 ## 远端 core 的安装（`nhc install`）
 
