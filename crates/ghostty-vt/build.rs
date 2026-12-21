@@ -56,11 +56,13 @@ fn main() {
     assert!(status.success(), "zig build of libghostty-vt failed: {status}");
 
     // Keep only the static archive in the search path so the linker can't pick
-    // the shared one. On Windows (MSVC) the static one has its own name.
+    // the shared one. On Windows the static one has its own name, and MinGW
+    // linkers look for it as lib<name>.a.
     let lib = out.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
     let name = if windows { "ghostty-vt-static.lib" } else { "libghostty-vt.a" };
-    std::fs::copy(out.join("zig-out/lib").join(name), lib.join(name)).unwrap();
+    let linked = if windows && target.ends_with("-gnu") { "libghostty-vt-static.a" } else { name };
+    std::fs::copy(out.join("zig-out/lib").join(name), lib.join(linked)).unwrap();
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static={}", if windows { "ghostty-vt-static" } else { "ghostty-vt" });
 }

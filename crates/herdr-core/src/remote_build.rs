@@ -138,9 +138,12 @@ mod tests {
 
     #[test]
     fn the_conpty_pins_are_the_fetch_scripts_pins() {
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        for script in ["fetch-conpty.ps1", "fetch-conpty.py"] {
-            let text = std::fs::read_to_string(scripts.join(script)).unwrap();
+        // Compiled in: the test may run on another machine than it was built on.
+        let scripts = [
+            ("fetch-conpty.ps1", include_str!("../../../scripts/fetch-conpty.ps1")),
+            ("fetch-conpty.py", include_str!("../../../scripts/fetch-conpty.py")),
+        ];
+        for (script, text) in scripts {
             for (_, sha) in CONPTY {
                 assert!(text.contains(sha), "{script} does not pin {sha}");
             }

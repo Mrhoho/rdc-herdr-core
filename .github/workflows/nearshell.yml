@@ -94,8 +94,9 @@ jobs:
           RUST_TEST_THREADS: "4"
 
   # Linux: the remote nhc through scripts/build-remote.py, natively, with the
-  # same CI-only identity as build-managed. Windows: the default flavor (hc),
-  # as release.yml builds it, until the Windows remote build exists.
+  # same CI-only identity as build-managed. Windows: the default flavor (hc)
+  # with MSVC, as release.yml builds it (upstream's path); Nearshell's Windows
+  # nhc is windows-build and windows-test below.
   build:
     name: build (${{ matrix.name }})
     strategy:
@@ -232,11 +233,150 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Nearshell's Windows nhc, cross-built on Linux with MinGW through
+  # scripts/build-windows.py (its pinned toolchain), and with the same
+  # toolchain what windows-test runs: upstream's default exe, the
+  # nearshell-test exe and the lib's unit tests.
+  windows-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          # Nothing may land in the checkout the driver snapshots.
+          use-cache: false
+      - name: Toolchain (the driver's pins)
+        run: |
+          pin() { python3 scripts/build-windows.py --pins | python3 -c "import json, sys; print(json.load(sys.stdin)['$1'])"; }
+          rustup toolchain install "$(pin rust)" --profile minimal --target x86_64-pc-windows-gnu
+          echo "RUSTUP_TOOLCHAIN=$(pin rust)" >> "$GITHUB_ENV"
+          RUSTUP_TOOLCHAIN="$(pin rust)" cargo install --locked "cargo-zigbuild@$(pin cargo-zigbuild)"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-gnu
+          workspaces: ". -> ../win-target"
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ env.SAVE_CACHES }}
+      - name: Driver guards
+        run: python3 -B -m unittest discover -s scripts -p test_windows_release.py
+      - name: Build (nhc.exe)
+        run: |
+          python3 -B scripts/build-windows.py --commit "$(git rev-parse HEAD)" \
+            --patchset ci-unreleased --release-seq 1 --config dev --bundle-id com.nearshell.ci.agent \
+            --target-dir ../win-target --output "$RUNNER_TEMP/nhc-win"
+          cat "$RUNNER_TEMP/nhc-win/manifest.json"
+      - name: Build (test exes)
+        run: |
+          t=x86_64-pc-windows-gnu d=../win-target
+          export ZIG="$(command -v zig)" CARGO_ZIGBUILD_ZIG_PATH="$(command -v zig)"
+          mkdir -p dist/default dist/nearshell-test dist/unit
+          cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --bin herdr-core
+          cp $d/$t/debug/herdr-core.exe dist/default/
+          cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --bin herdr-core
+          cp $d/$t/debug/herdr-core.exe dist/nearshell-test/
+          # The lib's unit tests (the integration tests build natively on Windows).
+          cargo zigbuild --locked --target $t --target-dir $d -p herdr-core --features nearshell-test --tests \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+          unit=$(python3 -c 'import json, sys
+          for line in open(sys.argv[1]):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m["target"]["kind"] == ["lib"] and m["profile"]["test"]:
+                  print(m["executable"])' "$RUNNER_TEMP/tests.json")
+          cp "$unit" dist/unit/herdr-core-lib-tests.exe
+          cp -r "$RUNNER_TEMP/nhc-win" dist/product
+          sha256sum dist/*/*.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nhc-ci-windows-x86_64-gnu
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # Each cross-built exe where it runs. Test programs build natively (their
+  # paths are this machine's) and get the cross-built exe swapped in.
+  windows-test:
+    needs: windows-build
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc-paired
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: ${{ env.SAVE_CACHES }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nhc-ci-windows-x86_64-gnu
+          path: xbuild
+      - name: Tools here
+        run: Get-Command sh, python, python3 -ErrorAction SilentlyContinue | Format-Table Name, Source
+      - name: Import tables
+        run: |
+          python scripts/check-imports.py --env gnu xbuild/product/nhc.exe xbuild/default/herdr-core.exe xbuild/nearshell-test/herdr-core.exe
+          if ($LASTEXITCODE) { throw "an exe imports what Windows does not ship" }
+      # The product with its release features and toolchain: identity, a
+      # terminal on its ConPTY, a connection over its pipe, stop.
+      - name: Product smoke (nhc.exe)
+        run: |
+          $nhc = (Resolve-Path xbuild/product/nhc.exe).Path
+          & $nhc --version
+          if ($LASTEXITCODE) { throw "it does not run" }
+          $info = & $nhc build-info --json
+          $info
+          if (-not ($info -match '"config":"dev:com.nearshell.ci.agent:remote"')) { throw "not the CI identity" }
+          $out = & $nhc run --timeout 20 cmd /c echo nearshell-smoke | Out-String
+          $out
+          if (-not ($out -match 'nearshell-smoke')) { throw "no terminal output" }
+          $reply = '{"jsonrpc":"2.0","id":1,"method":"terminal.list"}' | & $nhc connect | Out-String
+          $reply
+          if (-not ($reply -match '"result"')) { throw "no reply over the pipe" }
+          & $nhc server stop
+          if ($LASTEXITCODE) { throw "stop failed" }
+      - name: Lib unit tests (MinGW)
+        run: |
+          python scripts/fetch-conpty.py --dest xbuild/unit
+          & xbuild/unit/herdr-core-lib-tests.exe --test-threads 2
+          if ($LASTEXITCODE) { throw "unit tests failed" }
+      - name: Upstream Windows tests (MinGW default exe)
+        env:
+          HC_TEST_EXE_TARGET_ENV: gnu
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --test windows --no-run
+          if ($LASTEXITCODE) { throw "build failed" }
+          $dir = "target/x86_64-pc-windows-msvc/debug"
+          scripts/fetch-conpty.ps1 -Dest $dir
+          Copy-Item -Force xbuild/default/herdr-core.exe "$dir/herdr-core.exe"
+          (Get-FileHash "$dir/herdr-core.exe").Hash
+          $t = Get-ChildItem "$dir/deps/windows-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          & $t.FullName --test-threads 2
+          if ($LASTEXITCODE) { throw "tests failed" }
+
   # One stable check name for branch protection.
   nearshell-ok:
-    needs: [managed, remote, build, build-managed]
+    needs: [managed, remote, build, build-managed, windows-build, windows-test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: '[ "${{ needs.managed.result }}" = success ] && [ "${{ needs.remote.result }}" = success ] && [ "${{ needs.build.result }}" = success ] && [ "${{ needs.build-managed.result }}" = success ]'
+      - run: '[ "${{ needs.managed.result }}" = success ] && [ "${{ needs.remote.result }}" = success ] && [ "${{ needs.build.result }}" = success ] && [ "${{ needs.build-managed.result }}" = success ] && [ "${{ needs.windows-build.result }}" = success ] && [ "${{ needs.windows-test.result }}" = success ]'

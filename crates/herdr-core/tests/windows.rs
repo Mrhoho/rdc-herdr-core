@@ -342,11 +342,19 @@ fn a_cmd_shim_gets_its_arguments_literally() {
 
 #[test]
 fn the_exe_needs_no_visual_cpp_runtime_installed() {
-    // Imported DLL names sit in the exe as plain text.
-    let exe = String::from_utf8_lossy(&std::fs::read(BIN).unwrap()).to_ascii_lowercase();
-    for dll in ["vcruntime140", "msvcp140", "api-ms-win-crt-"] {
-        assert!(!exe.contains(dll), "herdr-core.exe imports {dll}: a clean Windows can't run it");
-    }
+    // Its import tables (plain and delay-loaded) against a fixed list of DLLs
+    // Windows ships. An msvc exe links its C runtime statically; a MinGW one
+    // (cross-built on Linux, swapped in by CI, which says so) uses Windows' UCRT.
+    let env = std::env::var("HC_TEST_EXE_TARGET_ENV")
+        .unwrap_or_else(|_| if cfg!(target_env = "gnu") { "gnu" } else { "msvc" }.into());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-imports.py");
+    let out = Command::new("python").arg(script).args(["--env", &env, BIN]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "a clean Windows can't run herdr-core.exe: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

@@ -48,7 +48,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: lint
@@ -63,6 +63,16 @@ jobs:
       - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
         env:
           ZIG: ${{ github.workspace }}/scripts/zig-stub.sh
+      # Nearshell's Windows nhc: the MinGW target it is built for, with a
+      # CI-only build identity (nearshell builds require one).
+      - run: cargo clippy --locked -p herdr-core --target x86_64-pc-windows-gnu --features nearshell --all-targets -- -D warnings
+        env:
+          ZIG: ${{ github.workspace }}/scripts/zig-stub.sh
+          NEARSHELL_CORE_BUNDLE_ID: com.nearshell.ci.agent
+          NEARSHELL_CORE_COMMIT: "0000000000000000000000000000000000000001"
+          NEARSHELL_CORE_PATCHSET: ci
+          NEARSHELL_CORE_RELEASE_SEQ: "1"
+          NEARSHELL_CORE_CONFIG: dev
 
   test:
     strategy:

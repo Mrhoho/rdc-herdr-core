@@ -4,6 +4,7 @@
 The same pinned package and files as fetch-conpty.ps1, for hosts without
 PowerShell (the Windows build driver runs on Linux). Every hash is checked.
 """
+from __future__ import annotations
 
 import argparse
 import hashlib
