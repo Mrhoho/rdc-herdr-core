@@ -315,6 +315,10 @@ pub fn is_absolute_folder(path: &str) -> bool {
     path.starts_with('/')
 }
 
+/// What separates a folder's parts on this system.
+#[cfg(all(feature = "nearshell", not(windows)))]
+pub const FOLDER_SEPARATORS: &[char] = &['/'];
+
 /// Two names of the same folder (Windows ignores case).
 #[cfg(all(feature = "nearshell", not(windows)))]
 pub fn same_folder(a: &str, b: &str) -> bool {

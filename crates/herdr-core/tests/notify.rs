@@ -505,12 +505,13 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
     // Whatever was due for the start is out (Windows starts the shell's tools slower).
     let settle = if cfg!(windows) { 4000 } else { 1500 };
     sub.notifies(channel, Instant::now() + Duration::from_millis(settle));
+    let before = activity(&mut c);
     core.touch("spin");
     let start = Instant::now();
     wait_until("the spinner done", || core.file("spun").exists());
     let spun = sub.notifies(channel, Instant::now() + Duration::from_millis(300));
     assert!(start.elapsed() > Duration::from_secs(2), "the spinner ran");
-    assert_eq!(spun.len(), 0, "a spinner frame is no change: {spun:?} ({:?})", activity(&mut c));
+    assert_eq!(spun.len(), 0, "a spinner frame is no change: {spun:?} ({before:?} then {:?})", activity(&mut c));
     assert_eq!(activity(&mut c).unwrap()["title"], "Fixing build");
     core.touch("steps");
     let start = Instant::now();

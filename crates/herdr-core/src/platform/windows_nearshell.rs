@@ -609,6 +609,9 @@ pub fn is_absolute_folder(path: &str) -> bool {
         || path.starts_with(r"\\")
 }
 
+/// What separates a folder's parts here: either slash.
+pub const FOLDER_SEPARATORS: &[char] = &['\\', '/'];
+
 /// Two folder names for the same folder: Windows ignores case.
 pub fn same_folder(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()

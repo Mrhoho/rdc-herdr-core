@@ -158,7 +158,9 @@ impl Facts {
     pub fn activity(&self, core: &str, address: &str) -> Option<Activity> {
         let (agent, instance, cwd) = self.agent.as_ref()?;
         let title = text(spinner_stripped(&self.title));
-        let folder = [cwd.as_str(), self.cwd.as_str()].into_iter().find(|p| p.starts_with('/') && !p.contains('\0'));
+        let folder = [cwd.as_str(), self.cwd.as_str()]
+            .into_iter()
+            .find(|p| crate::platform::is_absolute_folder(p) && !p.contains('\0'));
         Some(Activity {
             target: crate::notify::base64(&target(core, address, self.created_ms)),
             terminal: address.into(),
@@ -192,11 +194,12 @@ pub fn spinner_stripped(title: &str) -> &str {
 
 /// A path's last component, as `URL.lastPathComponent` has it (`/` for the root).
 fn last_folder(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
+    let separators = crate::platform::FOLDER_SEPARATORS;
+    let trimmed = path.trim_end_matches(separators);
     if trimmed.is_empty() {
         return "/".into();
     }
-    trimmed.rsplit('/').next().unwrap_or_default().into()
+    trimmed.rsplit(separators).next().unwrap_or_default().into()
 }
 
 /// Shown text: control and format characters dropped, whitespace trimmed,
@@ -262,5 +265,15 @@ mod tests {
         assert_eq!(text(&flags), "🇨🇳".repeat(16));
         assert_eq!(last_folder("/"), "/");
         assert_eq!(last_folder("/a/b"), "b");
+    }
+
+    #[test]
+    fn a_project_is_the_last_folder_of_a_folder_this_system_calls_absolute() {
+        let (folder, other) = if cfg!(windows) { (r"C:\Users\a\proj\", "/a/b") } else { ("/a/proj/", r"C:\a\b") };
+        let mut facts = Facts { cwd: other.into(), ..Facts::default() };
+        facts.foreground(&serde_json::json!({"agent": "claude", "instance": "1@1", "cwd": folder}));
+        assert_eq!(facts.activity("c", "t1").unwrap().project, "proj");
+        facts.foreground(&serde_json::json!({"agent": "claude", "instance": "1@1", "cwd": other}));
+        assert_eq!(facts.activity("c", "t1").unwrap().project, "", "not absolute here");
     }
 }
