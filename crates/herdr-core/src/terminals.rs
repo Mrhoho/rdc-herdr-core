@@ -271,7 +271,7 @@ impl Registry {
                 name: new.name,
                 labels: new.labels.into_iter().filter(|(_, v)| !v.is_empty()).collect(),
                 argv: new.argv,
-                cwd: new.cwd,
+                cwd: stored_folder(new.cwd),
                 keep: new.keep,
                 last_cwd: None,
                 restart_env: BTreeMap::new(),
@@ -479,6 +479,16 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// A terminal's folder as it is kept and shown: Nearshell keeps a Windows
+/// folder by its long name, never an 8.3 short one (`C:\Users\RUNNER~1`)
+/// a caller gave. As given elsewhere.
+fn stored_folder(cwd: String) -> String {
+    #[cfg(feature = "nearshell")]
+    return crate::platform::long_path(&cwd);
+    #[cfg(not(feature = "nearshell"))]
+    cwd
+}
+
 fn check_label_key(key: &str) -> Result<(), RpcError> {
     if key.is_empty() || key.contains('=') {
         return Err(RpcError::invalid_params(format!("bad label key {key:?}")));
@@ -509,6 +519,32 @@ mod tests {
                 assert_eq!(r.terminals[&id].finished_ms.is_none(), pending);
             }
         }
+    }
+
+    /// A folder given by its 8.3 short name is kept by its long one.
+    #[cfg(all(windows, feature = "nearshell"))]
+    #[test]
+    fn a_folder_given_by_its_short_name_is_kept_by_its_long_one() {
+        use std::os::windows::ffi::OsStrExt;
+        // The temp folder itself may be named short (CI's is under RUNNER~1).
+        let temp = crate::platform::long_path(&std::env::temp_dir().display().to_string());
+        let long = format!("{}\\nearshell long folder name {}", temp.trim_end_matches('\\'), std::process::id());
+        std::fs::create_dir_all(&long).unwrap();
+        let wide: Vec<u16> = std::ffi::OsStr::new(&long).encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024)
+        } as usize;
+        let short = String::from_utf16(&buf[..n]).unwrap();
+        if n == 0 || !short.contains('~') {
+            eprintln!("no 8.3 names on this volume ({short:?}): nothing to expand");
+            std::fs::remove_dir_all(&long).unwrap();
+            return;
+        }
+        let mut r = Registry::default();
+        let id = r.create(NewTerminal { cwd: short.clone(), ..new(None) }, 0).unwrap();
+        std::fs::remove_dir_all(&long).unwrap();
+        assert_eq!(r.terminals[&id].cwd, long, "given {short}");
     }
 
     #[test]
