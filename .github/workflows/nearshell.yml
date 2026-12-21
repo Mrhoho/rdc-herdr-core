@@ -366,6 +366,8 @@ jobs:
           python scripts/fetch-conpty.py --dest xbuild/unit
           & xbuild/unit/herdr-core-lib-tests.exe --test-threads 2
           if ($LASTEXITCODE) { throw "unit tests failed" }
+          # What the pipe tests measured (they accept either documented outcome).
+          & xbuild/unit/herdr-core-lib-tests.exe platform::windows_pipe_tests --test-threads 1 --nocapture
       - name: Upstream Windows tests (MinGW default exe)
         env:
           HC_TEST_EXE_TARGET_ENV: gnu

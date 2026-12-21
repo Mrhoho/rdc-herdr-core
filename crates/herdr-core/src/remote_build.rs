@@ -98,6 +98,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix paths; Windows: on_windows_programs_find_nhc_exe_first_in_one_path_whatever_its_case
     fn programs_find_this_cores_nhc_first_and_only_once() {
         let root = Path::new("/home/me/.local/share/nearshell/com.example");
         let mut program = without_hc(env(&[("HC_SESSION", "user"), ("HC_RUNTIME", "1"), ("PATH", "/usr/bin:/bin")]));
