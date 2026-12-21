@@ -351,3 +351,64 @@ fn a_segment_outside_the_rows_is_empty() {
     assert!(source.segment(0, 0).is_empty());
     assert!(source.segment(u32::MAX, 2).is_empty());
 }
+
+/// The same output with and without kitty key flags: after clearing them,
+/// the first looks like the second, on both screens.
+fn with_and_without_kitty(steps: &[&[u8]]) -> (Terminal, Terminal) {
+    let (mut with, mut without) = (Terminal::new(40, 10, 1 << 20), Terminal::new(40, 10, 1 << 20));
+    for step in steps {
+        with.write(step);
+        if !step.ends_with(b"u") {
+            without.write(step);
+        }
+    }
+    (with, without)
+}
+
+#[test]
+fn clearing_kitty_flags_clears_both_screens_and_changes_nothing_else() {
+    let primary_active: &[&[u8]] =
+        &[b"one\r\ntwo", b"\x1b[?1049h\x1b[5;3Halt text", b"\x1b[>5u", b"\x1b[?1049l", b"\x1b[>1u", b"\r\nPS> "];
+    let alt_active: &[&[u8]] =
+        &[b"one\r\nPS> ", b"\x1b[>1u", b"\x1b[?1049h\x1b[4;2Hfull screen", b"\x1b[>11u", b"\x1b[2;7H"];
+    for (steps, alt) in [(primary_active, false), (alt_active, true)] {
+        let (mut with, without) = with_and_without_kitty(steps);
+        assert!(with.kitty_flags() != 0 && with.other_kitty_flags() != 0);
+        assert!(with.at_ground());
+        assert_eq!(with.clear_kitty_flags(), (true, true));
+        assert_eq!((with.kitty_flags(), with.other_kitty_flags(), with.alt_screen()), (0, 0, alt));
+        assert_eq!(with.paint(100), without.paint(100), "contents, cursor and modes as they were");
+        assert_eq!(with.clear_kitty_flags(), (false, false), "nothing left");
+    }
+    let mut screen = Terminal::new(40, 10, 0);
+    screen.write(b"\x1b[31");
+    assert!(!screen.at_ground());
+}
+
+#[test]
+fn a_viewer_on_the_alternate_screen_loses_stale_kitty_flags_on_both_screens_and_stays_there() {
+    // The core cleared its flags (the program that set them is gone); the
+    // viewer still has them, on both screens, and shows the alternate one.
+    let mut core = Terminal::new(40, 10, 1 << 20);
+    core.write(b"PS> \x1b[?1049hfull screen");
+    let mut viewer = Terminal::new(40, 10, 1 << 20);
+    viewer.write(b"PS> \x1b[>1u\x1b[?1049hfull screen\x1b[>11u");
+    // Online, only the current screen's: it does not switch.
+    viewer.write(b"\x1b[=0;1u");
+    assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 0, 1));
+    // A repaint alone sets only the flags that are on: the primary screen's stale ones stay.
+    let mut plain = Terminal::new(40, 10, 1 << 20);
+    plain.write(b"PS> \x1b[>1u\x1b[?1049hfull screen");
+    plain.write(&core.paint(0));
+    assert_eq!((plain.alt_screen(), plain.other_kitty_flags()), (true, 1));
+    // With the clearing first, both screens end as the core's, on the screen it shows.
+    viewer.write(Terminal::CLEAR_KITTY_KEYS);
+    viewer.write(&core.paint(0));
+    assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 0, 0));
+    assert!(viewer.plain_text().contains("full screen"));
+    // And the core's own flags come back over it.
+    core.write(b"\x1b[>3u");
+    viewer.write(Terminal::CLEAR_KITTY_KEYS);
+    viewer.write(&core.paint(0));
+    assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 3, 0));
+}

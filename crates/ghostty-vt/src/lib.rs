@@ -52,6 +52,7 @@ mod ffi {
     pub const DATA_COLS: i32 = 1;
     pub const DATA_ROWS: i32 = 2;
     pub const DATA_ACTIVE_SCREEN: i32 = 6;
+    pub const DATA_KITTY_KEYBOARD_FLAGS: i32 = 8;
     pub const DATA_SCROLLBAR: i32 = 9;
     pub const DATA_TITLE: i32 = 12;
     pub const DATA_COLOR_FOREGROUND: i32 = 18;
@@ -63,6 +64,7 @@ mod ffi {
     pub const DATA_COLOR_CURSOR_DEFAULT: i32 = 24;
     pub const DATA_COLOR_PALETTE_DEFAULT: i32 = 25;
     pub const DATA_MODE: i32 = 37;
+    pub const DATA_VT_GROUND: i32 = 38;
     pub const FORMAT_PLAIN: i32 = 0;
     pub const FORMAT_VT: i32 = 1;
     pub const POINT_ACTIVE: i32 = 0;
@@ -637,6 +639,54 @@ impl Terminal {
         let mut screen: i32 = 0;
         unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_ACTIVE_SCREEN, (&raw mut screen).cast()) };
         screen == 1
+    }
+
+    /// The active screen's kitty keyboard flags (0: the program asked for none).
+    pub fn kitty_flags(&self) -> u8 {
+        let mut flags: u8 = 0;
+        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_KITTY_KEYBOARD_FLAGS, (&raw mut flags).cast()) };
+        flags
+    }
+
+    /// Between sequences (and characters): where out-of-band sequences may go in.
+    pub fn at_ground(&self) -> bool {
+        let mut ground = false;
+        unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_VT_GROUND, (&raw mut ground).cast()) };
+        ground
+    }
+
+    /// The kitty keyboard flags of the screen that is not active (each
+    /// screen keeps its own), read from a copy.
+    pub fn other_kitty_flags(&self) -> u8 {
+        let Some(mut copy) = self.snapshot().and_then(|s| Self::restore(&s, usize::MAX)) else { return 0 };
+        copy.write(if self.alt_screen() { b"\x18\x1b[?47l" } else { b"\x18\x1b[?47h" });
+        copy.kitty_flags()
+    }
+
+    /// Before a repaint: clears a viewer's kitty keyboard flags on both
+    /// screens (a repaint only sets the screens' flags that are on, and the
+    /// alternate screen's only when it is active). The repaint erases what
+    /// switching screens here leaves.
+    pub const CLEAR_KITTY_KEYS: &'static [u8] = b"\x1b[?1049h\x1b[=0;1u\x1b[?1049l\x1b[=0;1u";
+
+    /// Clears the kitty keyboard flags of both screens and stays on the
+    /// active one, its cursor and both screens' contents as they were; at
+    /// ground only. Which had any: (active, other).
+    pub fn clear_kitty_flags(&mut self) -> (bool, bool) {
+        let (active, other) = (self.kitty_flags() != 0, self.other_kitty_flags() != 0);
+        if active {
+            self.write(b"\x1b[=0;1u");
+        }
+        if other {
+            // Mode 47 switches screens without erasing or saving: it only
+            // carries the cursor across, and back.
+            self.write(if self.alt_screen() {
+                b"\x1b[?47l\x1b[=0;1u\x1b[?47h"
+            } else {
+                b"\x1b[?47h\x1b[=0;1u\x1b[?47l"
+            });
+        }
+        (active, other)
     }
 
     /// A DEC private mode (e.g. 1004 focus reporting).
