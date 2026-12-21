@@ -140,6 +140,12 @@ pub struct HelloResult {
     pub keeps_running_after_logout: Option<bool>,
     /// Account for the administrator's loginctl enable-linger command.
     pub logout_linger_user: Option<String>,
+    /// The system this core runs on: `linux`, `macos` or `windows`.
+    pub platform: String,
+    /// True: this core and its programs end when the user signs out (Linux
+    /// without lingering; Windows, a core in a sign-in's session); false: they
+    /// keep running. Null: unknown or not applicable (macOS).
+    pub ends_at_logout: Option<bool>,
 }
 
 #[derive(Serialize, JsonSchema, Clone)]
@@ -175,6 +181,10 @@ pub struct StatusResult {
     pub keeps_running_after_logout: Option<bool>,
     /// Account for the administrator's loginctl enable-linger command.
     pub logout_linger_user: Option<String>,
+    /// The system this core runs on: `linux`, `macos` or `windows`.
+    pub platform: String,
+    /// As in hello: whether this core and its programs end when the user signs out.
+    pub ends_at_logout: Option<bool>,
     /// The launch agent that started this core (Nearshell). Null: started otherwise.
     #[cfg(feature = "managed")]
     pub launchd: Option<crate::platform::macos_agent::LaunchdInfo>,

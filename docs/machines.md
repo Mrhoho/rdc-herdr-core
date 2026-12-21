@@ -14,6 +14,10 @@ returns null, as do older cores and other OSes. Checks run in the background
 at startup, after the core's own enable attempt, and about every minute.
 Until the first check finishes, the result is null.
 This reports logout protection, not survival across a reboot.
+`hello` and `server.status` also carry `platform` (`linux`, `macos`,
+`windows`) and `ends_at_logout`: the opposite of
+`keeps_running_after_logout` on Linux, whether the core runs in a sign-in's
+session on Windows (where the two fields above stay null), null on macOS.
 
 [Back to the README](../README.md) · [Command reference](commands.md#hc-machine)
 

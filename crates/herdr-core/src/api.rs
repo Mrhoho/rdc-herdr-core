@@ -324,6 +324,8 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
+        platform: std::env::consts::OS.into(),
+        ends_at_logout: crate::platform::ends_at_logout(keeps_running_after_logout),
     })
 }
 
@@ -360,6 +362,8 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         installed_by: crate::client::installed_by().map(String::from),
         keeps_running_after_logout,
         logout_linger_user,
+        platform: std::env::consts::OS.into(),
+        ends_at_logout: crate::platform::ends_at_logout(keeps_running_after_logout),
         #[cfg(feature = "managed")]
         launchd: crate::platform::macos_agent::info(),
     })

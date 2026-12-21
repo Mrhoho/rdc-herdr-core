@@ -361,6 +361,13 @@
           "core": {
             "$ref": "#/components/schemas/CoreInfo"
           },
+          "ends_at_logout": {
+            "description": "True: this core and its programs end when the user signs out (Linux\nwithout lingering; Windows, a core in a sign-in's session); false: they\nkeep running. Null: unknown or not applicable (macOS).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "features": {
             "items": {
               "type": "string"
@@ -406,6 +413,10 @@
             },
             "type": "array"
           },
+          "platform": {
+            "description": "The system this core runs on: `linux`, `macos` or `windows`.",
+            "type": "string"
+          },
           "version": {
             "type": "string"
           }
@@ -417,7 +428,8 @@
           "core",
           "framed",
           "methods",
-          "features"
+          "features",
+          "platform"
         ],
         "type": "object"
       },
@@ -1260,6 +1272,13 @@
           "core": {
             "$ref": "#/components/schemas/CoreInfo"
           },
+          "ends_at_logout": {
+            "description": "As in hello: whether this core and its programs end when the user signs out.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "finished": {
             "format": "uint",
             "minimum": 0,
@@ -1314,6 +1333,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "platform": {
+            "description": "The system this core runs on: `linux`, `macos` or `windows`.",
+            "type": "string"
+          },
           "uptime_ms": {
             "format": "uint64",
             "minimum": 0,
@@ -1335,7 +1358,8 @@
           "uptime_ms",
           "holders",
           "live",
-          "finished"
+          "finished",
+          "platform"
         ],
         "type": "object"
       },

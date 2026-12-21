@@ -74,6 +74,29 @@ pub fn start_logout_linger() {
     systemd::start_logout_linger();
 }
 
+/// Whether this core and its programs end when the user signs out: Linux
+/// when systemd does not linger (`keeps_running_after_logout`, the
+/// opposite); Windows when the core runs in a sign-in's session (not session
+/// 0, which outlives them). None: not known, or not so (macOS).
+pub fn ends_at_logout(keeps_running_after_logout: Option<bool>) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let _ = keeps_running_after_logout;
+        let mut session = 0u32;
+        let read = unsafe {
+            windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session)
+        };
+        (read != 0).then_some(session != 0)
+    }
+    #[cfg(target_os = "linux")]
+    return keeps_running_after_logout.map(|keeps| !keeps);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = keeps_running_after_logout;
+        None
+    }
+}
+
 /// A running process's start time as the OS keeps it (with its pid, it
 /// names one process). Windows only: None elsewhere, where nothing asks.
 #[cfg(not(windows))]

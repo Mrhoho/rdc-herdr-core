@@ -203,6 +203,9 @@ refresh. The core checks at startup, after its own enable attempt, and about
 every minute. Until the first check finishes, the result is unknown.
 JSON carries `keeps_running_after_logout` (true, false, or null when unknown /
 not applicable) and `logout_linger_user`, also in hello and server.status.
+Those also carry `platform` (linux, macos, windows) and `ends_at_logout`
+(true: programs end when the user signs out; Windows reports it there, where
+the systemd fields stay null).
 
 `hc machine ls` lists configured machines; see
 `hc machine --help` to configure SSH or `--via <cmd>` connections.
