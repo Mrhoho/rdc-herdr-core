@@ -90,6 +90,62 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 
 `build-remote.py --test`（只能与 `build-remote.py --config dev` 同用）得到 nearshell-test 载荷：config 带 `:scratch-test` 后缀，运行时要有 `NEARSHELL_HC_TEST_ROOT`，不能分发。产出每个目标的 `<输出>/nhc-<target>` 与一个 `manifest.json`（`schemaVersion` 2，`entries` 每项为 `target`、`file`、`bytes`、`sha256`、`build`、`executed`）；manifest 另记源码 commit、子模块、驱动脚本 hash、工具链与 profile。macOS 上交叉编译、Linux 上原生构建用同一条命令：release profile（strip），rustc 自带的 `rust-lld` 链接，sha1 GNU build id，Cargo home 重映射为 `/nearshell/cargo`；工作区路径本来就是相对路径，因此同一 commit 在同一种主机上换源码目录构建，字节相同。macOS 交叉产物与 Linux 原生产物不保证逐字节相同（两边 `rust-lld` 写入的版本注释与字符串段顺序不同），所以制品只按各自 manifest 的 `sha256` 认定，不跨主机比对。能在本机运行的目标（同架构 Linux）由脚本执行 `build-info --json` 核对；交叉产物的 `build` 按构建参数写入，`executed:false`，真实身份由安装时的候选二进制报告。CI 的 `nearshell.yml` 在 Linux runner 上用 CI 身份原生构建两个目标，打包前核对 manifest 只有本目标一项、`executed:true` 且 `sha256` 与产物一致；`remote` 任务运行 `scripts/check-remote.sh`。
 
+## 远端构建（Windows）
+
+状态：实现中（2026-12-21），由 `nearshell.yml` 的 `windows-build` 与 `windows-test` 验证。
+
+同一远端构建（`nearshell`，不开 `managed`）在 Windows 上：`nhc.exe` 在 Linux（或 macOS）上以 MinGW（UCRT）交叉编译，随包带 ConPTY；生命周期、程序环境与安装同 Linux，下面只列不同之处。
+
+### 地址
+
+| 项 | 位置 |
+|---|---|
+| 根目录 | `<账户的 Local AppData>\nearshell\<bundle-id>\`（取账户的已知文件夹，不读环境变量） |
+| 二进制（安装后） | `<根>\bin\nhc.exe`，ConPTY 在 `<根>\bin\conpty\conpty.dll` 与 `<根>\bin\conpty\x64\OpenConsole.exe` |
+| core 管道 | `\\.\pipe\nearshell-<用户 SID>-<bundle-id 的 sha256 前 8 位十六进制>-c`，holder 管道在它后面加 `.holder.sock` / `.holder.<id>.sock` |
+
+`nearshell-test` 下根目录同样取自 `NEARSHELL_HC_TEST_ROOT`，管道名为 `nearshell-test-<用户 SID>-<小写根路径的 sha256 前 8 位>-c`。
+
+根目录不存在时以受保护的 DACL（只给本用户与 SYSTEM，向下继承）新建；已存在的只核对，不修：属主须为本用户或 Administrators，DACL 的每条允许项只能给本用户、SYSTEM 或 Administrators（拒绝项不论，未知类型的项与空 DACL 视为对外开放），否则返回 `state_dir_insecure`。
+
+### 管道与谁可以连
+
+- 管道的安全描述符为 `O:<用户 SID>D:P(A;;GA;;;SY)(A;;GA;;;<用户 SID>)S:(ML;;NRNW;;;<HI 或 ME>)`：属主写明（提升的进程默认属主是 Administrators），完整性标签同上游（提升的 core 只让提升的客户端连）。
+- 每次拨号打开管道后核对属主（`EqualSid`，与本线程的令牌比，没有线程令牌时与进程令牌比）：不是本用户就是另一账户占了这个名字。
+- 错误码：
+
+| 情形 | 错误码 |
+|---|---|
+| 管道属主不是本用户（打开成功后核对）；拒绝访问后以 `READ_CONTROL` 读到属主为他人；core 建首个实例被拒 | `pipe_name_taken` |
+| 拒绝访问，读到属主是本用户（提升窗口里起的 core，本进程未提升） | `pipe_access_denied`，提示在提升窗口里停止它或在普通窗口重试 |
+| 拒绝访问，读不到属主 | `pipe_access_denied`，提示两种可能（提升窗口里的 core，或另一账户占名） |
+
+- UAC 拆分出的提升令牌（`TokenElevationTypeFull`）不隐式启动 core，返回 `core_unavailable`；`server start` 等显式启动不受影响，`Default` 与 `Limited` 照常。
+
+### ConPTY 与安装
+
+- `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）；core 启动时核对，缺失或不符返回 `conpty_missing`，起终端时同样不回退系统自带的 ConPTY。
+- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core。每次安装清掉不再被占用的改名文件与陈旧的暂存目录。
+
+### 程序环境
+
+`Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。前台程序的 cwd 与 home 先展开 8.3 短路径；Space 自动名与 home 的比较在 Windows 上不区分大小写。
+
+### framed 连接的输入结束
+
+命名管道不能半关。Windows core 在 hello 的 `features` 里列出 `input-end`，读通道 0 的 `END` 帧（kind 7，空负载）并与半关同样处理；`nhc connect` 在 framed 输入于帧边界结束且 core 列出该特性时发 `END`，然后读到 core 关闭为止，否则照旧在答复收齐后断开。见 `schema/README.md`。
+
+### 构建与 CI
+
+```sh
+python3 -B scripts/build-windows.py --pins   # 钉住的 Rust、Zig、cargo-zigbuild 版本
+python3 -B scripts/build-windows.py --commit "$(git rev-parse HEAD)" --patchset <patchset> --release-seq <n> --config dev --bundle-id <bundle-id> --output <新目录>
+```
+
+驱动用与 `build-remote.py` 相同的干净快照与身份规则，构建前断言工具链版本（同一个 Zig 既编 Ghostty 又做链接），以 `cargo zigbuild` 编 `x86_64-pc-windows-gnu` 的 `nhc.exe`，用 `scripts/check-imports.py --env gnu` 检查导入表（普通与延迟加载，DLL 须在写死的 Windows 自带名单内；MinGW 另许 UCRT；VC++ 与 MinGW 运行库一律拒绝），放上 ConPTY（`fetch-conpty.py`），写 `manifest.json`（`os`、`target`、`build`、`executed:false`、各文件 sha256、导入的 DLL、源码、驱动 hash、工具链、profile）。
+
+CI：`windows-build`（Linux）按 `--pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。
+
 ## 远端 core 的安装（`nhc install`）
 
 状态：已实现，由 `tests/remote_install.rs`（Linux，`check-remote.sh`）验证。日期：2026-12-20。
