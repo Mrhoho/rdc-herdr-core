@@ -154,6 +154,7 @@ mod tests {
     /// A ping that runs until killed, under another name when given one.
     fn waiting(dir: &std::path::Path, name: &str) -> std::process::Child {
         let ping = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap().join(r"System32\PING.EXE");
+        std::fs::create_dir_all(dir).unwrap();
         let exe = dir.join(name);
         std::fs::copy(ping, &exe).unwrap();
         std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).spawn().unwrap()
@@ -176,7 +177,8 @@ mod tests {
         assert_eq!(crate::agents::walk(&mut procs, 1, parent.id() as i32), None);
         procs.walked(1, 0, None);
         // Started after it, the same child is its.
-        let mut younger = waiting(&dir, "codex.exe");
+        // Another copy: the first one's file is in use while it runs.
+        let mut younger = waiting(&dir.join("again"), "codex.exe");
         let table = vec![(1, parent.id(), "host.exe".into()), (parent.id(), younger.id(), "codex.exe".into())];
         procs.snapshot = Some(Snapshot { at: later, procs: table });
         let found = crate::agents::walk(&mut procs, 1, parent.id() as i32).map(|f| (f.key, f.pid));
