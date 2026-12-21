@@ -75,7 +75,7 @@ fn twenty_terminals_are_addressed_past_t9_and_t1b_names_its_agent() {
     wait_until("t1b's agent", || core.json(&["get", "t1b"])["foreground"]["agent"] == "claude");
     let listed = core.json(&["ls"]);
     assert_eq!(listed["terminals"].as_array().map(Vec::len), Some(20), "{listed}");
-    for t in ["t1", "t10", "t1a"] {
+    for t in ["t1", "t10", "t19"] {
         assert!(core.json(&["get", t])["foreground"]["agent"].is_null(), "{t}");
     }
 }
