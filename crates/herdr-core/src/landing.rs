@@ -191,6 +191,8 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     // Held to the end: a second install waits, then finds this one in place.
     crate::platform::lock(&lock).map_err(|e| failed(format!("cannot lock install.lock: {e}")))?;
     sweep(bin, staged);
+    // A copy lands with all it needs beside it (Windows: its ConPTY).
+    crate::platform::conpty_ready(staged)?;
     // The running core counts too: a newer one stays even when its file is gone.
     let running = crate::client::connect_existing(paths)
         .map(|stream| crate::client::call(&stream, "server.status", json!({})))
@@ -201,7 +203,9 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     }
     let dest = installed(bin);
     let was = build_of(&dest);
-    let replaced = replaces(&candidate, was.as_ref()).map_err(|r| refused(r, was.as_ref().unwrap(), &candidate))?;
+    // The same build again replaces only what it needs beside it, if broken.
+    let replaced = replaces(&candidate, was.as_ref()).map_err(|r| refused(r, was.as_ref().unwrap(), &candidate))?
+        || crate::platform::conpty_ready(&dest).is_err();
     if replaced {
         put(staged, bin, &dest).map_err(|e| failed(format!("cannot put it at {}: {e}", dest.display())))?;
     }

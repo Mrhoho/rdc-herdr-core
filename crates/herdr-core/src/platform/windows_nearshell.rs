@@ -105,6 +105,15 @@ pub fn pipe_name(prefix: &str, sid: &str, suffix: &str) -> PathBuf {
 
 pub(super) const CONPTY_MISSING: &str = "conpty_missing: the ConPTY this build ships (conpty\\conpty.dll, conpty\\x64\\OpenConsole.exe beside it) is missing or not the one it was built with";
 
+/// `conpty_missing` as a caller sees it.
+pub fn conpty_missing() -> crate::rpc::RpcError {
+    crate::rpc::RpcError::new(
+        "conpty_missing",
+        CONPTY_MISSING.trim_start_matches("conpty_missing: "),
+        "install this build again: an install brings its ConPTY",
+    )
+}
+
 /// Before a core serves: the ConPTY beside it is the one this build ships,
 /// byte for byte (checked once here; terminals only find the files).
 pub fn check_conpty(exe: &Path) -> io::Result<()> {

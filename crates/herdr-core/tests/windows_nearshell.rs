@@ -239,9 +239,26 @@ fn a_copy_lands_with_its_conpty_and_the_running_core_keeps_its_terminal() {
         .output()
         .unwrap();
     let e = error(out);
-    assert_eq!(e["kind"], "install_failed", "{e}");
-    assert!(e["message"].as_str().unwrap_or_default().contains("conpty_missing"), "{e}");
+    assert_eq!(e["kind"], "conpty_missing", "{e}");
     assert!(!w.installed().exists(), "nothing landed");
+}
+
+#[test]
+fn a_core_without_its_conpty_says_so_and_the_same_build_again_brings_it_back() {
+    let w = World::empty(Path::new(NHC));
+    let here = build_info(Path::new(NHC));
+    value(land(&w, Path::new(NHC), 1));
+    std::fs::remove_file(w.root.join(r"bin\conpty\conpty.dll")).unwrap();
+    // No core can serve without it: told so at once, not after waiting for one.
+    let started = std::time::Instant::now();
+    let e = error(w.cli_as(&w.installed(), &["server", "start"]));
+    assert_eq!(e["kind"], "conpty_missing", "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "after {:?}", started.elapsed());
+    // The same build again puts its ConPTY back.
+    let again = value(land(&w, Path::new(NHC), 2));
+    assert_eq!(again, json!({"build": here, "was": here, "replaced": true, "restarted": false}));
+    installed(&w, &["server", "start"]);
+    installed(&w, &["server", "stop"]);
 }
 
 #[test]

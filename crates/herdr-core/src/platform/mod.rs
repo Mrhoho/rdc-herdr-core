@@ -291,6 +291,18 @@ pub fn core_preflight() -> std::io::Result<()> {
     Ok(())
 }
 
+/// A core started from `exe` could serve: Windows Nearshell needs the ConPTY
+/// it ships beside it (`conpty_missing`).
+pub fn conpty_ready(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::check_conpty(exe).map_err(|_| windows_nearshell::conpty_missing());
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    {
+        let _ = exe;
+        Ok(())
+    }
+}
+
 /// A folder's long name (Windows: not its 8.3 short one), as is elsewhere.
 #[cfg(all(feature = "nearshell", not(windows)))]
 pub fn long_path(path: &str) -> String {
