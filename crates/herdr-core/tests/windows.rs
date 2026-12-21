@@ -1071,7 +1071,7 @@ fn resizes_neither_repeat_nor_lose_history() {
         viewer.skip();
     }
     std::thread::sleep(Duration::from_secs(1));
-    let text = s.json(&["read", &t, "--lines", "2000"])["text"].as_str().unwrap().to_string();
+    let text = s.out(&["read", &t, "--lines", "2000"]).1;
     let rows: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with("row-")).collect();
     let want: Vec<String> = (0..300).map(|i| format!("row-{i}")).collect();
     assert_eq!(rows, want, "history after 20 resizes:\n{text}");
