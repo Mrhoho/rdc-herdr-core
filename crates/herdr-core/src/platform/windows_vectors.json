@@ -1,5 +1,5 @@
 {
-  "about": "Windows names, the root's access rule, who may start the core (the start rule on a process's primary token: INTERACTIVE among its groups, its session, its TOKEN_ELEVATION_TYPE) and which jobs a core may not live in, as the core derives and checks them. Anything else that derives or checks the same (a host service) tests against these vectors too.",
+  "about": "Windows names, the root's access rule, who may start the core (the start rule on a process's primary token: INTERACTIVE among its groups, its session, its TOKEN_ELEVATION_TYPE, its integrity at least Medium and no AppContainer) and which jobs a core may not live in, as the core derives and checks them. Anything else that derives or checks the same (a host service) tests against these vectors too.",
   "pipes": [
     {"sid": "S-1-5-21-1004336348-1177238915-682003330-1001", "bundle": "com.nearshell.agent", "suffix": "445dd0fd",
      "pipe": "\\\\.\\pipe\\nearshell-S-1-5-21-1004336348-1177238915-682003330-1001-445dd0fd-c"},
@@ -18,18 +18,23 @@
     {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "ace-type-9"], "ok": false, "why": "an entry it cannot read"}
   ],
   "start": [
-    {"interactive": true, "session": 1, "elevation": "limited", "start": true, "who": "a logon task's node and its nhc (a normal desktop window)"},
-    {"interactive": true, "session": 1, "elevation": "full", "start": false, "who": "an administrator's elevated window (UAC's elevated half)"},
-    {"interactive": false, "session": 0, "elevation": "default", "start": false, "who": "an administrator over ssh (NETWORK, elevated, session 0)"},
-    {"interactive": false, "session": 0, "elevation": "limited", "start": false, "who": "a standard user over ssh"},
-    {"interactive": true, "session": 1, "elevation": "default", "start": true, "who": "UAC off, or the built-in Administrator on its desktop (a hosted CI runner)"},
-    {"interactive": true, "session": 2, "elevation": "limited", "start": true, "who": "a second desktop: Remote Desktop or another user's fast switch"},
-    {"interactive": true, "session": 0, "elevation": "limited", "start": false, "who": "an interactive logon made from session 0 (runas or a credential from ssh)"},
-    {"interactive": true, "session": 0, "elevation": "default", "start": false, "who": "the same, not split"},
-    {"interactive": true, "session": 0, "elevation": "full", "start": false, "who": "the same, elevated"},
-    {"interactive": false, "session": 1, "elevation": "limited", "start": false, "who": "a batch or S4U logon (no INTERACTIVE) in a desktop session"},
-    {"interactive": false, "session": 0, "elevation": "default", "start": false, "who": "a service, WinRM, a batch or S4U task"},
-    {"interactive": false, "session": 1, "elevation": "full", "start": false, "who": "no INTERACTIVE, elevated"}
+    {"interactive": true, "session": 1, "elevation": "limited", "integrity": "medium", "start": true, "who": "a logon task's node and its nhc (a normal desktop window)"},
+    {"interactive": true, "session": 1, "elevation": "full", "integrity": "high", "start": false, "who": "an administrator's elevated window (UAC's elevated half)"},
+    {"interactive": false, "session": 0, "elevation": "default", "integrity": "high", "start": false, "who": "an administrator over ssh (NETWORK, elevated, session 0)"},
+    {"interactive": false, "session": 0, "elevation": "limited", "integrity": "medium", "start": false, "who": "a standard user over ssh"},
+    {"interactive": true, "session": 1, "elevation": "default", "integrity": "high", "start": true, "who": "UAC off, or the built-in Administrator on its desktop (a hosted CI runner)"},
+    {"interactive": true, "session": 2, "elevation": "limited", "integrity": "medium", "start": true, "who": "a second desktop: Remote Desktop or another user's fast switch"},
+    {"interactive": true, "session": 0, "elevation": "limited", "integrity": "medium", "start": false, "who": "an interactive logon made from session 0 (runas or a credential from ssh)"},
+    {"interactive": true, "session": 0, "elevation": "default", "integrity": "high", "start": false, "who": "the same, not split"},
+    {"interactive": true, "session": 0, "elevation": "full", "integrity": "high", "start": false, "who": "the same, elevated"},
+    {"interactive": false, "session": 1, "elevation": "limited", "integrity": "medium", "start": false, "who": "a batch or S4U logon (no INTERACTIVE) in a desktop session"},
+    {"interactive": false, "session": 0, "elevation": "default", "integrity": "system", "start": false, "who": "a service, WinRM, a batch or S4U task"},
+    {"interactive": false, "session": 1, "elevation": "full", "integrity": "high", "start": false, "who": "no INTERACTIVE, elevated"},
+    {"interactive": true, "session": 1, "elevation": "limited", "integrity": "medium_plus", "start": true, "who": "a normal window raised to Medium Plus (UIAccess)"},
+    {"interactive": true, "session": 1, "elevation": "limited", "integrity": "low", "start": false, "who": "a Low integrity process on the desktop (a sandboxed browser's child)"},
+    {"interactive": true, "session": 1, "elevation": "limited", "integrity": "untrusted", "start": false, "who": "an Untrusted integrity process on the desktop"},
+    {"interactive": true, "session": 1, "elevation": "limited", "integrity": "appcontainer", "start": false, "who": "an AppContainer (a packaged, sandboxed app) on the desktop"},
+    {"interactive": true, "session": 1, "elevation": "default", "integrity": "low", "start": false, "who": "Low integrity, UAC off"}
   ],
   "jobs": [
     {"job_flags": null, "client_starts": true, "core_serves": true, "who": "in no job"},

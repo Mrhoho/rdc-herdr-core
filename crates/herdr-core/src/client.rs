@@ -234,9 +234,11 @@ pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
     start_core(paths, false)
 }
 
-/// A holder starting the core again: as [`spawn_core`], but its ConPTY need
-/// only be there (`platform::conpty_present`): the file it runs may be a
-/// newer build than the holder, with a ConPTY the holder does not pin.
+/// A holder starting the core again: as [`spawn_core`], but it checks no
+/// ConPTY: the file it runs may be a newer build than the holder, with a
+/// ConPTY of its own the holder knows nothing of. The new core checks it
+/// (`platform::core_preflight`); a refused core leaves its reason in
+/// core.log, and the holder backs off as after any core that did not come up.
 pub fn respawn_core(paths: &Paths) -> Result<(), RpcError> {
     start_core(paths, true)
 }
@@ -266,10 +268,17 @@ fn start_core(paths: &Paths, by_holder: bool) -> Result<(), RpcError> {
 }
 
 /// What must sit beside the core `exe` before it is started: a client checks
-/// the ConPTY against its own build's pins, a holder only that it is there.
+/// the ConPTY against its own build's pins; a holder checks nothing.
 #[cfg_attr(feature = "managed", allow(dead_code))]
 fn beside_core(exe: &std::path::Path, by_holder: bool) -> Result<(), RpcError> {
-    if by_holder { platform::conpty_present(exe) } else { platform::conpty_ready(exe) }
+    if by_holder { Ok(()) } else { platform::conpty_ready(exe) }
+}
+
+/// A start refused for good: the start rule said no to who this process
+/// runs as, which does not change. Anything else (a job that ends the core,
+/// a token or job that could not be read) may pass on a later try.
+pub fn refused_for_good(e: &RpcError) -> bool {
+    e.kind == "core_unavailable"
 }
 
 /// Starts `herdr-core <args>` on its own (Linux: as a user service), logging
@@ -318,32 +327,47 @@ pub const HANDOVER_WAIT: Duration = Duration::from_secs(75);
 /// token, from where it was started.
 #[derive(Debug, PartialEq)]
 pub enum Handover {
-    /// A core answers again: its `server.status`.
+    /// A new core answers: its `server.status`.
     Back(Value),
-    /// It ran no live terminal: its holder leaves with it, and the next
-    /// connection from where a core may start starts one.
+    /// No holder stayed to start one (none was connected, or every one has
+    /// exited): the next connection from where a core may start starts it.
     NoHolder,
-    /// Its holder brought none back in time.
+    /// A holder is still there but brought none back in time.
     NotBack,
 }
 
-/// After a handover: none to wait for when the core ran no live terminal
-/// (`live`, from its status before), else the core `probe` finds answering
-/// again, for at most `wait`. A person at a terminal sees how long so far.
+/// After a handover: a new core (another pid than the one in `before`, its
+/// `server.status` from before the handover) that `probe` finds answering,
+/// for at most `wait`, while any holder `before` listed is still running
+/// (`gone`: its pid has exited). A person at a terminal sees how long so far.
 pub fn await_handover(
-    live: u64,
+    before: &Value,
     wait: Duration,
     mut probe: impl FnMut() -> Result<Option<Value>, RpcError>,
+    gone: impl Fn(u32) -> bool,
 ) -> Result<Handover, RpcError> {
-    if live == 0 {
-        return Ok(Handover::NoHolder);
-    }
+    let old = before["pid"].as_u64();
+    let holders: Vec<u32> = before["holders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["pid"].as_u64().and_then(|p| u32::try_from(p).ok()))
+        .collect();
+    let mut new = || -> Result<Option<Value>, RpcError> {
+        Ok(probe()?.filter(|status| status["pid"].as_u64().is_some_and(|pid| Some(pid) != old)))
+    };
     let start = Instant::now();
     let mut told = Duration::ZERO;
     let tell = std::io::IsTerminal::is_terminal(&std::io::stderr());
     loop {
-        if let Some(status) = probe()? {
+        // Whether any holder is left, asked before the core is: one that
+        // started a core and then left is not missed.
+        let left = holders.iter().all(|pid| gone(*pid));
+        if let Some(status) = new()? {
             return Ok(Handover::Back(status));
+        }
+        if left {
+            return Ok(Handover::NoHolder);
         }
         let waited = start.elapsed();
         if waited >= wait {
@@ -361,10 +385,60 @@ pub fn await_handover(
     }
 }
 
-/// The core here answering, if one is: its `server.status`. A core that is
-/// not ours to use is an error; one going away mid-call is none yet.
-pub fn status_if_running(paths: &Paths) -> Result<Option<Value>, RpcError> {
-    Ok(existing(paths)?.and_then(|stream| call(&stream, "server.status", json!({})).ok()))
+/// How long one status probe may take: a core that took the connection but
+/// does not answer yet is not back yet (Windows pipes have no read timeout).
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks the core here for its `server.status`, one question at a time: each
+/// call returns at once, with its answer once there is one. A core that is
+/// not ours to use is an error; none there, one going away mid-call or one
+/// that has not answered within [`PROBE_WAIT`] is none yet.
+pub fn status_probe(paths: &Paths) -> impl FnMut() -> Result<Option<Value>, RpcError> + '_ {
+    status_probe_with(move || existing(paths), PROBE_WAIT)
+}
+
+fn status_probe_with<S: std::io::Read + std::io::Write + Send + 'static>(
+    mut connect: impl FnMut() -> Result<Option<S>, RpcError>,
+    patience: Duration,
+) -> impl FnMut() -> Result<Option<Value>, RpcError> {
+    let mut asked: Option<(Instant, std::sync::mpsc::Receiver<Option<Value>>)> = None;
+    move || {
+        if asked.is_none() {
+            let Some(stream) = connect()? else { return Ok(None) };
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(ask(stream, "server.status").ok());
+            });
+            asked = Some((Instant::now(), rx));
+        }
+        let (since, rx) = asked.as_ref().expect("asked");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(answer) => {
+                asked = None;
+                Ok(answer)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if since.elapsed() < patience => Ok(None),
+            // Given up on (its thread ends with the process), or gone.
+            Err(_) => {
+                asked = None;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// One call on any stream: what [`call`] does on a core's.
+fn ask(mut stream: impl std::io::Read + std::io::Write, method: &str) -> Result<Value, RpcError> {
+    let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}});
+    stream.write_all(format!("{req}\n").as_bytes()).map_err(lost)?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(lost)?;
+    let reply: Value = serde_json::from_str(&line).map_err(|e| unavailable(e.to_string()))?;
+    match reply.get("error") {
+        Some(err) => Err(RpcError::from_json(err)),
+        None => Ok(reply["result"].clone()),
+    }
 }
 
 /// How long a starting core or holder may take to answer. A busy machine (or
@@ -452,26 +526,103 @@ pub fn terminal_id() -> Option<String> {
 mod handover_tests {
     use super::*;
 
+    /// The status a core gave before its handover: its pid and its holders'.
+    fn before(pid: u64, holders: &[u64], live: u64) -> Value {
+        json!({"pid": pid, "live": live, "holders": holders.iter().map(|h| json!({"pid": h})).collect::<Vec<_>>()})
+    }
+
+    const RUNNING: fn(u32) -> bool = |_| false;
+
     #[test]
     fn a_handover_waits_for_the_holder_to_bring_a_core_back() {
         let mut tries = 0;
-        let came = await_handover(1, Duration::from_secs(10), || {
-            tries += 1;
-            Ok((tries == 3).then(|| json!({"pid": 7})))
-        });
+        let came = await_handover(
+            &before(5, &[6], 1),
+            Duration::from_secs(10),
+            || {
+                tries += 1;
+                Ok((tries == 3).then(|| json!({"pid": 7})))
+            },
+            RUNNING,
+        );
         assert_eq!((came, tries), (Ok(Handover::Back(json!({"pid": 7}))), 3));
     }
 
+    /// The core that handed over, still answering (its exit took a while),
+    /// is not the one its holder brings back.
     #[test]
-    fn a_core_that_ran_no_live_terminal_leaves_no_holder_to_wait_for() {
-        let came = await_handover(0, Duration::from_secs(10), || panic!("waited for a holder that left"));
+    fn the_core_that_handed_over_is_not_taken_for_the_next() {
+        let mut tries = 0;
+        let came = await_handover(
+            &before(5, &[6], 1),
+            Duration::from_secs(10),
+            || {
+                tries += 1;
+                Ok(Some(json!({"pid": if tries < 3 { 5 } else { 7 }})))
+            },
+            RUNNING,
+        );
+        assert_eq!((came, tries), (Ok(Handover::Back(json!({"pid": 7}))), 3));
+    }
+
+    /// Whether a core comes back is the holders' doing, not the terminals':
+    /// live terminals with no holder connected bring none back (nothing to
+    /// wait for), and a holder with no live terminal left (it still holds
+    /// exited ones) may.
+    #[test]
+    fn what_is_waited_for_is_the_holders_not_the_live_terminals() {
+        let mut asked = 0;
+        let came = await_handover(
+            &before(5, &[], 3),
+            Duration::from_secs(10),
+            || {
+                asked += 1;
+                Ok(None)
+            },
+            RUNNING,
+        );
+        assert_eq!((came, asked), (Ok(Handover::NoHolder), 1), "asked once, then no holder to wait for");
+        let mut tries = 0;
+        let came = await_handover(
+            &before(5, &[6], 0),
+            Duration::from_secs(10),
+            || {
+                tries += 1;
+                Ok((tries == 4).then(|| json!({"pid": 8})))
+            },
+            RUNNING,
+        );
+        assert_eq!(came, Ok(Handover::Back(json!({"pid": 8}))));
+    }
+
+    /// Once every holder listed has exited, none is coming: the wait ends
+    /// there, not at its limit.
+    #[test]
+    fn holders_that_all_left_end_the_wait_early() {
+        let started = Instant::now();
+        let mut tries = 0;
+        let left = std::cell::Cell::new(false);
+        let came = await_handover(
+            &before(5, &[6, 9], 2),
+            Duration::from_secs(30),
+            || {
+                tries += 1;
+                left.set(tries >= 3);
+                Ok(None)
+            },
+            |pid| pid == 6 || left.get(),
+        );
         assert_eq!(came, Ok(Handover::NoHolder));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
     fn a_holder_that_brings_none_back_is_waited_for_only_so_long() {
         let started = Instant::now();
-        assert_eq!(await_handover(2, Duration::from_millis(300), || Ok(None)), Ok(Handover::NotBack));
+        assert_eq!(
+            await_handover(&before(5, &[6], 2), Duration::from_millis(300), || Ok(None), RUNNING),
+            Ok(Handover::NotBack)
+        );
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{took:?}");
     }
@@ -479,7 +630,60 @@ mod handover_tests {
     #[test]
     fn a_core_that_is_not_ours_ends_the_wait() {
         let theirs = RpcError::new("pipe_name_taken", "taken", "");
-        assert_eq!(await_handover(1, Duration::from_secs(10), || Err(theirs.clone())), Err(theirs));
+        assert_eq!(
+            await_handover(&before(5, &[6], 1), Duration::from_secs(10), || Err(theirs.clone()), RUNNING),
+            Err(theirs)
+        );
+    }
+
+    /// A core that took the connection but does not answer is not back yet,
+    /// and does not hold up the wait: the probe returns at once, gives up on
+    /// that question after its patience and asks again.
+    #[test]
+    fn a_core_that_does_not_answer_holds_up_no_probe() {
+        struct Silent;
+        impl std::io::Read for Silent {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(3600));
+                Ok(0)
+            }
+        }
+        impl std::io::Write for Silent {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let connects = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = connects.clone();
+        let mut probe = status_probe_with(
+            move || {
+                counted.set(counted.get() + 1);
+                Ok(Some(Silent))
+            },
+            Duration::from_millis(300),
+        );
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            let asked = Instant::now();
+            assert_eq!(probe(), Ok(None));
+            assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+        }
+        assert!((2..=5).contains(&connects.get()), "asked again after its patience: {}", connects.get());
+    }
+
+    /// A start refused by the rule is refused for good (a holder stops
+    /// trying); one that could not read the token or job, or a job that
+    /// would end the core, may pass later.
+    #[test]
+    fn only_the_start_rule_refuses_for_good() {
+        let e = |kind: &str| RpcError::new(kind, "", "");
+        assert!(refused_for_good(&e("core_unavailable")));
+        for kind in ["start_context_unreadable", "core_job_bound", "conpty_missing", "unavailable"] {
+            assert!(!refused_for_good(&e(kind)), "{kind}");
+        }
     }
 
     /// Unix starts its core wherever it runs: every restart and install there
@@ -490,8 +694,9 @@ mod handover_tests {
         assert!(platform::start_refusal().is_none() && platform::serve_refusal().is_none());
     }
 
-    /// A holder's restart only finds the ConPTY there: the file it starts may
-    /// be a newer build's, beside a ConPTY that build pins and it does not.
+    /// A holder's restart checks no ConPTY: the file it starts may be a newer
+    /// build's, beside a ConPTY that build pins (or lays out) and it does not.
+    /// The new core checks its own.
     #[cfg(all(windows, feature = "nearshell"))]
     #[test]
     fn a_holder_starts_a_core_beside_a_conpty_its_own_build_does_not_pin() {
@@ -504,8 +709,8 @@ mod handover_tests {
         }
         assert_eq!(beside_core(&exe, false).unwrap_err().kind, "conpty_missing", "a client checks its pins");
         beside_core(&exe, true).unwrap();
-        std::fs::remove_file(dir.join(crate::remote_build::CONPTY[1].0)).unwrap();
-        assert_eq!(beside_core(&exe, true).unwrap_err().kind, "conpty_missing", "missing is missing");
+        std::fs::remove_dir_all(dir.join("conpty")).unwrap();
+        beside_core(&exe, true).expect("laid out otherwise");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -436,9 +436,10 @@ impl Holder {
 
     /// Starts a core when the last one crashed and none came back in time.
     fn supervise(&self) {
-        // Where this holder may not start a core (`core_unavailable`: who it
+        // Where this holder may not start a core (the start rule on who it
         // runs as, which does not change), it stops trying; its terminals
-        // wait for a core started where one may be.
+        // wait for a core started where one may be. Anything else (a token or
+        // job it could not read) is tried again on the usual schedule.
         let mut refused = false;
         loop {
             std::thread::sleep(self.grace.min(Duration::from_millis(100)));
@@ -468,7 +469,7 @@ impl Holder {
                 continue;
             }
             if let Err(e) = crate::client::respawn_core(&self.paths) {
-                refused = e.kind == "core_unavailable";
+                refused = crate::client::refused_for_good(&e);
                 let after = if refused { "; not trying again" } else { "" };
                 let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}{after}");
             }

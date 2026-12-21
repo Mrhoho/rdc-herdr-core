@@ -265,10 +265,12 @@ fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<(bo
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let _ = std::io::Read::read_to_end(&mut &stream, &mut Vec::new());
     if let Some(before) = before {
-        let live = before["live"].as_u64().unwrap_or(1);
-        let came = crate::client::await_handover(live, crate::client::HANDOVER_WAIT, || {
-            crate::client::status_if_running(paths)
-        })?;
+        let came = crate::client::await_handover(
+            &before,
+            crate::client::HANDOVER_WAIT,
+            crate::client::status_probe(paths),
+            crate::platform::pid_gone,
+        )?;
         return handed_over(came, candidate);
     }
     // Where asking its status starts no core (Windows), the new one is started explicitly.
@@ -306,7 +308,14 @@ fn handed_over(came: crate::client::Handover, candidate: &BuildInfo) -> Result<(
             Ok((true, Some("holder")))
         }
         Handover::NoHolder => Ok((false, Some("next_connection"))),
-        Handover::NotBack => Err(unverified(None)),
+        Handover::NotBack => Err(RpcError::new(
+            "install_unverified",
+            format!(
+                "installed, but the core's holder did not start it again within {} s",
+                crate::client::HANDOVER_WAIT.as_secs()
+            ),
+            "terminals kept running; the next start of the core runs the installed build, or an update retries the restart",
+        )),
     }
 }
 
@@ -349,7 +358,7 @@ mod tests {
         let e = handed_over(Handover::NotBack, &candidate).unwrap_err();
         assert_eq!(
             (e.kind.as_str(), e.message.as_str()),
-            ("install_unverified", "installed, but after its restart the core here runs no core")
+            ("install_unverified", "installed, but the core's holder did not start it again within 75 s")
         );
     }
 

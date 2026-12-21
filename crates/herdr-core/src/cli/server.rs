@@ -64,12 +64,18 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<Option<Out>, RpcErro
     client::call(&stream, "server.restart", params)?;
     wait_closed(&stream);
     let Some(before) = before else { return Ok(None) };
-    let live = before["live"].as_u64().unwrap_or(1);
-    match client::await_handover(live, client::HANDOVER_WAIT, || client::status_if_running(paths))? {
+    match client::await_handover(
+        &before,
+        client::HANDOVER_WAIT,
+        client::status_probe(paths),
+        crate::platform::pid_gone,
+    )? {
         client::Handover::Back(status) => Ok(Some(super::status_out(status))),
         client::Handover::NoHolder => Ok(Some(Out {
             json: json!({"stopped": true, "starts_on_next_connection": true}),
-            human: "core stopped; it ran no terminals, so the next connection from the desktop starts it".into(),
+            human:
+                "core stopped; no holder stayed to start it again, so the next connection from the desktop starts it"
+                    .into(),
         })),
         client::Handover::NotBack => Err(RpcError::new(
             "unavailable",

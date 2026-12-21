@@ -89,6 +89,40 @@ fn twenty_terminals_are_addressed_past_t9_and_t1b_names_its_agent() {
     }
 }
 
+/// A terminal started from a folder given by its 8.3 short name runs by the
+/// long one: kept, shown, and its working folder and PWD alike.
+#[test]
+fn a_terminal_started_from_a_short_folder_name_runs_by_the_long_one() {
+    use std::os::windows::ffi::OsStrExt;
+    let core = Core::new();
+    let long = format!("{}\\a long folder name", herdr_core::platform::long_path(&core.root.display().to_string()));
+    std::fs::create_dir_all(&long).unwrap();
+    let wide: Vec<u16> = std::ffi::OsStr::new(&long).encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) }
+        as usize;
+    let short = String::from_utf16(&buf[..n]).unwrap();
+    if n == 0 || short == long {
+        eprintln!("no 8.3 names on this volume ({short:?}): nothing to expand");
+        return;
+    }
+    let out = core
+        .cmd()
+        .current_dir(&short)
+        .args(["--json", "run", "--bg", "cmd", "/c", "echo cd=%CD%& echo pwd=%PWD%& ping -n 60 127.0.0.1 >nul"])
+        .output()
+        .unwrap();
+    let t = value(out)["address"].as_str().unwrap().to_string();
+    assert_eq!(core.json(&["get", &t])["cwd"], json!(long), "given {short}");
+    let mut text = String::new();
+    wait_until("its output", || {
+        let read = core.cmd().args(["read", &t, "--lines", "50"]).output().unwrap();
+        text = String::from_utf8_lossy(&read.stdout).replace(['\r', '\n'], "");
+        text.contains("pwd=") && text.contains("cd=")
+    });
+    assert!(text.contains(&format!("cd={long}")) && text.contains(&format!("pwd={long}")), "given {short}: {text}");
+}
+
 // --- Installing: nhc.exe and its ConPTY land together ---------------------
 
 /// What an install puts in `<root>\bin`, as an installer stages it.
@@ -376,8 +410,9 @@ impl Core {
 #[test]
 fn from_where_a_core_may_not_start_none_starts() {
     let core = Core::empty();
-    // ssh; an administrator's elevated window; an interactive logon made from session 0.
-    for context in [SSH, "1:1:full", "1:0:limited"] {
+    // ssh; an administrator's elevated window; an interactive logon made from
+    // session 0; a Low integrity process and an AppContainer on the desktop.
+    for context in [SSH, "1:1:full", "1:0:limited", "1:1:limited:-:low", "1:1:limited:-:appcontainer"] {
         for args in [&["ls"][..], &["server", "start"], &["server", "restart"]] {
             let started = Instant::now();
             let e = core.error_from(context, args);

@@ -271,7 +271,7 @@ impl Registry {
                 name: new.name,
                 labels: new.labels.into_iter().filter(|(_, v)| !v.is_empty()).collect(),
                 argv: new.argv,
-                cwd: stored_folder(new.cwd),
+                cwd: new.cwd,
                 keep: new.keep,
                 last_cwd: None,
                 restart_env: BTreeMap::new(),
@@ -479,10 +479,11 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// A terminal's folder as it is kept and shown: Nearshell keeps a Windows
-/// folder by its long name, never an 8.3 short one (`C:\Users\RUNNER~1`)
-/// a caller gave. As given elsewhere.
-fn stored_folder(cwd: String) -> String {
+/// A terminal's folder as it is kept, shown and run in: Nearshell keeps a
+/// Windows folder by its long name, never an 8.3 short one
+/// (`C:\Users\RUNNER~1`) a caller gave. As given elsewhere. The caller
+/// works it out before taking the core's lock (it may ask the file system).
+pub(crate) fn stored_folder(cwd: String) -> String {
     #[cfg(feature = "nearshell")]
     return crate::platform::long_path(&cwd);
     #[cfg(not(feature = "nearshell"))]
@@ -541,10 +542,9 @@ mod tests {
             std::fs::remove_dir_all(&long).unwrap();
             return;
         }
-        let mut r = Registry::default();
-        let id = r.create(NewTerminal { cwd: short.clone(), ..new(None) }, 0).unwrap();
+        let kept = stored_folder(short.clone());
         std::fs::remove_dir_all(&long).unwrap();
-        assert_eq!(r.terminals[&id].cwd, long, "given {short}");
+        assert_eq!(kept, long, "given {short}");
     }
 
     #[test]

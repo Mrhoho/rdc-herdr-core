@@ -124,7 +124,10 @@ pub(super) async fn start(
     };
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
-    let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
+    // One name for the folder (Windows: its long one, not a caller's 8.3
+    // short one), worked out before the core's lock: kept, shown, and the
+    // program's working folder and PWD alike.
+    let cwd = crate::terminals::stored_folder(crate::exec::folder(p.cwd.as_deref(), from_afar));
     #[cfg(not(feature = "managed"))]
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = format!(

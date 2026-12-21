@@ -128,15 +128,6 @@ pub fn check_conpty(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The ConPTY files sit beside `exe`, whatever their bytes.
-pub fn conpty_files_present(exe: &Path) -> io::Result<()> {
-    let dir = exe.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    match crate::remote_build::CONPTY.iter().all(|(file, _)| dir.join(file).is_file()) {
-        true => Ok(()),
-        false => Err(io::Error::other(CONPTY_MISSING)),
-    }
-}
-
 // --- Speed --------------------------------------------------------------------
 
 /// Turns off execution speed throttling (EcoQoS) for this process: a core
@@ -351,11 +342,17 @@ pub struct StartContext {
     pub session: u32,
     /// Its TOKEN_ELEVATION_TYPE: Default (1), Full (2: UAC's elevated half), Limited (3).
     pub elevation: i32,
+    /// Its mandatory integrity level's RID (Low 0x1000, Medium 0x2000, High 0x3000).
+    pub integrity: u32,
+    /// An AppContainer (a sandboxed app's) token.
+    pub app_container: bool,
     /// The limit flags of the job it is directly in; None: in no job.
     pub job: Option<u32>,
 }
 
 const INTERACTIVE: &str = "S-1-5-4";
+/// SECURITY_MANDATORY_MEDIUM_RID: a normal window's integrity, the least that starts a core.
+const MEDIUM: u32 = 0x2000;
 /// SE_GROUP_USE_FOR_DENY_ONLY: a group that only takes access away.
 const DENY_ONLY: u32 = 0x10;
 
@@ -368,8 +365,28 @@ pub fn start_context() -> io::Result<StartContext> {
         interactive,
         session: token_u32(h, TokenSessionId)?,
         elevation: token_u32(h, TokenElevationType)? as i32,
+        integrity: integrity_rid(h)?,
+        app_container: token_u32(h, TokenIsAppContainer)? != 0,
         job: direct_job()?,
     })
+}
+
+/// A token's mandatory integrity level, as its label SID's last RID.
+fn integrity_rid(token: HANDLE) -> io::Result<u32> {
+    unsafe {
+        let mut n = 0u32;
+        GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut n);
+        let mut buf = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(token, TokenIntegrityLevel, buf.as_mut_ptr().cast(), n, &mut n) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return Err(io::Error::other("integrity label without a RID"));
+        }
+        Ok(*GetSidSubAuthority(sid, u32::from(count) - 1))
+    }
 }
 
 /// A fixed-size TOKEN_INFORMATION_CLASS value (a DWORD or an enum).
@@ -431,12 +448,18 @@ fn direct_job() -> io::Result<Option<u32>> {
 }
 
 /// The start rule: only an interactive logon's process, in a desktop
-/// session, that is not UAC's elevated half starts the core. Not over ssh
-/// (NETWORK, session 0), from a service, a batch or S4U task, nor from an
-/// administrator window (Full); Default (UAC off, the built-in Administrator)
-/// and Limited (a normal window) start it on the desktop.
-pub fn may_start(interactive: bool, session: u32, elevation: i32) -> bool {
-    interactive && session != 0 && elevation != TokenElevationTypeFull
+/// session, that is not UAC's elevated half, at a normal window's integrity
+/// or above and not in an AppContainer starts the core. Not over ssh
+/// (NETWORK, session 0), from a service, a batch or S4U task, an
+/// administrator window (Full), nor a sandboxed (Low, Untrusted or
+/// AppContainer) process; Default (UAC off, the built-in Administrator) and
+/// Limited (a normal window) start it on the desktop.
+pub fn may_start(c: &StartContext) -> bool {
+    c.interactive
+        && c.session != 0
+        && c.elevation != TokenElevationTypeFull
+        && c.integrity >= MEDIUM
+        && !c.app_container
 }
 
 const KILL_ON_CLOSE: u32 = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -469,7 +492,14 @@ fn context() -> io::Result<StartContext> {
 #[cfg(feature = "nearshell-test")]
 fn test_context(given: Option<String>) -> io::Result<StartContext> {
     let Some(given) = given else {
-        return Ok(StartContext { interactive: true, session: 1, elevation: TokenElevationTypeLimited, job: None });
+        return Ok(StartContext {
+            interactive: true,
+            session: 1,
+            elevation: TokenElevationTypeLimited,
+            integrity: MEDIUM,
+            app_container: false,
+            job: None,
+        });
     };
     let text = match given.strip_prefix('@') {
         Some(file) => std::fs::read_to_string(file)?,
@@ -478,7 +508,9 @@ fn test_context(given: Option<String>) -> io::Result<StartContext> {
     parse_context(text.trim()).ok_or_else(|| io::Error::other(format!("not a start context: {text}")))
 }
 
-/// `<interactive 0|1>:<session>:<default|full|limited>[:<job flags hex>]`.
+/// `<interactive 0|1>:<session>:<default|full|limited>[:<job flags hex, or -
+/// for none>[:<integrity>]]`, the integrity one of [`integrity_named`]'s
+/// (Medium when not given).
 #[cfg_attr(not(any(test, feature = "nearshell-test")), allow(dead_code))]
 fn parse_context(text: &str) -> Option<StartContext> {
     let mut parts = text.split(':');
@@ -494,8 +526,28 @@ fn parse_context(text: &str) -> Option<StartContext> {
         "limited" => TokenElevationTypeLimited,
         _ => return None,
     };
-    let job = parts.next().map(|f| u32::from_str_radix(f, 16)).transpose().ok()?;
-    parts.next().is_none().then_some(StartContext { interactive, session, elevation, job })
+    let job = match parts.next() {
+        None | Some("-") => None,
+        Some(flags) => Some(u32::from_str_radix(flags, 16).ok()?),
+    };
+    let (integrity, app_container) = parts.next().map_or(Some((MEDIUM, false)), integrity_named)?;
+    parts.next().is_none().then_some(StartContext { interactive, session, elevation, integrity, app_container, job })
+}
+
+/// An integrity level by name (as the shared vectors write it): its RID,
+/// and whether it is an AppContainer's (which runs at Low).
+#[cfg_attr(not(any(test, feature = "nearshell-test")), allow(dead_code))]
+fn integrity_named(name: &str) -> Option<(u32, bool)> {
+    Some(match name {
+        "untrusted" => (0, false),
+        "low" => (0x1000, false),
+        "medium" => (MEDIUM, false),
+        "medium_plus" => (0x2100, false),
+        "high" => (0x3000, false),
+        "system" => (0x4000, false),
+        "appcontainer" => (0x1000, true),
+        _ => return None,
+    })
 }
 
 /// `core_unavailable`: who this process runs as starts no core here.
@@ -528,25 +580,43 @@ fn job_bound(serving: bool) -> crate::rpc::RpcError {
     )
 }
 
-/// Why this process may not start a core here, if so: the start rule on its
-/// primary token, then its job (a core started from it would stay there).
-/// An unreadable token refuses.
-pub(super) fn refuse_start() -> Option<crate::rpc::RpcError> {
-    let Ok(c) = context() else { return Some(not_here()) };
-    if !may_start(c.interactive, c.session, c.elevation) {
-        return Some(not_here());
-    }
-    c.job.filter(|f| job_keeps_core(*f)).map(|_| job_bound(false))
+/// `start_context_unreadable`: the token or job could not be read. Refused
+/// (this time: it says nothing of who this process is).
+fn unreadable(e: &io::Error) -> crate::rpc::RpcError {
+    crate::rpc::RpcError::new(
+        "start_context_unreadable",
+        format!(
+            "cannot read who this process runs as or the job it runs in (os error {})",
+            e.raw_os_error().unwrap_or(0)
+        ),
+        "retry; if it keeps failing, start the core from a normal window on the desktop",
+    )
 }
 
-/// Why this process may not serve as the core, if so: the start rule, and
-/// whether it already sits in a job that ends it (however it got there).
-pub(super) fn refuse_serve() -> Option<crate::rpc::RpcError> {
-    let Ok(c) = context() else { return Some(not_here()) };
-    if !may_start(c.interactive, c.session, c.elevation) {
+/// Why `c` may not start a core (`serving`: be the core) here, if so: the
+/// start rule on its primary token, then its job (a starter's: a core it
+/// starts would stay there; a core's own: it is there).
+fn verdict(c: io::Result<StartContext>, serving: bool) -> Option<crate::rpc::RpcError> {
+    let c = match c {
+        Ok(c) => c,
+        Err(e) => return Some(unreadable(&e)),
+    };
+    if !may_start(&c) {
         return Some(not_here());
     }
-    c.job.filter(|f| job_ends_core(*f)).map(|_| job_bound(true))
+    let bound = if serving { job_ends_core } else { job_keeps_core };
+    c.job.filter(|f| bound(*f)).map(|_| job_bound(serving))
+}
+
+/// Why this process may not start a core here, if so.
+pub(super) fn refuse_start() -> Option<crate::rpc::RpcError> {
+    verdict(context(), false)
+}
+
+/// Why this process may not serve as the core, if so: also when it already
+/// sits in a job that ends it (however it got there).
+pub(super) fn refuse_serve() -> Option<crate::rpc::RpcError> {
+    verdict(context(), true)
 }
 
 /// Whether this process runs elevated (its pipes get the HI label).
@@ -920,7 +990,7 @@ mod tests {
     #[test]
     fn the_start_rule_follows_the_shared_vectors() {
         let rows = vectors()["start"].as_array().unwrap().clone();
-        assert!(rows.len() >= 12);
+        assert!(rows.len() >= 16);
         for v in rows {
             let elevation = match v["elevation"].as_str().unwrap() {
                 "default" => TokenElevationTypeDefault,
@@ -928,9 +998,33 @@ mod tests {
                 "limited" => TokenElevationTypeLimited,
                 other => panic!("{other}"),
             };
-            let got = may_start(v["interactive"].as_bool().unwrap(), v["session"].as_u64().unwrap() as u32, elevation);
-            assert_eq!(got, v["start"].as_bool().unwrap(), "{v}");
+            let (integrity, app_container) = integrity_named(v["integrity"].as_str().unwrap()).unwrap();
+            let c = StartContext {
+                interactive: v["interactive"].as_bool().unwrap(),
+                session: v["session"].as_u64().unwrap() as u32,
+                elevation,
+                integrity,
+                app_container,
+                job: None,
+            };
+            assert_eq!(may_start(&c), v["start"].as_bool().unwrap(), "{v}");
         }
+    }
+
+    /// A token or job that could not be read refuses, with its own code: not
+    /// the start rule's, which a holder takes as final.
+    #[test]
+    fn an_unreadable_start_context_refuses_but_not_for_good() {
+        let e = verdict(Err(io::Error::from_raw_os_error(5)), false).unwrap();
+        assert_eq!(e.kind, "start_context_unreadable", "{e:?}");
+        assert!(!crate::client::refused_for_good(&e));
+        assert_eq!(verdict(Err(io::Error::from_raw_os_error(5)), true).unwrap().kind, "start_context_unreadable");
+        let ssh = parse_context("0:0:default:2800").unwrap();
+        assert!(crate::client::refused_for_good(&verdict(Ok(ssh), false).unwrap()));
+        let desktop = parse_context("1:1:limited").unwrap();
+        assert!(verdict(Ok(desktop), false).is_none() && verdict(Ok(desktop), true).is_none());
+        let bound = parse_context("1:1:limited:2000").unwrap();
+        assert_eq!(verdict(Ok(bound), false).unwrap().kind, "core_job_bound");
     }
 
     #[test]
@@ -949,12 +1043,35 @@ mod tests {
 
     #[test]
     fn a_test_build_reads_its_start_context_from_its_environment() {
-        let desktop = StartContext { interactive: true, session: 1, elevation: TokenElevationTypeLimited, job: None };
+        let desktop = StartContext {
+            interactive: true,
+            session: 1,
+            elevation: TokenElevationTypeLimited,
+            integrity: MEDIUM,
+            app_container: false,
+            job: None,
+        };
         assert_eq!(parse_context("1:1:limited"), Some(desktop));
-        let ssh =
-            StartContext { interactive: false, session: 0, elevation: TokenElevationTypeDefault, job: Some(0x2800) };
+        let ssh = StartContext {
+            interactive: false,
+            session: 0,
+            elevation: TokenElevationTypeDefault,
+            job: Some(0x2800),
+            ..desktop
+        };
         assert_eq!(parse_context("0:0:default:2800"), Some(ssh));
-        for bad in ["", "1:1", "2:1:limited", "1:x:limited", "1:1:high", "1:1:limited:zz", "1:1:limited:0:0"] {
+        let sandboxed = StartContext { integrity: 0x1000, app_container: true, ..desktop };
+        assert_eq!(parse_context("1:1:limited:-:appcontainer"), Some(sandboxed));
+        for bad in [
+            "",
+            "1:1",
+            "2:1:limited",
+            "1:x:limited",
+            "1:1:high",
+            "1:1:limited:zz",
+            "1:1:limited:0:0",
+            "1:1:limited:-:-",
+        ] {
             assert_eq!(parse_context(bad), None, "{bad}");
         }
     }

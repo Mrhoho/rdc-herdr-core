@@ -304,16 +304,15 @@ pub fn conpty_ready(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
     }
 }
 
-/// A holder restarting its core: its ConPTY files are there. Their bytes are
-/// the new core's to check (`core_preflight`, its own pins): a holder from
-/// before an update pins the ConPTY it was built with.
-pub fn conpty_present(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
-    #[cfg(all(windows, feature = "nearshell"))]
-    return windows_nearshell::conpty_files_present(exe).map_err(|_| windows_nearshell::conpty_missing());
-    #[cfg(not(all(windows, feature = "nearshell")))]
+/// The process `pid` has exited (a holder a handover waits on). Only where
+/// a handover can happen (Nearshell builds); elsewhere nothing is gone.
+pub fn pid_gone(pid: u32) -> bool {
+    #[cfg(all(feature = "nearshell", not(feature = "managed")))]
+    return process_gone(pid);
+    #[cfg(not(all(feature = "nearshell", not(feature = "managed"))))]
     {
-        let _ = exe;
-        Ok(())
+        let _ = pid;
+        false
     }
 }
 
