@@ -169,6 +169,9 @@ async fn an_attach_that_runs_after_the_input_ended_is_refused_and_told() {
 #[tokio::test]
 async fn a_caller_that_is_gone_is_not_kept_for_its_calls() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    // As in the core's own process: a write to a socket whose peer is gone
+    // fails with EPIPE instead of ending the process (this test binary may not ignore it).
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let (core, root, _) = fixture();
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
     let (read, write) = server.into_split();
