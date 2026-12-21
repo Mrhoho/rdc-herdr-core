@@ -116,22 +116,28 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 
 | 情形 | 错误码 |
 |---|---|
-| 管道属主不是本用户（打开成功后核对）；拒绝访问后以 `READ_CONTROL` 读到属主为他人；core 建首个实例被拒 | `pipe_name_taken` |
+| 管道属主不是本用户（打开成功后核对）；拒绝访问后以 `READ_CONTROL` 读到属主为他人 | `pipe_name_taken` |
 | 拒绝访问，读到属主是本用户（提升窗口里起的 core，本进程未提升） | `pipe_access_denied`，提示在提升窗口里停止它或在普通窗口重试 |
 | 拒绝访问，读不到属主 | `pipe_access_denied`，提示两种可能（提升窗口里的 core，或另一账户占名） |
+
+- 中完整性的进程以 `READ_CONTROL` 通常读不到提升（HI）管道的属主，所以提升窗口里的 core 多半落在第三行的合并提示；第二行只在属主可读时出现。
+- core 与 holder 建管道时首个实例被拒，按同样的规则读占用者的属主再报码。
+- `server stop`、`server restart` 与安装问“有没有运行中的 core”时，管道在但被拒同样报上面的码，不当成没有 core：有提升的 core 在跑时安装不换文件、不报成功。
 
 - UAC 拆分出的提升令牌（`TokenElevationTypeFull`）不隐式启动 core，返回 `core_unavailable`；`server start` 等显式启动不受影响，`Default` 与 `Limited` 照常。
 
 ### ConPTY 与安装
 
-- `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）；core 启动时核对，缺失或不符返回 `conpty_missing`，起终端时同样不回退系统自带的 ConPTY。
-- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core。每次安装清掉不再被占用的改名文件与陈旧的暂存目录。
+- `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）。起 core 之前（隐式或 `server start`）客户端先核对，缺失或不符直接返回 `conpty_missing`；core 启动时再核对一次（失败只写 `core.log`）。起终端时同样不回退系统自带的 ConPTY，那时 ConPTY 不在报 `spawn_failed`，消息以 `conpty_missing:` 开头。
+- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；某个旧文件放不回原处时改名为 `<名>.nhc.keep.<标记>` 保留并写进错误（清理不删它）。仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core（Windows 上用 `server start` 起新 core 核对）。暂存里缺 ConPTY 时安装返回 `conpty_missing`；已装同一构建但 `bin\conpty` 缺失或不符时照常成组换入。每次安装清掉不再被占用的 `.nhc.old.` 文件与陈旧的暂存目录。
 
 ### 程序环境
 
 `Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。前台程序的 cwd 与 home 先展开 8.3 短路径；Space 自动名与 home 的比较在 Windows 上不区分大小写。
 
 ### framed 连接的输入结束
+
+输入结束（Unix 半关，Windows 的 `END`）后，core 不再读新请求，等已读到的调用答完（机器执行与 put 这类流随输入结束），把排队的答复写完再关；整个收尾最多 5 秒。读出错、写端断开、core 结束连接时照旧立即拆除。
 
 命名管道不能半关。Windows core 在 hello 的 `features` 里列出 `input-end`，读通道 0 的 `END` 帧（kind 7，空负载）并与半关同样处理；`nhc connect` 在 framed 输入于帧边界结束且 core 列出该特性时发 `END`，然后读到 core 关闭为止，否则照旧在答复收齐后断开。见 `schema/README.md`。
 
