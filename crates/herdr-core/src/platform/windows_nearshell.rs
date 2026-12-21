@@ -187,6 +187,12 @@ pub fn put_landed(staged: &Path, bin: &Path, _dest: &Path) -> io::Result<()> {
     land_files(staged.parent().ok_or_else(|| io::Error::other("staged in no folder"))?, bin)
 }
 
+/// Removes an earlier install's temp copy: its staged folder here.
+#[cfg(not(feature = "managed"))]
+pub fn remove_staged(path: &Path) -> io::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+
 /// Removes what earlier installs moved aside, unless something still runs it.
 #[cfg(not(feature = "managed"))]
 pub fn sweep_aside(bin: &Path) {

@@ -228,11 +228,7 @@ fn sweep(bin: &Path, own: &Path) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if stale(&name, &own, crate::platform::process_gone, age.unwrap_or_default()) {
-            let _ = if entry.path().is_dir() {
-                std::fs::remove_dir_all(entry.path())
-            } else {
-                std::fs::remove_file(entry.path())
-            };
+            let _ = crate::platform::remove_staged(&entry.path());
         }
     }
     crate::platform::sweep_aside(bin);
@@ -294,6 +290,29 @@ mod tests {
         assert_eq!(e.message, "the remote core here is built as dev:com.e:remote, not dev:com.e:remote:scratch-test");
         let e = refused(Refusal::MachineNewer, &build(6, "c6", config), &candidate);
         assert_eq!((e.kind.as_str(), e.hint.as_str()), ("machine_newer", "install a core of that release or newer"));
+    }
+
+    /// Only Windows stages a folder; elsewhere a folder by that name is left alone.
+    #[test]
+    fn a_stale_staged_folder_is_removed_only_where_installs_stage_folders() {
+        let bin =
+            std::env::temp_dir().join(format!("hc-sweep-{}-{}", std::process::id(), crate::platform::random_hex()));
+        let staged = bin.join(format!("{}2147483000", crate::branding::STAGED_PREFIX));
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("nhc"), b"x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+            std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&staged)
+        };
+        #[cfg(unix)]
+        let folder = std::fs::File::open(&staged);
+        folder.unwrap().set_modified(old).unwrap();
+        sweep(&bin, &bin.join("own"));
+        assert_eq!(staged.exists(), !cfg!(windows));
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]

@@ -1004,6 +1004,12 @@ pub fn put_landed(staged: &Path, _bin: &Path, dest: &Path) -> io::Result<()> {
 #[cfg(all(feature = "nearshell", not(feature = "managed")))]
 pub fn sweep_aside(_bin: &Path) {}
 
+/// Removes an earlier install's temp copy: a file here.
+#[cfg(all(feature = "nearshell", not(feature = "managed")))]
+pub fn remove_staged(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 /// A test build's socket: inside its scratch root.
 #[cfg(feature = "nearshell-test")]
 pub fn nearshell_test_socket(root: &Path) -> io::Result<PathBuf> {
