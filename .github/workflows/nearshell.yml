@@ -311,9 +311,15 @@ jobs:
 
   # Each cross-built exe where it runs. Test programs build natively (their
   # paths are this machine's) and get the cross-built exe swapped in.
+  # Server 2022, and Server 2025 (the Windows 11 24H2 code base).
   windows-test:
+    name: windows-test (${{ matrix.runner }})
     needs: windows-build
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
       run:
@@ -364,6 +370,14 @@ jobs:
           if (-not ($reply -match '"result"')) { throw "no reply over the pipe" }
           & $nhc server stop
           if ($LASTEXITCODE) { throw "stop failed" }
+      # Where a step runs: what decides whether it may start a core (the
+      # unit test reads it as the product does).
+      - name: Start context (token and job)
+        run: |
+          whoami /groups /fo list | Select-String -Pattern 'Group Name|Attributes' | Select-Object -First 80
+          "session: " + [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          & xbuild/unit/herdr-core-lib-tests.exe the_start_context_of_this_process_reads --nocapture
+          if ($LASTEXITCODE) { throw "cannot read the start context" }
       # A second local account for the pipe-squatting tests (this runner only).
       - name: Lib unit tests (MinGW)
         run: |

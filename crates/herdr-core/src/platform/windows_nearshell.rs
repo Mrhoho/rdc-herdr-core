@@ -320,6 +320,98 @@ pub fn elevated_split_token() -> bool {
     ok != 0 && !implicit_start_allowed(kind)
 }
 
+// --- Where this process runs ---------------------------------------------------
+
+/// What decides whether this process may start the core: its primary token
+/// (a thread's impersonation does not change who a started core is) and the
+/// job it runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartContext {
+    /// INTERACTIVE (S-1-5-4) is among its groups, not deny-only: an interactive logon.
+    pub interactive: bool,
+    /// The Terminal Services session it runs in (0: services and ssh).
+    pub session: u32,
+    /// Its TOKEN_ELEVATION_TYPE: Default (1), Full (2: UAC's elevated half), Limited (3).
+    pub elevation: i32,
+    /// The limit flags of the job it is directly in; None: in no job.
+    pub job: Option<u32>,
+}
+
+const INTERACTIVE: &str = "S-1-5-4";
+/// SE_GROUP_USE_FOR_DENY_ONLY: a group that only takes access away.
+const DENY_ONLY: u32 = 0x10;
+
+/// This process's [`StartContext`], read from its primary token and its job.
+pub fn start_context() -> io::Result<StartContext> {
+    let token = process_token()?;
+    let h = token.as_raw_handle() as HANDLE;
+    let interactive = token_groups(h)?.iter().any(|(sid, attrs)| sid == INTERACTIVE && attrs & DENY_ONLY == 0);
+    Ok(StartContext {
+        interactive,
+        session: token_u32(h, TokenSessionId)?,
+        elevation: token_u32(h, TokenElevationType)? as i32,
+        job: direct_job()?,
+    })
+}
+
+/// A fixed-size TOKEN_INFORMATION_CLASS value (a DWORD or an enum).
+fn token_u32(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<u32> {
+    let mut value = 0u32;
+    let mut n = 0u32;
+    if unsafe { GetTokenInformation(token, class, (&raw mut value).cast(), size_of::<u32>() as u32, &mut n) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// A token's groups: each SID as text, with its attributes.
+fn token_groups(token: HANDLE) -> io::Result<Vec<(String, u32)>> {
+    unsafe {
+        let mut n = 0u32;
+        GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut n);
+        let mut buf = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(token, TokenGroups, buf.as_mut_ptr().cast(), n, &mut n) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
+        let count = (*groups).GroupCount as usize;
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..count)
+            .map(|i| {
+                let g = &*first.add(i);
+                Ok((sid_text(g.Sid)?, g.Attributes))
+            })
+            .collect()
+    }
+}
+
+/// The limit flags of the job this process is directly in (a nested job's
+/// innermost one); None when it is in none.
+fn direct_job() -> io::Result<Option<u32>> {
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let mut inside = 0;
+        if IsProcessInJob(GetCurrentProcess(), null_mut(), &mut inside) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if inside == 0 {
+            return Ok(None);
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        if QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(limits.BasicLimitInformation.LimitFlags))
+    }
+}
+
 /// Whether this process runs elevated (its pipes get the HI label).
 #[cfg(test)]
 pub(super) fn elevated() -> bool {
@@ -651,6 +743,31 @@ mod tests {
             pipe_sddl("S-1-5-21-1-2-3-1001", "HI"),
             "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NRNW;;;HI)"
         );
+    }
+
+    /// What this process's token and job say (CI prints it with --nocapture:
+    /// the start rule is checked against the runner's own context).
+    #[test]
+    fn the_start_context_of_this_process_reads() {
+        let context = start_context().unwrap();
+        let token = process_token().unwrap();
+        let logons = [
+            ("S-1-5-4", "INTERACTIVE"),
+            ("S-1-5-2", "NETWORK"),
+            ("S-1-5-3", "BATCH"),
+            ("S-1-5-6", "SERVICE"),
+            ("S-1-5-14", "REMOTE_INTERACTIVE"),
+            ("S-1-2-1", "CONSOLE_LOGON"),
+        ];
+        let groups: Vec<String> = token_groups(token.as_raw_handle() as HANDLE)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(sid, attrs)| {
+                let name = logons.iter().find(|(s, _)| *s == sid)?.1;
+                Some(format!("{name}(0x{attrs:x})"))
+            })
+            .collect();
+        println!("start context: {context:?}; logon groups: {groups:?}; elevated: {}", elevated());
     }
 
     #[test]
