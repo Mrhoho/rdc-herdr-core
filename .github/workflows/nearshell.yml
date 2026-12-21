@@ -252,7 +252,7 @@ jobs:
           use-cache: false
       - name: Toolchain (the driver's pins)
         run: |
-          pin() { python3 scripts/build-windows.py --pins | python3 -c "import json, sys; print(json.load(sys.stdin)['$1'])"; }
+          pin() { python3 -B scripts/build-windows.py --pins | python3 -c "import json, sys; print(json.load(sys.stdin)['$1'])"; }
           rustup toolchain install "$(pin rust)" --profile minimal --target x86_64-pc-windows-gnu
           echo "RUSTUP_TOOLCHAIN=$(pin rust)" >> "$GITHUB_ENV"
           RUSTUP_TOOLCHAIN="$(pin rust)" cargo install --locked "cargo-zigbuild@$(pin cargo-zigbuild)"
