@@ -243,15 +243,15 @@ CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编�
 
 状态：已实现，由 `landing.rs` 单元测试、`tests/remote_install.rs`（Linux）与 `tests/windows_nearshell.rs`（Windows）验证。日期：2026-12-22。
 
-主机服务在下载候选之前先问已装的 `<根>/bin/nhc`：`nhc --json install --plan --expect <hex>`（`<hex>` 同上；与 `--from` 互斥）。它只判定、不动作：不起 core（只经已有连接问正在运行的 core 的 `server.status`，没有就当没有；所以在不许起 core 的上下文里也能用，例如 Windows 的 ssh 或管理员窗口）、不取 `install.lock`、不清理暂存、不换文件、不写文件；候选不需要在本机。与其他命令一样，解析根目录时若私有根目录或 socket 目录不存在会先建出空目录（已装的 `nhc` 在 `<根>/bin` 里，根目录总在）。
+主机服务在下载候选之前先问已装的 `<根>/bin/nhc`：`nhc --json install --plan --expect <hex>`（`<hex>` 同上；与 `install --from` 互斥）。它只判定、不动作：不起 core（只经已有连接问正在运行的 core 的 `server.status`，没有就当没有；所以在不许起 core 的上下文里也能用，例如 Windows 的 ssh 或管理员窗口）、不取 `install.lock`、不清理暂存、不换文件、不写文件；候选不需要在本机。与其他命令一样，解析根目录时若私有根目录或 socket 目录不存在会先建出空目录（已装的 `nhc` 在 `<根>/bin` 里，根目录总在）。
 
-已装文件（`build-info --json`）与正在运行的 core 各自按上面那张表、用安装本身的同一段判定代码（`files_step`、`running_step`）比较，互不影响；安装时先查运行中的 core、被拒就整体停下，`--plan` 则两边都报。判定成功即退出 0，不论判定是什么；`--expect` 不是构建身份 → `invalid_params`；同时给 `--from` 与 `--plan`、或两者都不给 → `usage`；已有 core 但连不上或读不到状态 → 那次连接或调用的错误码（与其他命令相同）。不认识 `--plan` 的旧 `nhc` 报 `usage`，调用方按“要做事”处理。
+已装文件（`build-info --json`）与正在运行的 core 各自按上面那张表、用安装本身的同一段判定代码（`files_step`、`running_step`）比较，互不影响；安装时先查运行中的 core、被拒就整体停下，`install --plan` 则两边都报。判定成功即退出 0，不论判定是什么；`install --expect` 不是构建身份 → `invalid_params`；同时给 `install --from` 与 `install --plan`、或两者都不给 → `usage`；已有 core 但连不上或读不到状态 → 那次连接或调用的错误码（与其他命令相同）。不认识 `install --plan` 的旧 `nhc` 报 `usage`，调用方按“要做事”处理。
 
 输出（字段固定，没有的值为 `null`）：
 
 | 字段 | 值 |
 |---|---|
-| `expect` | `--expect` 给的构建身份 |
+| `expect` | `install --expect` 给的构建身份 |
 | `files` | `replace`（没有、无法运行、更旧的 release，或同一构建但 ConPTY 缺失或不符——只在 Windows）、`same`、`refused` |
 | `files_refusal` | `files` 为 `refused` 时的码：`machine_newer` 或 `build_conflict`；否则 `null` |
 | `installed` | 已装文件的构建身份；没有或无法运行为 `null` |
@@ -261,7 +261,7 @@ CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编�
 | `holders` | `server.status` 的 `holders` 原样（每项 `pid`、`instance`、`current`、`terminals`）；没有 core 应答时为 `null`（holder 可能仍在，只是问不到） |
 | `terminals` | `server.status` 的 `live`（活终端数）；没有 core 应答时为 `null` |
 
-ConPTY 按运行 `--plan` 的这个 `nhc` 自己钉住的 hash 核对；它就是已装文件时与安装的核对相同，换一个构建来问时最多多报 `replace`、不会把缺失的报成 `same`。真正落地时由暂存的新 `nhc` 用它自己的规则再判一次，两者不一致以落地为准。
+ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；它就是已装文件时与安装的核对相同，换一个构建来问时最多多报 `replace`、不会把缺失的报成 `same`。真正落地时由暂存的新 `nhc` 用它自己的规则再判一次，两者不一致以落地为准。
 
 ## 布局、连接身份与归属
 
