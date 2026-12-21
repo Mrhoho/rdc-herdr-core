@@ -121,6 +121,7 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 | 拒绝访问，读不到属主 | `pipe_access_denied`，提示两种可能（提升窗口里的 core，或另一账户占名） |
 
 - UAC 拆分出的提升令牌（`TokenElevationTypeFull`）不隐式启动 core，返回 `core_unavailable`；`server start` 等显式启动不受影响，`Default` 与 `Limited` 照常。
+- 启动 core 时脱离所在 job 被拒、且该 job 关闭即结束其中进程时，不论是否经 ssh，都不启动 core，返回 `core_job_bound`（上游只在 ssh 下拒绝，其他情况留在 job 里）；`nearshell-test` 构建豁免（cargo 的 job 就是这种）。
 
 ### ConPTY 与安装
 

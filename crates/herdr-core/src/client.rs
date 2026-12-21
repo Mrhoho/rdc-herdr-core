@@ -228,7 +228,8 @@ pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
         None => Err(crate::platform::macos_agent::not_registered()),
     };
     #[cfg(not(feature = "managed"))]
-    spawn_detached(paths, &["serve"], "core.log").map_err(|e| unavailable(format!("cannot start core: {e}")))
+    spawn_detached(paths, &["serve"], "core.log")
+        .map_err(|e| platform::spawn_refusal(&e).unwrap_or_else(|| unavailable(format!("cannot start core: {e}"))))
 }
 
 /// Starts `herdr-core <args>` on its own (Linux: as a user service), logging

@@ -541,6 +541,13 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
         // ends every terminal at logout: refuse. Elsewhere
         // (cargo, some launchers) stay in it and live as long as it does.
         if !started && set != 0 && GetLastError() == ERROR_ACCESS_DENIED {
+            // Nearshell: never inside such a job, ssh or not (test builds
+            // run in cargo's).
+            #[cfg(all(feature = "nearshell", not(feature = "nearshell-test")))]
+            if job_kills_on_close() {
+                DeleteProcThreadAttributeList(list);
+                return Err(io::Error::other(super::windows_nearshell::JobBound));
+            }
             if std::env::var_os("SSH_CONNECTION").is_some() && job_kills_on_close() {
                 DeleteProcThreadAttributeList(list);
                 return Err(io::Error::other(format!(
