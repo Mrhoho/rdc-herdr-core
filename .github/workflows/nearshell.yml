@@ -368,10 +368,12 @@ jobs:
           $reply = '{"jsonrpc":"2.0","id":1,"method":"terminal.list"}' | & $nhc connect | Out-String
           $reply
           if (-not ($reply -match '"result"')) { throw "no reply over the pipe" }
-          # What it says of this system: Windows; the systemd fields null.
+          # What it says of this system: Windows; programs end at sign-out
+          # when the core runs in a sign-in's session (not 0); the systemd fields null.
           $hello = '{"jsonrpc":"2.0","id":1,"method":"hello","params":{}}' | & $nhc connect | Out-String
           $hello
-          if (-not ($hello -match '"platform":"windows"') -or -not ($hello -match '"keeps_running_after_logout":null')) { throw "hello does not name Windows" }
+          $ends = if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0) { 'true' } else { 'false' }
+          if (-not ($hello -match '"platform":"windows"') -or -not ($hello -match "`"ends_at_logout`":$ends") -or -not ($hello -match '"keeps_running_after_logout":null')) { throw "hello does not describe Windows" }
           & $nhc server stop
           if ($LASTEXITCODE) { throw "stop failed" }
       # Where a step runs: what decides whether it may start a core (the

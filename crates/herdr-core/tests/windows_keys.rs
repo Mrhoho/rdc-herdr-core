@@ -121,7 +121,10 @@ fn keys_reach_a_program_in_vt_input_mode() {
     s.json(&["keys", &t, "alt+backspace"]);
     downs(&log, 3);
     s.json(&["keys", &t, "ctrl+enter", "enter"]);
-    assert_eq!(chars(&downs(&log, 5)), "\x1b\x1b\x7f\n\r");
+    downs(&log, 5);
+    // VT input has no Shift+Enter: ConPTY turns it into Enter.
+    s.json(&["keys", &t, "shift+enter"]);
+    assert_eq!(chars(&downs(&log, 6)), "\x1b\x1b\x7f\n\r\r");
 }
 
 #[test]
@@ -185,14 +188,23 @@ fn interrupt_and_ctrl_c_stop_ping_in_pwsh_and_cmd() {
     }
 }
 
-/// `CSI > … u` or `CSI = … u` in `raw`: kitty key flags set.
+/// `CSI > N … u` or `CSI = N … u` with N not 0 in `raw`: kitty key flags
+/// set (every paint clears them with `CSI =0;1u`).
 fn sets_kitty_flags(raw: &[u8]) -> bool {
     let raw = String::from_utf8_lossy(raw);
     raw.match_indices("\x1b[").any(|(i, _)| {
         let rest = &raw[i + 2..];
-        (rest.starts_with('>') || rest.starts_with('='))
-            && rest[1..].trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').starts_with('u')
+        let Some(params) = rest.strip_prefix('>').or_else(|| rest.strip_prefix('=')) else { return false };
+        let end = params.find(|c: char| !c.is_ascii_digit() && c != ';').unwrap_or(params.len());
+        let flags = params[..end].split(';').next().unwrap_or("");
+        params[end..].starts_with('u') && flags.parse::<u32>().unwrap_or(0) != 0
     })
+}
+
+#[test]
+fn only_nonzero_kitty_flags_count_as_set() {
+    assert!(sets_kitty_flags(b"a\x1b[>1u") && sets_kitty_flags(b"\x1b[=5;1u"));
+    assert!(!sets_kitty_flags(b"\x1b[>u\x1b[=0;1u\x1b[?1049h\x1b[=0;1u\x1b[?u\x1b[>0q\x1b[>4;2m"));
 }
 
 #[test]
@@ -240,8 +252,9 @@ fn kitty_flags_a_killed_program_left_are_cleared_when_pwsh_is_back() {
     assert_eq!(fresh.screen.alt_screen(), v.screen.alt_screen());
     // Esc and Ctrl+C reach pwsh as keys again, not as text.
     s.json(&["keys", &t, "esc"]);
-    s.json(&["send", &t, "echo after-clear"]);
-    wait_until("the echo", || text(&s, &t).matches("after-clear").count() >= 2);
+    // Only the output reads "after-clear" (not the line, nor a prediction).
+    s.json(&["send", &t, "echo ('after' + '-clear')"]);
+    wait_until("the echo", || text(&s, &t).contains("after-clear"));
     ping_stopped_by(&s, &t, || {
         s.json(&["keys", &t, "ctrl+c"]);
     });
