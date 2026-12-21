@@ -59,17 +59,12 @@ fn make(name: &Path, sddl: &str) -> Pipe {
     }
 }
 
-/// What a client gets: Ok, or the error code it reports.
-fn dial(name: &Path) -> Result<(), String> {
-    match super::connect(name) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(refusal_error(&e).map_or_else(|| format!("io: {e}"), |r| format!("{}: {}", r.kind, r.message))),
-    }
-}
-
-fn refusal(name: &Path) -> Option<PipeRefusal> {
-    let e = super::connect(name).err()?;
-    e.get_ref()?.downcast_ref::<PipeRefusal>().copied()
+/// What a client gets, from one attempt (a squatter's pipe may have just
+/// one instance): Ok, or why it refused and the code and message it reports.
+fn dial(name: &Path) -> Result<(), (Option<PipeRefusal>, String)> {
+    let Err(e) = super::connect(name) else { return Ok(()) };
+    let why = e.get_ref().and_then(|e| e.downcast_ref::<PipeRefusal>()).copied();
+    Err((why, refusal_error(&e).map_or_else(|| format!("io: {e}"), |r| format!("{}: {}", r.kind, r.message))))
 }
 
 fn label() -> &'static str {
@@ -94,8 +89,9 @@ fn a_pipe_without_its_owner_or_with_a_forged_one_is_someone_elses() {
         let name = pipe("other-owner");
         let _p = make(&name, &sddl);
         if super::windows_nearshell::elevated() {
-            assert_eq!(refusal(&name), Some(PipeRefusal::NameTaken), "{sddl}");
-            assert!(dial(&name).unwrap_err().starts_with("pipe_name_taken:"), "{sddl}");
+            let (why, text) = dial(&name).unwrap_err();
+            assert_eq!(why, Some(PipeRefusal::NameTaken), "{sddl}");
+            assert!(text.starts_with("pipe_name_taken:"), "{sddl}: {text}");
         } else {
             // Not elevated: Administrators can't be named owner; nothing to test.
             eprintln!("not elevated: {sddl} owned by this user");
@@ -163,12 +159,12 @@ fn a_medium_client_of_an_elevated_core_is_told_the_core_is_elevated() {
     let sid = user_sid_text().unwrap();
     let name = pipe("hi");
     let _p = make(&name, &pipe_sddl(&sid, "HI"));
-    let (why, text) = impersonating(medium_token(), || (refusal(&name), dial(&name)));
+    let (why, text) = impersonating(medium_token(), || dial(&name)).unwrap_err();
     // Whether READ_CONTROL reads an HI pipe's owner from medium decides
     // between the two; both are pipe_access_denied.
     eprintln!("medium client of an HI pipe: {why:?} ({text:?})");
     assert!(matches!(why, Some(PipeRefusal::Elevated | PipeRefusal::Denied)), "{why:?}");
-    assert!(text.unwrap_err().starts_with("pipe_access_denied:"));
+    assert!(text.starts_with("pipe_access_denied:"), "{text}");
     // The same thread, back to its own token, opens it.
     assert_eq!(dial(&name), Ok(()));
 }
@@ -255,21 +251,21 @@ fn another_account_holding_the_name_is_reported_as_holding_it() {
     // Everyone may open it: the owner check says whose it is.
     let name = pipe("squat-open");
     let squatter = Squatter::start(&user, &pw, &name, true);
-    assert_eq!(refusal(&name), Some(PipeRefusal::NameTaken));
-    assert!(dial(&name).unwrap_err().starts_with("pipe_name_taken:"));
+    let (why, text) = dial(&name).unwrap_err();
+    assert_eq!(why, Some(PipeRefusal::NameTaken), "{text}");
+    assert!(text.starts_with("pipe_name_taken:"), "{text}");
     drop(squatter);
     // Only its owner may: error 5, then the owner if READ_CONTROL reads it.
     let name = pipe("squat-closed");
     let squatter = Squatter::start(&user, &pw, &name, false);
-    let (why, text) = (refusal(&name), dial(&name));
+    let (why, text) = dial(&name).unwrap_err();
     eprintln!("restrictive squatter: {why:?} ({text:?})");
     match why {
-        Some(PipeRefusal::NameTaken) => assert!(text.unwrap_err().starts_with("pipe_name_taken:")),
+        Some(PipeRefusal::NameTaken) => assert!(text.starts_with("pipe_name_taken:"), "{text}"),
         Some(PipeRefusal::Denied) => {
-            let text = text.unwrap_err();
-            assert!(text.starts_with("pipe_access_denied:") && text.contains("another account"), "{text}");
+            assert!(text.starts_with("pipe_access_denied:") && text.contains("another account"), "{text}")
         }
-        other => panic!("{other:?}"),
+        other => panic!("{other:?}: {text}"),
     }
     drop(squatter);
 }

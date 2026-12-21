@@ -226,7 +226,8 @@ mod reconciling {
         assert!(!reconcile(&mut d, &[], &at("/tmp"), &mut ids()));
         assert_eq!(folder_name("/", "/home/me"), "/");
         // Unix folder names keep their case.
-        assert_eq!(folder_name("/Home/Me", "/home/me"), "Me");
+        // Windows folders compare without case (windows_folders_are_named_without_case).
+        assert_eq!(folder_name("/Home/Me", "/home/me"), if cfg!(windows) { "~" } else { "Me" });
     }
 
     /// Windows: home in any case is home; the name is the last part either way.

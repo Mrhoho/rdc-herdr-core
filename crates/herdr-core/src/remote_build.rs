@@ -101,8 +101,8 @@ mod tests {
     fn programs_find_this_cores_nhc_first_and_only_once() {
         let root = Path::new("/home/me/.local/share/nearshell/com.example");
         let mut program = without_hc(env(&[("HC_SESSION", "user"), ("HC_RUNTIME", "1"), ("PATH", "/usr/bin:/bin")]));
-        add_entry(&mut program, root);
-        add_entry(&mut program, root);
+        add_entry_on(&mut program, root, false);
+        add_entry_on(&mut program, root, false);
         assert_eq!(
             program,
             env(&[
