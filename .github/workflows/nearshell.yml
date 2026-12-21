@@ -385,14 +385,14 @@ jobs:
         env:
           HC_TEST_EXE_TARGET_ENV: gnu
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --test windows --test history --no-run
+          cargo test --locked --target x86_64-pc-windows-msvc --test windows --test history --test input_end --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"
           scripts/fetch-conpty.ps1 -Dest $dir
           Copy-Item -Force xbuild/default/herdr-core.exe "$dir/herdr-core.exe"
           (Get-FileHash "$dir/herdr-core.exe").Hash
           $failed = @()
-          foreach ($name in "windows", "history") {
+          foreach ($name in "windows", "history", "input_end") {
             $t = Get-ChildItem "$dir/deps/$name-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             & $t.FullName --test-threads 2
             if ($LASTEXITCODE) { $failed += $name }

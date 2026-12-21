@@ -137,6 +137,9 @@ pub struct Conn {
     pub history: std::sync::Mutex<crate::api::HistorySnapshots>,
     /// The core ends it: it misbehaved.
     pub end: tokio::sync::Notify,
+    /// Its input ended and every call it made is answered: the writer sends
+    /// what replies are queued and stops.
+    pub finishing: std::sync::atomic::AtomicBool,
     // 0 = open, 1 = closing, 2 = closed. Admission and transitions hold
     // Core::State; the atomic also lets writers discard late replies.
     lifecycle: std::sync::atomic::AtomicU8,
@@ -224,6 +227,11 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// No reply or other control frame is waiting.
+    pub fn control_empty(&self) -> bool {
+        self.control.is_empty()
+    }
+
     pub fn control(&mut self, frame: Vec<u8>) {
         if self.overflowed {
             return;

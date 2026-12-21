@@ -350,9 +350,19 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     }
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
+    let finish = async {
+        let until = tokio::select! {
+            calls = read_frames(&core, &conn, &mut read) => answered(calls?).await,
+            _ = &mut writer => return Ok(()),
+        };
+        // Its input ended and its calls are answered: their replies go out, then it closes.
+        conn.finishing.store(true, std::sync::atomic::Ordering::Release);
+        conn.wake.notify_one();
+        let _ = tokio::time::timeout_at(until, &mut writer).await;
+        Ok(())
+    };
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read) => result,
-        _ = &mut writer => Ok(()),
+        result = finish => result,
         () = conn.end.notified() => Ok(()),
         () = watch_replaced(&plain) => Ok(()),
         () = conn.overflowed.notified() => {
@@ -465,6 +475,9 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
         conn.wake.notified().await;
         core.prepare_repaints(&conn);
         loop {
+            if conn.finishing.load(std::sync::atomic::Ordering::Acquire) && conn.outbox().control_empty() {
+                return write.flush().await;
+            }
             core.prepare_paints(&conn);
             let (next, drained) = {
                 let mut out = conn.outbox();
@@ -494,15 +507,35 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
     }
 }
 
+/// How long a connection whose input ended may take to answer the calls it
+/// already read and send their replies; past it, it closes anyway.
+const FINISH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Waits until the calls a connection read before its input ended are
+/// answered, at most `FINISH`: returns by when their replies must be out.
+async fn answered(calls: Vec<tokio::task::JoinHandle<()>>) -> tokio::time::Instant {
+    let until = tokio::time::Instant::now() + FINISH;
+    for call in calls {
+        if tokio::time::timeout_at(until, call).await.is_err() {
+            break;
+        }
+    }
+    until
+}
+
+/// Reads a framed connection until its input ends (Unix: it half-closed;
+/// Windows: END). Returns the calls still running; execs and puts end with the input.
 async fn read_frames(
     core: &Arc<Core>,
     conn: &Arc<Conn>,
     read: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> io::Result<()> {
+) -> io::Result<Vec<tokio::task::JoinHandle<()>>> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     // Execs and puts running for this connection by request id: they end when it
     // closes, or when it gives up on one (`$/cancelRequest`).
     let mut execs = Execs::default();
+    // The other calls running, to answer before the connection closes.
+    let mut calls: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut sends = Sends::default();
     // A watch connection has no viewers: its channels take only credit and close.
     #[cfg(feature = "nearshell")]
@@ -563,6 +596,9 @@ async fn read_frames(
                 if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
+                } else {
+                    calls.retain(|call| !call.is_finished());
+                    calls.push(task);
                 }
             }
             // Windows: the client's input ended (its pipe can't say so by half-closing).
@@ -590,7 +626,8 @@ async fn read_frames(
             _ => {}
         }
     }
-    Ok(())
+    drop(execs);
+    Ok(calls)
 }
 
 /// Only the draft hold observes cancellation; input already being typed must finish.
