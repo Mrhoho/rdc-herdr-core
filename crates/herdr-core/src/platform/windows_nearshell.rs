@@ -148,44 +148,61 @@ pub fn land_files(staged: &Path, bin: &Path) -> io::Result<()> {
 /// Each (new, final) pair: the final one moved aside, the new one moved in;
 /// on failure every step so far is undone, newest first.
 pub(crate) fn swap_group(pairs: &[(PathBuf, PathBuf)], tag: &str) -> io::Result<()> {
-    use super::windows_swap::retry;
-    let aside = |p: &Path| PathBuf::from(format!("{}{ASIDE}{tag}", p.display()));
+    swap_group_with(pairs, tag, &|from, to| super::windows_swap::retry(|| std::fs::rename(from, to)))
+}
+
+/// What an install keeps when it could not put an old file back:
+/// `<file>.nhc.keep.<tag>`, which no later sweep removes.
+const KEEP: &str = ".nhc.keep.";
+
+/// [`swap_group`], moving files with `mv`.
+fn swap_group_with(
+    pairs: &[(PathBuf, PathBuf)],
+    tag: &str,
+    mv: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let named = |p: &Path, mark: &str| PathBuf::from(format!("{}{mark}{tag}", p.display()));
+    // An old file that can't go back where it was: kept, under a name sweeps leave.
+    let mut kept = 0;
+    let mut keep = |old: &Path, to: &Path| {
+        kept += 1;
+        let _ = std::fs::rename(old, named(to, KEEP));
+    };
     // (final, its moved-aside old one) for each file swapped so far.
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for (new, to) in pairs {
-        let step = (|| {
-            std::fs::create_dir_all(to.parent().expect("a folder"))?;
-            let old = to.exists().then(|| aside(to));
-            if let Some(old) = &old {
-                retry(|| std::fs::rename(to, old))?;
+        let mut old = None;
+        let step = std::fs::create_dir_all(to.parent().expect("a folder")).and_then(|()| {
+            if to.exists() {
+                let aside = named(to, ASIDE);
+                mv(to, &aside)?;
+                old = Some(aside);
             }
-            if let Err(e) = retry(|| std::fs::rename(new, to)) {
-                if let Some(old) = &old {
-                    let _ = retry(|| std::fs::rename(old, to));
-                }
-                return Err(e);
+            mv(new, to)
+        });
+        if let Err(e) = step {
+            if let Some(old) = &old
+                && mv(old, to).is_err()
+            {
+                keep(old, to);
             }
-            Ok(old)
-        })();
-        match step {
-            Ok(old) => done.push((to.clone(), old)),
-            Err(e) => {
-                let mut stuck = 0;
-                for ((to, old), (new, _)) in done.iter().rev().zip(pairs.iter().rev().skip(pairs.len() - done.len())) {
-                    // The new file goes back where it was staged; the old one back in place.
-                    let back = retry(|| std::fs::rename(to, new));
-                    if let Some(old) = old
-                        && (back.is_err() || retry(|| std::fs::rename(old, to)).is_err())
-                    {
-                        stuck += 1;
-                    }
+            for ((to, old), (new, _)) in done.iter().rev().zip(pairs.iter().rev().skip(pairs.len() - done.len())) {
+                // The new file goes back where it was staged; the old one back in place.
+                let back = mv(to, new);
+                if let Some(old) = old
+                    && (back.is_err() || mv(old, to).is_err())
+                {
+                    keep(old, to);
                 }
-                if stuck > 0 {
-                    return Err(io::Error::other(format!("{e}; and {stuck} file(s) could not be put back")));
-                }
-                return Err(e);
             }
+            if kept > 0 {
+                return Err(io::Error::other(format!(
+                    "{e}; and {kept} old file(s) could not be put back: kept beside where they were as <name>{KEEP}{tag}"
+                )));
+            }
+            return Err(e);
         }
+        done.push((to.clone(), old));
     }
     Ok(())
 }
@@ -723,6 +740,35 @@ mod tests {
         assert!(aside.is_file());
         sweep_aside(&bin);
         assert!(!aside.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// An old file that can't be put back is kept under a name no sweep takes.
+    #[test]
+    fn an_old_file_that_cannot_go_back_is_kept_from_sweeps() {
+        let base =
+            std::env::temp_dir().join(format!("ns-keep-{}-{}", std::process::id(), &super::super::random_hex()[..8]));
+        let (bin, staged) = (base.join("bin"), base.join("staged"));
+        for (dir, what) in [(&bin, "old"), (&staged, "new")] {
+            for f in LANDED {
+                std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(f), format!("{what} {f}")).unwrap();
+            }
+        }
+        let pairs: Vec<_> = LANDED.iter().map(|f| (staged.join(f), bin.join(f))).collect();
+        // The second file's new copy won't move in, nor its old one back.
+        let second = bin.join(LANDED[1]);
+        let mv = |from: &Path, to: &Path| {
+            if to == second { Err(io::Error::other("held")) } else { std::fs::rename(from, to) }
+        };
+        let e = swap_group_with(&pairs, "1-cccccccc", &mv).unwrap_err().to_string();
+        assert!(e.contains("1 old file(s) could not be put back"), "{e}");
+        let kept = PathBuf::from(format!("{}{KEEP}1-cccccccc", second.display()));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), format!("old {}", LANDED[1]));
+        // The first one went back; the sweep leaves what was kept.
+        assert_eq!(std::fs::read_to_string(bin.join(LANDED[0])).unwrap(), format!("old {}", LANDED[0]));
+        sweep_aside(&bin);
+        assert!(kept.is_file(), "a sweep took the only old copy");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
