@@ -15,6 +15,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      which:
+        description: "probes, xbuild or all"
+        default: all
 
 permissions:
   contents: read
@@ -37,6 +41,7 @@ jobs:
   # ConPTY passthrough, keys, resize history, echo (tests/h7_probe.rs) and
   # pipe owner/label (tests/h7_pipe_probe.rs) on the upstream default build.
   probe-windows:
+    if: inputs.which != 'xbuild'
     runs-on: windows-2022
     timeout-minutes: 60
     defaults:
@@ -107,6 +112,7 @@ jobs:
 
   # The same terminal probes over a Linux PTY: the baseline to compare with.
   probe-linux:
+    if: inputs.which != 'xbuild'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -136,5 +142,110 @@ jobs:
         with:
           name: h7-probe-linux
           path: ${{ runner.temp }}/h7-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Cross builds of herdr-core.exe from Linux (the downloads runner is Linux):
+  # MinGW through Zig (cargo-zigbuild), and MSVC through cargo-xwin.
+  xbuild-linux:
+    if: inputs.which != 'probes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Tools
+        run: cargo install --locked cargo-zigbuild@0.25.1 cargo-xwin@0.25.0
+      - name: MinGW build (Zig links)
+        run: |
+          cargo zigbuild --locked --release --target x86_64-pc-windows-gnu -p herdr-core --bin herdr-core
+          exe=target/x86_64-pc-windows-gnu/release/herdr-core.exe
+          file "$exe"
+          sha256sum "$exe" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          strings -a "$exe" | grep -i -E '^[a-z0-9_.-]+\.dll$' | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p dist && cp "$exe" dist/
+      - name: MSVC build (cargo-xwin)
+        continue-on-error: true
+        env:
+          XWIN_ACCEPT_LICENSE: "1"
+        run: |
+          cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p herdr-core --bin herdr-core 2>&1 | tail -40
+          exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: herdr-core-xbuild-gnu
+          path: dist/herdr-core.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Upstream's Windows tests against the native MSVC exe, then against the
+  # MinGW exe built on Linux (dropped in where the tests look for the binary).
+  xtest-windows:
+    if: inputs.which != 'probes'
+    needs: xbuild-linux
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc-dev
+          cache-workspace-crates: true
+          cache-bin: false
+          save-if: false
+      - name: Build the Windows tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc --test windows --no-run
+      - run: scripts/fetch-conpty.ps1 -Dest target/x86_64-pc-windows-msvc/debug
+      - name: Native exe
+        continue-on-error: true
+        run: |
+          $t = Get-ChildItem target/x86_64-pc-windows-msvc/debug/deps/windows-*.exe | Select-Object -First 1
+          (Get-FileHash target/x86_64-pc-windows-msvc/debug/herdr-core.exe).Hash
+          & $t.FullName --test-threads 2 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP/native.txt
+          "native exit $LASTEXITCODE" >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path $env:RUNNER_TEMP/native.txt -Pattern '^test result|FAILED|failures:' | ForEach-Object { $_.Line } >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: herdr-core-xbuild-gnu
+          path: xbuild
+      - name: Cross-built exe
+        continue-on-error: true
+        run: |
+          Copy-Item -Force xbuild/herdr-core.exe target/x86_64-pc-windows-msvc/debug/herdr-core.exe
+          (Get-FileHash target/x86_64-pc-windows-msvc/debug/herdr-core.exe).Hash
+          & target/x86_64-pc-windows-msvc/debug/herdr-core.exe --version
+          $t = Get-ChildItem target/x86_64-pc-windows-msvc/debug/deps/windows-*.exe | Select-Object -First 1
+          & $t.FullName --test-threads 2 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP/cross.txt
+          "cross exit $LASTEXITCODE" >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path $env:RUNNER_TEMP/cross.txt -Pattern '^test result|FAILED|failures:' | ForEach-Object { $_.Line } >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: h7-xtest-windows
+          path: ${{ runner.temp }}/*.txt
           if-no-files-found: warn
           retention-days: 30

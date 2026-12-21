@@ -60,7 +60,9 @@ fn main() {
     let lib = out.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
     let name = if windows { "ghostty-vt-static.lib" } else { "libghostty-vt.a" };
-    std::fs::copy(out.join("zig-out/lib").join(name), lib.join(name)).unwrap();
+    // MinGW targets look for lib<name>.a (h7-0a probe).
+    let dest = if windows && !target.ends_with("msvc") { "libghostty-vt-static.a" } else { name };
+    std::fs::copy(out.join("zig-out/lib").join(name), lib.join(dest)).unwrap();
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static={}", if windows { "ghostty-vt-static" } else { "ghostty-vt" });
 }
