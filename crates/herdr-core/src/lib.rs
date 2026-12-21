@@ -18,6 +18,7 @@ pub mod holder_proto;
 pub mod input;
 mod kept;
 pub mod keys;
+mod kitty;
 #[cfg(all(feature = "nearshell", not(feature = "managed")))]
 mod landing;
 #[cfg(feature = "nearshell")]

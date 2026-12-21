@@ -36,6 +36,8 @@ pub struct Relay {
     /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
     /// for key events), until taken. The screen doesn't keep it.
     pub win32_input: Option<bool>,
+    /// The program set kitty key flags (`CSI > … u`, `CSI = … u`), until taken.
+    pub kitty_set: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.
@@ -141,6 +143,9 @@ impl Relay {
             self.held.push(b);
             if let Seq::Done { maybe_query } = self.judge() {
                 let seq = std::mem::take(&mut self.held);
+                if (seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u") {
+                    self.kitty_set = true;
+                }
                 if maybe_query {
                     let before = screen.pending_responses();
                     screen.write(&seq);
@@ -340,6 +345,29 @@ mod tests {
 
     fn feed_bytewise(relay: &mut Relay, screen: &mut Screen, input: &[u8]) -> Vec<u8> {
         input.iter().flat_map(|b| relay.feed(screen, std::slice::from_ref(b))).collect()
+    }
+
+    #[test]
+    fn setting_kitty_key_flags_is_noticed_and_reaches_viewers() {
+        for (input, set) in [
+            (&b"\x1b[>1u"[..], true),
+            (b"\x1b[=5;1u", true),
+            (b"\x1b[?u", false),
+            (b"\x1b[<u", false),
+            (b"\x1b[u\x1b[s", false),
+            (b"\x1b[>4;2m", false),
+        ] {
+            for split in [false, true] {
+                let mut screen = Screen::new(80, 24, 1 << 20);
+                let mut relay = Relay::default();
+                let out =
+                    if split { feed_bytewise(&mut relay, &mut screen, input) } else { relay.feed(&mut screen, input) };
+                assert_eq!(relay.kitty_set, set, "{input:?}");
+                if set {
+                    assert_eq!(out, input);
+                }
+            }
+        }
     }
 
     #[test]

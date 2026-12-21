@@ -55,6 +55,8 @@ pub struct Metrics {
 }
 
 pub struct Source {
+    /// Windows terminals: both screens' kitty key flags off first (`CLEAR_KITTY_KEYS`).
+    clear_kitty: bool,
     snapshot: Bytes,
     tail: Bytes,
     pub size: (u16, u16),
@@ -83,6 +85,7 @@ impl Source {
             tail.write_all(status.encode(rid).as_bytes())?;
         }
         Ok(Self {
+            clear_kitty: terminal.win32_input,
             snapshot,
             tail,
             size: screen.size(),
@@ -193,6 +196,9 @@ impl Job {
                         let mut frozen =
                             ghostty_vt::Terminal::restore_budget(source.snapshot.as_slice(), &source.budget)
                                 .ok_or_else(|| io::Error::other("paint_limit"))?;
+                        if source.clear_kitty {
+                            sink.write_all(ghostty_vt::Terminal::CLEAR_KITTY_KEYS)?;
+                        }
                         if source.continuation {
                             frozen.paint_with_colors_to(source.history, &mut sink)?;
                         } else {

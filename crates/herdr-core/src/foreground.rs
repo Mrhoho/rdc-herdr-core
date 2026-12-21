@@ -468,6 +468,7 @@ impl Core {
         if foreground_changed {
             self.emit(&mut st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
         }
+        self.kitty_sample(&mut st, id, now.as_ref());
     }
 }
 

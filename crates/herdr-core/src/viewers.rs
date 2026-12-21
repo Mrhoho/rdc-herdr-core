@@ -205,6 +205,7 @@ impl Core {
         let (out, recovered) =
             if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
         let win32_input = relay.win32_input.take();
+        let kitty_set = std::mem::take(&mut relay.kitty_set);
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -234,6 +235,9 @@ impl Core {
         {
             t.win32_input = on;
             self.save(st);
+        }
+        if kitty_set && st.reg.terminals.get(&id).is_some_and(|t| t.win32_input) {
+            st.kitty.entry(id).or_default().set();
         }
         let recovered = recovered.map(|(at, paint)| {
             let mut paint = paint_state(st, id, paint);
@@ -697,8 +701,11 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
     // A backlog may have ended in any parser state, not at an escape boundary.
     let mut paint = vec![0x18];
-    paint.extend(screen);
     let t = &st.reg.terminals[&id];
+    if t.win32_input {
+        paint.extend(ghostty_vt::Terminal::CLEAR_KITTY_KEYS);
+    }
+    paint.extend(screen);
     paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
     let root = t.status.iter().map(|s| ("", s));
     for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {
