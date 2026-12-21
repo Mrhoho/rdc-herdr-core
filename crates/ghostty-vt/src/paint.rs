@@ -37,6 +37,14 @@ impl Terminal {
         callback(&mut bytes, |writer| unsafe { ffi::ghostty_snapshot_encode(self.raw, writer) })?;
         Ok(bytes)
     }
+    /// `repaint_kitty_keys` for the terminal a snapshot holds, read from a
+    /// copy restored and dropped first: the paint's own copy keeps its
+    /// cursor's link and any sequence in progress.
+    pub fn kitty_keys_of_snapshot(bytes: &[u8], budget: &Arc<budget::Budget>) -> Option<Vec<u8>> {
+        let copy = Self::restore_budget(bytes, budget)?;
+        let alternate = if copy.alt_screen() { 0 } else { copy.alternate_kitty_flags() };
+        Some(Self::kitty_keys_prefix(alternate))
+    }
     pub fn restore_budget(bytes: &[u8], budget: &Arc<budget::Budget>) -> Option<Self> {
         let allocator = budget::Allocator::new(budget);
         let mut d = ptr::null_mut();

@@ -80,10 +80,6 @@ pub struct State {
     pub foreground: HashMap<u32, Vec<oneshot::Sender<i32>>>,
     /// Kitty key flags programs set on Windows terminals, until cleared.
     pub kitty: HashMap<u32, crate::kitty::Residue>,
-    /// Windows terminals: the alternate screen's kitty key flags, for a
-    /// repaint from the primary screen (which does not carry them). Missing:
-    /// not read yet (taken as none).
-    pub kitty_alt: HashMap<u32, u8>,
     /// Waits matching output: they get every byte viewers get.
     pub output_watch: HashMap<u32, Vec<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     /// The turn of each caller's last send to a terminal, until a bare wait reports it.
@@ -755,7 +751,11 @@ impl Core {
                     }
                 }
                 proto::FOREGROUND_IS => {
-                    let pgid = proto::parse::<proto::Foreground>(&payload).map_or(-1, |f| f.pgid);
+                    let (pgid, alone) =
+                        proto::parse::<proto::Foreground>(&payload).map_or((-1, false), |f| (f.pgid, f.alone));
+                    if let Some(residue) = st.kitty.get_mut(&id) {
+                        residue.alone = alone;
+                    }
                     for tx in st.foreground.remove(&id).unwrap_or_default() {
                         let _ = tx.send(pgid);
                     }
@@ -861,7 +861,6 @@ impl Core {
         }
         st.relays.remove(&id);
         st.kitty.remove(&id);
-        st.kitty_alt.remove(&id);
         if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
             && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
         {

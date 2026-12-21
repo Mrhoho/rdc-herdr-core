@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(basename(r"C:\x\npm\\claude.cmd", true), "claude");
         assert_eq!(basename(r"a\claude", false), r"a\claude");
         assert_eq!(basename("/usr/local/bin/claude", false), "claude");
-        // The shapes 0b saw: cmd's shim doubles a separator, PowerShell's mixes them.
+        // npm's shims on Windows: cmd's doubles a separator, PowerShell's mixes them.
         for script in [
             r"C:\Users\u\AppData\Roaming\npm\\node_modules\@anthropic-ai\claude-code\cli.js",
             r"C:\Users\u\AppData\Roaming\npm/node_modules/@anthropic-ai/claude-code/cli.js",
@@ -370,7 +370,7 @@ mod tests {
         }
     }
 
-    /// What 0b saw npm's shims start, cmd's and PowerShell's.
+    /// What npm's shims on Windows start, cmd's and PowerShell's.
     #[test]
     #[cfg(windows)]
     fn on_windows_a_node_shim_names_the_agent_by_its_package() {

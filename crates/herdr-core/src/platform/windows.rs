@@ -1009,6 +1009,11 @@ impl Pty {
         super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid) as i32
     }
 
+    /// Nothing but the first process (and console hosts) runs in the job.
+    pub fn alone(&self) -> bool {
+        super::windows_foreground::alone(self.job.as_raw_handle() as HANDLE, self.pid)
+    }
+
     /// Ctrl+C through the console for an interrupt; anything harder ends the
     /// whole job (Windows has no hangup or terminate to ask with).
     pub fn signal(&self, _pid: u32, signal: i32) {

@@ -173,17 +173,21 @@ core 与 holder 启动时关掉本进程的执行速度限速（`SetProcessInfor
 
 ### 按键（win32-input-mode）
 
-ConPTY 在每个终端开头请求 win32-input-mode（`CSI ?9001h`），core 记在终端上（`win32_input`）。随包 ConPTY 对这类终端把 VT 字节再翻成按键：Esc 与 Alt+Backspace 到不了读控制台记录的程序，Shift+Enter 丢掉 Shift，Ctrl+Space、Ctrl+/ 变成别的键。所以 core 自己发的按键（`terminal.keys`、`terminal.interrupt`、模板的提交与停止键）按下面选编码：
+ConPTY 在每个终端开头请求 win32-input-mode（`CSI ?9001h`），core 记在终端上（`win32_input`）。随包 ConPTY 对这类终端把 VT 字节再翻成按键：Esc 与 Alt+Backspace 到不了读控制台记录的程序，Ctrl+Space、Ctrl+/ 变成别的键。所以在 Windows 主机上，core 自己发的按键（`terminal.keys`、`terminal.interrupt`、模板的提交与停止键）按下面选编码：
 
 1. 程序推了 kitty 键盘标志：照旧按 kitty 编码（Ghostty 编码器）。
-2. 否则终端开着 9001：具名键（Enter、Esc、Tab、Backspace、方向、Home/End、Insert/Delete、PageUp/PageDown、F1–F12）与带 Ctrl 或 Alt 的键发 9001 按键事件 `CSI Vk;Sc;Uc;Kd;Cs;Rc _`，按下、抬起各一个（美式布局的虚拟键码与扫描码；`Uc` 是 Windows 对该键与所按 Shift、Ctrl 给出的字符，Alt 不加字符；`Cs` 为 Shift 0x10、左 Ctrl 0x8、左 Alt 0x2、扩展键 0x100）。不带 Ctrl/Alt 的可打印字符（含 Shift 得到的大写与符号）仍按 UTF-8 文本发；带 Super 的键没有对应事件，按 VT 发。
+2. 否则终端开着 9001：具名键（Enter、Esc、Tab、Backspace、方向、Home/End、Insert/Delete、PageUp/PageDown、F1–F12）与带 Ctrl 或 Alt 的键发 9001 按键事件 `CSI Vk;Sc;Uc;Kd;Cs;Rc _`，按下、抬起各一个（美式布局的虚拟键码与扫描码；`Uc` 是 Windows 对该键与所按 Shift、Ctrl 给出的字符，Alt 不加字符，Ctrl+Alt 组合的 `Uc` 尚未在 Windows 上核对；`Cs` 为 Shift 0x10、左 Ctrl 0x8、左 Alt 0x2、扩展键 0x100）。不带 Ctrl/Alt 的可打印字符（含 Shift 得到的大写与符号）仍按 UTF-8 文本发；带 Super 的键没有对应事件，按 VT 发。
 3. 否则照旧发 VT 字节。
+
+只看主机平台：Linux 与 macOS 上的终端也可能见到 `CSI ?9001h`（在里面 ssh 到 Windows，或打印一份含 ConPTY 输出的日志），那里照旧把模式转给查看端，core 发的按键、首帧与重绘一字不变，也不清 kitty 标志。
+
+取舍：开着 VT 输入、没推 kitty 标志的程序（如 Node 的 raw 模式）收到的 9001 事件由 ConPTY 转回 VT 字节，Shift+Enter 到达时是 `\r`（与 Enter 相同），Ctrl+Enter 是 `\n`；若发 Ghostty 的 VT 编码，`CSI 27;2;13~`、`CSI 27;5;13~` 会原样到达这类程序，两键可以区分。读控制台记录的程序需要按键事件，core 对两类程序发同一种编码，Shift+Enter、Ctrl+Enter 不单列例外。
 
 全部键的字节见 `crates/herdr-core/src/keys_win32_vectors.json`（客户端共用；`measured` 为在 Windows 上实测读对的键，其余由 Windows 单元测试与 `MapVirtualKeyExW`/`ToUnicodeEx` 核对）。查看端自己发的按键不经过这里。
 
 Ctrl+C：Windows CI 实测 9001 的 Ctrl+C 事件与 VT 的 `0x03` 都能打断 pwsh 与 cmd 里的 `ping -t`（交给 Windows 处理 Ctrl+C 的程序），所以 Ctrl+C 不单列例外，同样发 9001 事件（`tests/windows_keys.rs`）。
 
-kitty 标志残留：程序推了 kitty 标志后被杀或崩溃、没有弹出，标志会留在屏幕上，回到的 pwsh、cmd、Windows PowerShell 会把 Esc 读成文字。只对开着 9001 的终端：程序推或设了标志（`CSI > … u`、`CSI = … u`，或终端重置）后，core 记下第一次采样时在前台的程序（pid 与创建时间）；该程序已退出、且前台回到终端自己的 shell（根 shell，在提示符处）时，在解析处于两个序列之间、且没有在拼接读取时，清掉 core 两屏的 kitty 标志（模式 47 切屏，内容与光标不变）。查看端：在线只发作用于当前屏的 `CSI =0;1u`，不切屏；另一屏也有标志（或在线那条没发出去）时再给它一次整帧重绘：用 marks 的查看端排 `Resync`，不用 marks 的把首帧作为数据发给它（同落后时的做法），正等改尺寸重绘的查看端不另发（那次重绘带出）；9001 终端的首帧与整帧重绘一律以 `CSI ?1049h CSI =A;1u CSI ?1049l CSI =0;1u` 开头，先把查看端两屏的标志设成 core 的再画（重绘本身只带出当前屏的标志；core 在主屏时 `A` 是它备用屏的标志，每当输出推、弹、设了标志，重置了终端（RIS），或离开备用屏时，在两序列之间以模式 47 切过去读一次，在备用屏时 `A` 为 0）。推标志时前台就是 shell（推的程序已在一次采样内结束，或 shell 不等它）时不知道是谁推的，不清；推标志的程序还在而前台短暂回到 shell 时也不清。实测 pwsh、cmd、Windows PowerShell 自己不推 kitty 标志。Linux 与 macOS 上 shell 会自己推（fish），不清。
+kitty 标志残留：程序推了 kitty 标志后被杀或崩溃、没有弹出，标志会留在屏幕上，回到的 pwsh、cmd、Windows PowerShell 会把 Esc 读成文字。只对 Windows 主机上开着 9001 的终端：程序推或设了标志（`CSI > … u`、`CSI = … u`，或终端重置）后，core 记下第一次采样时在前台的程序（pid 与创建时间）；该程序已退出、前台回到终端自己的 shell（根 shell，在提示符处）、且终端的作业里除根 shell 与控制台宿主（conhost、OpenConsole）外已没有别的进程时（holder 随前台一起报告；读不全或读不出某个进程时按还有算），在解析处于两个序列之间、且没有在拼接读取时，原地清掉 core 两屏的 kitty 标志（模式 47 切过去再切回，内容与光标不变）。最后一条防的是：推标志的其实是前台程序启动的进程，前台程序被单独杀掉后它还在用这些标志。查看端：在线只发作用于当前屏的 `CSI =0;1u`，不切屏；另一屏也有标志（或在线那条没发出去）时再给它一次整帧重绘：用 marks 的查看端排 `Resync`，不用 marks 的把首帧作为数据发给它（同落后时的做法），正等改尺寸重绘的查看端不另发（那次重绘带出）；9001 终端的首帧与整帧重绘一律以 `CSI ?1049h CSI =A;1u CSI ?1049l CSI =0;1u` 开头，先把查看端两屏的标志设成 core 的再画（重绘本身只带出当前屏的标志；core 在主屏时 `A` 是它备用屏的标志，在备用屏时为 0。`A` 在重绘时从副本读：首帧拷一份屏幕；marks 的重绘任务在线程里另恢复一份快照，读完即丢，用来画的那份不切屏，光标的超链接与未完的序列照旧）。推标志时前台就是 shell（推的程序已在一次采样内结束，或 shell 不等它）时不知道是谁推的，不清；推标志的程序还在而前台短暂回到 shell 时也不清。实测 pwsh、cmd、Windows PowerShell 自己不推 kitty 标志。Linux 与 macOS 上 shell 会自己推（fish），不清。有查看端在追赶（补发它错过的超长序列）时，那段输出里推的标志不记作残留，不清。
 
 shell 的判定（Windows）：pwsh 与 powershell 带 `-Command`/`-c`、`-File`/`-f`、`-EncodedCommand`/`-e`、`-CommandWithArgs`/`-cwa`（不分大小写、`-` 或 `/`、可带 `:值`，接受无歧义的前缀缩写）或带一个不是参数的词时不算根 shell，同时带 `-NoExit` 仍算；`-NoLogo`、`-NoProfile`、`-ExecutionPolicy <值>` 等不影响；认不出的参数判为不是根。cmd 带 `/c`、`/r` 不算，`/k` 仍算。bash、sh 等 Unix shell（如 Git Bash）在 Windows 上照 Unix 的规则（带命令选项 `-c` 或脚本即不算）。
 

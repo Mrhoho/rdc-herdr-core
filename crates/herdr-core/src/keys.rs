@@ -1,9 +1,11 @@
 //! Key names (`enter`, `up`, `ctrl+c`, `alt+x`, `f5`, `a`) → the bytes a real
-//! terminal would send, using the modes the program set. A Windows terminal
-//! (ConPTY asks for win32-input-mode, DEC 9001) gets key events in that form
-//! unless the program asked for kitty keys: ConPTY holds a lone ESC back and
-//! reads VT bytes as other keys (Shift+Enter as Enter, Ctrl+Space as
-//! Ctrl+Shift+2). Text (a printable character, Shift or not) stays UTF-8.
+//! terminal would send, using the modes the program set. On a Windows host a
+//! terminal whose program asked for win32-input-mode (DEC 9001; ConPTY asks
+//! at start) gets key events in that form unless the program asked for kitty
+//! keys: ConPTY holds a lone ESC back and reads VT bytes as other keys
+//! (Ctrl+Space as Ctrl+Shift+2). Text (a printable character, Shift or not)
+//! stays UTF-8. Elsewhere the request does not change keys: a terminal that
+//! ran ssh into a Windows machine, or printed a log of one, saw it too.
 
 use crate::rpc::RpcError;
 use ghostty_vt::Terminal as Screen;
@@ -99,7 +101,9 @@ fn win32_key(name: &str) -> Option<(u16, u16, bool, char)> {
 /// (Alt adds none: a Windows terminal reports the key and the Alt state), as
 /// Windows' `ToUnicode` gives it, `\0` for none. Two keys are as a Windows
 /// program was measured to read them correctly: Ctrl+Space types NUL and
-/// Ctrl+/ types 0x1f, what a VT terminal sends for them.
+/// Ctrl+/ types 0x1f, what a VT terminal sends for them. With Ctrl and Alt
+/// both held, the Ctrl character is not yet checked against Windows (US
+/// layouts take Ctrl+Alt as AltGr; real terminals may send none).
 fn win32_char(base: char, shift: bool, ctrl: bool) -> char {
     const SHIFTED: [(char, char); 21] = [
         ('1', '!'),
@@ -160,7 +164,7 @@ fn win32_encode(name: &str, mods: u16) -> Option<Vec<u8>> {
 }
 
 /// Encodes one key name like `ctrl+shift+tab` for this screen; `win32_input`:
-/// the terminal asked for win32-input-mode.
+/// win32 key events (`Terminal::win32_keys`).
 pub fn encode(screen: &Screen, win32_input: bool, spec: &str) -> Result<Vec<u8>, RpcError> {
     let bad = || RpcError::invalid_params(format!("unknown key {spec:?} (try enter, esc, up, ctrl+c, alt+x, f5, a)"));
     let lower = spec.to_ascii_lowercase();
@@ -250,7 +254,9 @@ mod tests {
 
     /// The vectors no program was measured on, against this machine's US
     /// layout: the scan code Windows maps the key to, and the character its
-    /// ToUnicode gives with the vector's Shift and Ctrl (Alt adds none).
+    /// ToUnicode gives with the vector's Shift and Ctrl (Alt adds none, so it
+    /// is not held: keys with Ctrl and Alt both are checked as Ctrl alone,
+    /// what Windows gives with both is not yet checked).
     #[cfg(windows)]
     #[test]
     fn the_unmeasured_vectors_match_what_windows_maps_their_keys_to() {

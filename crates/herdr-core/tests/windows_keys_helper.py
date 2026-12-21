@@ -5,13 +5,18 @@
       classic records (no line, echo or processed input: Ctrl+C is a key);
       "vt": VT input mode, as Node's raw mode sets it. "kitty": asks for
       kitty keys first (CSI > 1 u); "report": reports status (OSC 7501).
-  push [alt]
+  push [alt] [back]
       Asks for kitty keys and stays, never taking them back; "alt": on the
-      alternate screen too.
+      alternate screen too; "back": then back on the primary screen. Prints
+      "pushed PID".
+  orphan
+      Prints "parent PID", starts "push" (which shares its console) and stays.
 """
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
+import subprocess
 import sys
 import time
 
@@ -56,7 +61,14 @@ def main():
         write("\x1b[>1u")
         if "alt" in sys.argv[2:]:
             write("\x1b[?1049h\x1b[>3u")
-        write("pushed\r\n")
+        if "back" in sys.argv[2:]:
+            write("\x1b[?1049l")
+        write(f"pushed {os.getpid()}\r\n")
+        while True:
+            time.sleep(3600)
+    if what == "orphan":
+        write(f"parent {os.getpid()}\r\n")
+        subprocess.Popen([sys.executable, "-u", __file__, "push"])
         while True:
             time.sleep(3600)
     log, kind, extra = sys.argv[2], sys.argv[3], sys.argv[4:]

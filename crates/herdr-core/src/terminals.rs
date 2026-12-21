@@ -154,6 +154,14 @@ impl Terminal {
         self.state == "live"
     }
 
+    /// Keys go as win32 key events, and kitty flags a program left are
+    /// cleared: a Windows host's terminal that asked for win32-input-mode.
+    /// Elsewhere the request only passes through to viewers (from ssh into
+    /// a Windows machine, or a log of one printed).
+    pub(crate) fn win32_keys(&self) -> bool {
+        cfg!(windows) && self.win32_input
+    }
+
     pub(crate) fn program_lost(&self) -> bool {
         self.is_live() && self.pid.is_none() && self.reason.as_deref().is_some_and(|r| r != "spawn_pending")
     }

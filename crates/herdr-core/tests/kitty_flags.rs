@@ -1,6 +1,8 @@
 #![cfg(unix)]
 //! Kitty key flags a program left: kept on Unix, where shells set them
-//! themselves (fish); only a Windows terminal clears them.
+//! themselves (fish); only a Windows host's terminal clears them. A
+//! win32-input-mode request (from ssh into Windows, or a log of it printed)
+//! changes no key and no repaint here either.
 
 mod common;
 
@@ -24,4 +26,23 @@ fn kitty_flags_a_program_left_stay_when_the_shell_is_back() {
     let mut fresh = Viewer::attach(&s, &t, 80, 24, json!({}));
     fresh.until("the first paint", |f| f.text().contains("ran-it"));
     assert_eq!(fresh.screen.kitty_flags(), 1);
+}
+
+/// The bytes in front of a Windows repaint (both screens' kitty flags).
+const KITTY_KEYS: &str = "\x1b[?1049h\x1b[=0;1u\x1b[?1049l\x1b[=0;1u";
+
+#[test]
+fn a_win32_input_request_changes_no_key_or_repaint_on_unix() {
+    let s = Session::new();
+    // Raw input: the key's first byte, in hex.
+    let t = run(&s, &["sh", "-c", r"stty raw -echo; printf '\033[?9001hready\r\n'; head -c 1 | od -An -tx1; sleep 30"]);
+    wait_until("the request", || text(&s, &t).contains("ready"));
+    // The request reaches viewers, as it always has; nothing goes before the paint.
+    for extra in [json!({}), json!({"marks": true})] {
+        let mut v = Viewer::attach(&s, &t, 80, 24, extra.clone());
+        v.until("the first paint", |v| String::from_utf8_lossy(&v.raw).contains("\x1b[?9001h"));
+        assert!(!String::from_utf8_lossy(&v.raw).contains(KITTY_KEYS), "{extra}");
+    }
+    s.json(&["keys", &t, "ctrl+c"]);
+    wait_until("the key", || text(&s, &t).lines().any(|l| l.trim() == "03"));
 }

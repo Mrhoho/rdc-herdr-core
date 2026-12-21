@@ -1,13 +1,13 @@
 //! Kitty key flags a program left behind on a Windows terminal. A program
 //! that asked for kitty keys and ended without taking them back (killed, or
 //! crashed) leaves them on the screen: the shell that gets the terminal back
-//! reads console key events, and would get Esc as `ESC [ 27 u`. On a terminal
-//! whose program asked for win32-input-mode (ConPTY's ask, so Windows only),
-//! once the program in front when the flags were set has ended and the
-//! terminal's own shell is back at its prompt, the core clears them on both
-//! screens, and so do its viewers: online for the screen they show, by a
-//! repaint for the other. Elsewhere shells set kitty keys themselves (fish):
-//! nothing is cleared there.
+//! reads console key events, and would get Esc as `ESC [ 27 u`. On a Windows
+//! host's terminal that asked for win32-input-mode (`Terminal::win32_keys`),
+//! once the program in front when the flags were set has ended, the
+//! terminal's own shell is back at its prompt and nothing else it started
+//! still runs, the core clears them on both screens, and so do its viewers:
+//! online for the screen they show, by a repaint for the other. Elsewhere
+//! shells set kitty keys themselves (fish): nothing is cleared there.
 
 use crate::foreground::Foreground;
 use crate::runtime::{Core, State};
@@ -19,6 +19,9 @@ pub struct Residue {
     pending: bool,
     /// That program: its pid and start time.
     setter: Option<(u32, u64)>,
+    /// At the latest sample, nothing but the terminal's shell (and console
+    /// hosts) ran: no program the setter started outlives it.
+    pub alone: bool,
 }
 
 impl Residue {
@@ -55,19 +58,14 @@ impl Residue {
     }
 }
 
-/// Before a Windows terminal's repaint: a viewer's kitty key flags on both
-/// screens set as the core's (the repaint sets only the active screen's).
-pub(crate) fn repaint_prefix(st: &State, id: u32) -> Vec<u8> {
-    let on_alt = st.screens.get(&id).is_some_and(|s| s.alt_screen());
-    let alternate = if on_alt { 0 } else { st.kitty_alt.get(&id).copied().unwrap_or(0) };
-    ghostty_vt::Terminal::kitty_keys_prefix(alternate)
-}
-
 impl Core {
     /// After terminal `id`'s foreground sample: clears what its program left.
     pub(crate) fn kitty_sample(&self, st: &mut State, id: u32, front: Option<&Foreground>) {
+        if !cfg!(windows) {
+            return;
+        }
         let Some(t) = st.reg.terminals.get(&id) else { return };
-        if !t.win32_input {
+        if !t.win32_keys() {
             st.kitty.remove(&id);
             return;
         }
@@ -80,12 +78,13 @@ impl Core {
         let ended = |(pid, start)| crate::platform::process_started(pid) != Some(start);
         // Not between sequences, or a read scrolls the screen: the next sample.
         let ready = st.screens.get(&id).is_some_and(|s| s.at_ground()) && !st.stitching.contains(&id);
-        if !residue.sample(front, at_root, ended) || !ready {
+        // Something the setter started may have set them, and still runs
+        // (its parent killed): not while anything but the shell is left.
+        if !residue.sample(front, at_root, ended) || !ready || !residue.alone {
             return;
         }
+        let Some((shown, other)) = st.screens.get_mut(&id).and_then(|s| s.clear_kitty_flags()) else { return };
         st.kitty.remove(&id);
-        let (shown, other) = st.screens.get_mut(&id).expect("ready").clear_kitty_flags();
-        st.kitty_alt.insert(id, 0);
         // Marked viewers repaint through their queue; unmarked ones get the
         // first paint as data (as when they fall behind). One waiting for a
         // resize repaint gets nothing now: that repaint carries this.

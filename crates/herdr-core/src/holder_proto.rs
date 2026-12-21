@@ -104,6 +104,10 @@ pub struct HeldTerminal {
 pub struct Foreground {
     /// -1 when there is none or the terminal is gone.
     pub pgid: i32,
+    /// Windows: nothing but the terminal's first process (and console hosts)
+    /// runs in its job. False when not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 #[derive(Serialize, Deserialize)]

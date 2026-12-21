@@ -375,14 +375,16 @@ fn clearing_kitty_flags_clears_both_screens_and_changes_nothing_else() {
         let (mut with, without) = with_and_without_kitty(steps);
         assert!(with.kitty_flags() != 0 && with.other_kitty_flags() != 0);
         assert!(with.at_ground());
-        assert_eq!(with.clear_kitty_flags(), (true, true));
+        assert_eq!(with.clear_kitty_flags(), Some((true, true)));
         assert_eq!((with.kitty_flags(), with.other_kitty_flags(), with.alt_screen()), (0, 0, alt));
         assert_eq!(with.paint(100), without.paint(100), "contents, cursor and modes as they were");
-        assert_eq!(with.clear_kitty_flags(), (false, false), "nothing left");
+        assert_eq!(with.clear_kitty_flags(), Some((false, false)), "nothing left");
     }
     let mut screen = Terminal::new(40, 10, 0);
-    screen.write(b"\x1b[31");
+    screen.write(b"\x1b[>1u\x1b[31");
     assert!(!screen.at_ground());
+    assert_eq!(screen.clear_kitty_flags(), None, "not between sequences");
+    assert_eq!(screen.kitty_flags(), 1);
 }
 
 #[test]
@@ -419,21 +421,27 @@ fn a_repaint_from_the_primary_screen_carries_the_alternate_screens_kitty_flags()
     let mut core = Terminal::new(40, 10, 1 << 20);
     core.write(b"PS> \x1b[?1049hfull\x1b[>9u\x1b[?1049l\x1b[>1u");
     assert_eq!((core.kitty_flags(), core.other_kitty_flags()), (1, 9));
-    let before = core.paint(100);
-    assert_eq!(core.other_kitty_flags_in_place(), Some(9));
-    assert_eq!(core.paint(100), before, "reading in place changes nothing");
+    // Read from copies: a link and a sequence in progress stay as they were.
+    core.write(b"\x1b]8;;https://example.com/\x1b\\link\x1b[3");
+    let (before, continuation) = (core.paint(100), core.continuation());
+    assert_eq!(core.repaint_kitty_keys(), Terminal::kitty_keys_prefix(9));
+    let budget = budget::Budget::new(32 << 20);
+    let snapshot = core.snapshot_budget(&budget).unwrap();
+    assert_eq!(Terminal::kitty_keys_of_snapshot(snapshot.as_slice(), &budget), Some(Terminal::kitty_keys_prefix(9)));
+    assert_eq!((core.paint(100), core.continuation()), (before, continuation), "the terminal unchanged");
+    core.write(b"1m");
     // A viewer with other flags on both screens ends with the core's.
     let mut viewer = Terminal::new(40, 10, 1 << 20);
     viewer.write(b"\x1b[>5u\x1b[?1049h\x1b[>7u");
-    viewer.write(&Terminal::kitty_keys_prefix(9));
+    viewer.write(&core.repaint_kitty_keys());
     viewer.write(&core.paint(0));
     assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (false, 1, 9));
     // From the alternate screen, the repaint itself carries both.
-    core.write(b"\x1b[?1049h");
-    assert_eq!(core.other_kitty_flags_in_place(), Some(1));
-    viewer.write(&Terminal::kitty_keys_prefix(0));
+    core.write(b"\x1b]8;;\x1b\\\x1b[?1049h");
+    assert_eq!(core.repaint_kitty_keys(), Terminal::kitty_keys_prefix(0));
+    let snapshot = core.snapshot_budget(&budget).unwrap();
+    assert_eq!(Terminal::kitty_keys_of_snapshot(snapshot.as_slice(), &budget), Some(Terminal::kitty_keys_prefix(0)));
+    viewer.write(&core.repaint_kitty_keys());
     viewer.write(&core.paint(0));
     assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 9, 1));
-    core.write(b"\x1b[31");
-    assert_eq!(core.other_kitty_flags_in_place(), None, "not at ground");
 }

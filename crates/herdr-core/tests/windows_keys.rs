@@ -120,11 +120,17 @@ fn keys_reach_a_program_in_vt_input_mode() {
     downs(&log, 1);
     s.json(&["keys", &t, "alt+backspace"]);
     downs(&log, 3);
+    // A program that did not ask for kitty keys gets them as key events,
+    // which ConPTY turns into VT input: Ctrl+Enter as `\n`, Shift+Enter as
+    // `\r` (as Enter). VT bytes (`CSI 27;5;13~`, `CSI 27;2;13~`) would have
+    // reached it as they are; key events are what programs reading console
+    // records need, and the core sends one form for both.
     s.json(&["keys", &t, "ctrl+enter", "enter"]);
     downs(&log, 5);
-    // VT input has no Shift+Enter: ConPTY turns it into Enter.
     s.json(&["keys", &t, "shift+enter"]);
-    assert_eq!(chars(&downs(&log, 6)), "\x1b\x1b\x7f\n\r\r");
+    downs(&log, 6);
+    s.json(&["keys", &t, "ctrl+c"]);
+    assert_eq!(chars(&downs(&log, 7)), "\x1b\x1b\x7f\n\r\r\x03");
 }
 
 #[test]
@@ -223,34 +229,63 @@ fn shells_ask_for_win32_input_and_set_no_kitty_flags() {
     }
 }
 
+/// A viewer's kitty flags: (the screen it shows, the other).
+fn flags(v: &Viewer) -> (u8, u8) {
+    (v.screen.kitty_flags(), v.screen.other_kitty_flags())
+}
+
+/// The pid the helper printed after `label` ("pushed", "parent").
+fn printed(s: &Session, t: &str, label: &str) -> i64 {
+    let screen = text(s, t);
+    let at = screen.find(&format!("{label} ")).unwrap_or_else(|| panic!("{label}: {screen}")) + label.len() + 1;
+    screen[at..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
+fn kill(pid: i64) {
+    let out = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A viewer attached now, its first paint read.
+fn fresh(s: &Session, t: &str, extra: Value) -> Viewer {
+    let mut v = Viewer::attach(s, t, 100, 30, extra);
+    v.until("the first paint", |v| v.text().contains("pushed"));
+    v.drain(Duration::from_millis(300));
+    v
+}
+
 /// A program that asked for kitty keys was killed: once pwsh is back in
-/// front, both screens' flags are cleared, in the core and in a viewer
-/// (which stays on the screen it shows), and keys reach pwsh as keys.
+/// front, both screens' flags are cleared, in the core and in viewers with
+/// and without marks (which stay on the screen they show), and keys reach
+/// pwsh as keys.
 #[test]
 fn kitty_flags_a_killed_program_left_are_cleared_when_pwsh_is_back() {
     let s = session();
     let (t, mut v) = shell(&s, &pwsh());
+    let mut m = Viewer::attach(&s, &t, 100, 30, json!({"marks": true}));
     let shell_pid = program_pid(&s, &t);
     s.json(&["send", &t, &format!("& '{}' -u '{}' push alt", tool("python"), helper())]);
-    v.until("flags on both screens", |v| v.screen.kitty_flags() == 3 && v.screen.other_kitty_flags() == 1);
+    for viewer in [&mut v, &mut m] {
+        viewer.until("flags on both screens", |v| flags(v) == (3, 1) && v.text().contains("pushed"));
+    }
     wait_until("the program in front", || front_pid(&s, &t) != shell_pid);
-    let pushed = front_pid(&s, &t);
     // While it runs, they stay.
     v.drain(Duration::from_millis(800));
-    assert_eq!((v.screen.kitty_flags(), v.screen.other_kitty_flags()), (3, 1));
-    let out = std::process::Command::new("taskkill").args(["/F", "/PID", &pushed.to_string()]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(flags(&v), (3, 1));
+    kill(printed(&s, &t, "pushed"));
     wait_until("pwsh back in front", || front_pid(&s, &t) == shell_pid);
-    v.until("flags cleared", |v| v.screen.kitty_flags() == 0 && v.screen.other_kitty_flags() == 0);
-    assert!(v.screen.alt_screen(), "the viewer stays on the alternate screen the program left it on");
-    // A new viewer sees the core's screens: no flags, and the screen the
-    // first one shows (clearing switched nobody's).
-    let mut fresh = Viewer::attach(&s, &t, 100, 30, json!({}));
-    fresh.until("the first paint", |f| f.received > 0);
-    fresh.drain(Duration::from_millis(300));
-    v.drain(Duration::from_millis(300));
-    assert_eq!((fresh.screen.kitty_flags(), fresh.screen.other_kitty_flags()), (0, 0));
-    assert_eq!(fresh.screen.alt_screen(), v.screen.alt_screen());
+    for viewer in [&mut v, &mut m] {
+        viewer.until("flags cleared", |v| flags(v) == (0, 0));
+        assert!(viewer.screen.alt_screen(), "a viewer stays on the alternate screen the program left it on");
+    }
+    // New viewers see the core's screens: no flags, and the screen the
+    // others show (clearing switched nobody's).
+    for extra in [json!({}), json!({"marks": true})] {
+        let new = fresh(&s, &t, extra.clone());
+        assert_eq!((flags(&new), new.screen.alt_screen()), ((0, 0), true), "{extra}");
+    }
+    m.drain(Duration::from_millis(300));
+    assert_eq!((flags(&m), m.screen.alt_screen()), ((0, 0), true));
     // Esc and Ctrl+C reach pwsh as keys again, not as text.
     s.json(&["keys", &t, "esc"]);
     // Only the output reads "after-clear" (not the line, nor a prediction).
@@ -261,4 +296,53 @@ fn kitty_flags_a_killed_program_left_are_cleared_when_pwsh_is_back() {
     });
     let screen = text(&s, &t);
     assert!(!screen.contains("27u") && !screen.contains("99;5u"), "{screen}");
+}
+
+/// The program went back to the primary screen, its flags left on the
+/// alternate one too: repaints carry those, and the clear reaches them.
+#[test]
+fn kitty_flags_left_on_the_alternate_screen_are_cleared_from_the_primary() {
+    let s = session();
+    let (t, mut v) = shell(&s, &pwsh());
+    let mut m = Viewer::attach(&s, &t, 100, 30, json!({"marks": true}));
+    let shell_pid = program_pid(&s, &t);
+    s.json(&["send", &t, &format!("& '{}' -u '{}' push alt back", tool("python"), helper())]);
+    for viewer in [&mut v, &mut m] {
+        viewer.until("flags on both screens", |v| flags(v) == (1, 3) && v.text().contains("pushed"));
+    }
+    wait_until("the program in front", || front_pid(&s, &t) != shell_pid);
+    for extra in [json!({}), json!({"marks": true})] {
+        let new = fresh(&s, &t, extra.clone());
+        assert_eq!((flags(&new), new.screen.alt_screen()), ((1, 3), false), "{extra}");
+    }
+    kill(printed(&s, &t, "pushed"));
+    wait_until("pwsh back in front", || front_pid(&s, &t) == shell_pid);
+    for viewer in [&mut v, &mut m] {
+        viewer.until("flags cleared", |v| flags(v) == (0, 0));
+        assert!(!viewer.screen.alt_screen());
+    }
+    for extra in [json!({}), json!({"marks": true})] {
+        let new = fresh(&s, &t, extra.clone());
+        assert_eq!((flags(&new), new.screen.alt_screen()), ((0, 0), false), "{extra}");
+    }
+}
+
+/// The program in front started another that set the flags, and was killed
+/// alone: while that one runs (sharing the console), the flags stay.
+#[test]
+fn kitty_flags_stay_while_a_program_their_setter_started_still_runs() {
+    let s = session();
+    let (t, mut v) = shell(&s, &pwsh());
+    let shell_pid = program_pid(&s, &t);
+    s.json(&["send", &t, &format!("& '{}' -u '{}' orphan", tool("python"), helper())]);
+    v.until("the flags", |v| v.screen.kitty_flags() == 1 && v.text().contains("pushed"));
+    wait_until("the program in front", || front_pid(&s, &t) != shell_pid);
+    let (parent, child) = (printed(&s, &t, "parent"), printed(&s, &t, "pushed"));
+    v.drain(Duration::from_millis(500));
+    kill(parent);
+    wait_until("pwsh back in front", || front_pid(&s, &t) == shell_pid);
+    v.drain(Duration::from_millis(1500));
+    assert_eq!(v.screen.kitty_flags(), 1, "its child still runs");
+    kill(child);
+    v.until("flags cleared", |v| v.screen.kitty_flags() == 0);
 }

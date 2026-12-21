@@ -197,26 +197,19 @@ impl Core {
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
         // Only viewers that may type answer the program's queries.
         let typist = self.typist(st, id);
-        let State { screens, relays, viewers, holders, output_watch, gates, reg, kitty_alt, .. } = st;
+        let State { screens, relays, viewers, holders, output_watch, gates, reg, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
         let recovering = viewers.get(&id).into_iter().flatten().any(|v| v.recovering);
-        let was_alt = screen.alt_screen();
-        let (out, recovered) =
-            if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
+        let (out, recovered) = if recovering {
+            let kitty_keys = reg.terminals.get(&id).is_some_and(|t| t.win32_keys());
+            relay.feed_to_ground(screen, bytes, kitty_keys)
+        } else {
+            (relay.feed(screen, bytes), None)
+        };
         let win32_input = relay.win32_input.take();
         let kitty_set = std::mem::take(&mut relay.kitty_set);
-        let kitty_changed = std::mem::take(&mut relay.kitty_popped) || kitty_set;
-        // Windows: the alternate screen's flags as they stand, for repaints
-        // from the primary one, once they may have changed.
-        let w32 = win32_input.unwrap_or_else(|| reg.terminals.get(&id).is_some_and(|t| t.win32_input));
-        if w32 && !screen.alt_screen() && (kitty_changed || was_alt || !kitty_alt.contains_key(&id)) {
-            match screen.other_kitty_flags_in_place() {
-                Some(flags) => kitty_alt.insert(id, flags),
-                None => kitty_alt.remove(&id),
-            };
-        }
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -247,7 +240,7 @@ impl Core {
             t.win32_input = on;
             self.save(st);
         }
-        if kitty_set && st.reg.terminals.get(&id).is_some_and(|t| t.win32_input) {
+        if kitty_set && st.reg.terminals.get(&id).is_some_and(|t| t.win32_keys()) {
             st.kitty.entry(id).or_default().set();
         }
         let recovered = recovered.map(|(at, paint)| {
@@ -702,7 +695,10 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
     let screen = &st.screens[&id];
-    let mut paint = paint_state(st, id, screen.paint(history));
+    // Both screens' kitty flags as the core's (the repaint sets only the active one's).
+    let mut bytes = if st.reg.terminals[&id].win32_keys() { screen.repaint_kitty_keys() } else { Vec::new() };
+    bytes.extend(screen.paint(history));
+    let mut paint = paint_state(st, id, bytes);
     if let Some(continuation) = screen.continuation() {
         paint.extend(continuation);
     }
@@ -712,11 +708,8 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
     // A backlog may have ended in any parser state, not at an escape boundary.
     let mut paint = vec![0x18];
-    let t = &st.reg.terminals[&id];
-    if t.win32_input {
-        paint.extend(crate::kitty::repaint_prefix(st, id));
-    }
     paint.extend(screen);
+    let t = &st.reg.terminals[&id];
     paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });
     let root = t.status.iter().map(|s| ("", s));
     for (rid, status) in root.chain(t.records.iter().map(|(k, s)| (k.as_str(), s))) {

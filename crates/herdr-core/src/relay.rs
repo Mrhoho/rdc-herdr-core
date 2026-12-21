@@ -36,11 +36,9 @@ pub struct Relay {
     /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
     /// for key events), until taken. The screen doesn't keep it.
     pub win32_input: Option<bool>,
-    /// The program set kitty key flags (`CSI > … u`, `CSI = … u`) or reset
-    /// the terminal, until taken.
+    /// Windows: the program set kitty key flags (`CSI > … u`, `CSI = … u`)
+    /// or reset the terminal, until taken (`kitty::Residue`).
     pub kitty_set: bool,
-    /// The program popped kitty key flags (`CSI < … u`), until taken.
-    pub kitty_popped: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
     /// Where, in the screen's pending replies, those after that image begin.
@@ -146,12 +144,11 @@ impl Relay {
             self.held.push(b);
             if let Seq::Done { maybe_query } = self.judge() {
                 let seq = std::mem::take(&mut self.held);
-                if (seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u") || seq == b"\x1bc"
+                if cfg!(windows)
+                    && ((seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u")
+                        || seq == b"\x1bc")
                 {
                     self.kitty_set = true;
-                }
-                if seq.starts_with(b"\x1b[<") && seq.ends_with(b"u") {
-                    self.kitty_popped = true;
                 }
                 if maybe_query {
                     let before = screen.pending_responses();
@@ -203,8 +200,14 @@ impl Relay {
     }
 
     /// A viewer missed a sequence too large to replay. Consume just its tail,
-    /// capturing a repaint at ground even if this read also starts another image.
-    pub fn feed_to_ground(&mut self, screen: &mut Screen, input: &[u8]) -> (Vec<u8>, Option<(usize, Vec<u8>)>) {
+    /// capturing a repaint at ground even if this read also starts another
+    /// image; `kitty_keys`: both screens' kitty flags first, as they are there.
+    pub fn feed_to_ground(
+        &mut self,
+        screen: &mut Screen,
+        input: &[u8],
+        kitty_keys: bool,
+    ) -> (Vec<u8>, Option<(usize, Vec<u8>)>) {
         let mut bytes = std::mem::take(&mut self.held);
         bytes.extend_from_slice(input);
         let Some(n) = screen.write_until_ground(&bytes) else {
@@ -213,7 +216,8 @@ impl Relay {
         if let Some(keep) = self.apc.take() {
             screen.drop_responses_after(keep);
         }
-        let paint = screen.paint(0);
+        let mut paint = if kitty_keys { screen.repaint_kitty_keys() } else { Vec::new() };
+        paint.extend(screen.paint(0));
         let mut out = bytes[..n].to_vec();
         out.extend(self.feed(screen, &bytes[n..]));
         (out, Some((n, paint)))
@@ -370,8 +374,7 @@ mod tests {
                 let mut relay = Relay::default();
                 let out =
                     if split { feed_bytewise(&mut relay, &mut screen, input) } else { relay.feed(&mut screen, input) };
-                assert_eq!(relay.kitty_set, set, "{input:?}");
-                assert_eq!(relay.kitty_popped, input.starts_with(b"\x1b[<"), "{input:?}");
+                assert_eq!(relay.kitty_set, set && cfg!(windows), "{input:?}");
                 if set {
                     assert_eq!(out, input);
                 }
@@ -469,7 +472,7 @@ mod tests {
                 let passed = relay.feed(&mut screen, &prefix);
                 assert!(screen.continuation().is_none());
                 let tail = if split_st { b"\\\x1b_Gm=1;AAAA".as_slice() } else { b"AA\x1b\\\x1b_Gm=1;AAAA" };
-                let (out, recovered) = relay.feed_to_ground(&mut screen, tail);
+                let (out, recovered) = relay.feed_to_ground(&mut screen, tail, false);
                 let (at, paint) = recovered.expect("ground inside the read, not at its end");
                 assert_eq!([passed, out.clone()].concat(), [prefix, tail.to_vec()].concat());
                 let mut viewer = Screen::new(80, 24, 1 << 20);

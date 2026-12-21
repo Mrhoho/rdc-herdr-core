@@ -23,6 +23,25 @@ pub(super) fn in_front(job: HANDLE, root: u32) -> u32 {
     newest_child(root, &unsafe { job_processes(job) }).unwrap_or(root)
 }
 
+/// Nothing but `root` and console hosts runs in the job: no program it
+/// started, nor any they started, is left. Not when in doubt (a process that
+/// could not be read, or more than the list holds).
+pub(super) fn alone(job: HANDLE, root: u32) -> bool {
+    let (ids, complete) = unsafe { job_ids(job) };
+    complete && only_root(root, &ids, |pid| unsafe { about(pid) }.map(|p| p.name))
+}
+
+/// `ids` holds `root`, and every other is a console host (`name`: None
+/// when it could not be read).
+fn only_root(root: u32, ids: &[u32], name: impl Fn(u32) -> Option<String>) -> bool {
+    ids.contains(&root) && ids.iter().all(|&pid| pid == root || name(pid).is_some_and(|n| host(&n)))
+}
+
+/// Started by Windows for console programs; never what a person is using.
+fn host(name: &str) -> bool {
+    ["conhost.exe", "OpenConsole.exe"].iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
 /// A process's creation time (100 ns since 1601) while it runs: its pid with
 /// this names one process.
 pub fn process_started(pid: u32) -> Option<u64> {
@@ -44,8 +63,7 @@ pub fn process_started(pid: u32) -> Option<u64> {
     }
 }
 
-/// A known shell root's newest child, console hosts aside (Windows starts
-/// them for console programs; they are never what a person is using).
+/// A known shell root's newest child, console hosts aside.
 fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {
     let shell = |name: &str| {
         let name = name.to_ascii_lowercase();
@@ -71,7 +89,6 @@ fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {
     if !procs.iter().any(|p| p.pid == root && shell(&p.name)) {
         return None;
     }
-    let host = |name: &str| ["conhost.exe", "OpenConsole.exe"].iter().any(|h| name.eq_ignore_ascii_case(h));
     procs
         .iter()
         .filter(|p| p.parent == root && p.pid != root && !host(&p.name))
@@ -82,6 +99,13 @@ fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {
 /// The job's live processes: a few per terminal, so read one by one (a
 /// whole-system snapshot would cost more, twice a second per terminal).
 unsafe fn job_processes(job: HANDLE) -> Vec<Proc> {
+    // More than fit: the first ones are enough.
+    unsafe { job_ids(job).0.into_iter().filter_map(|pid| about(pid)).collect() }
+}
+
+/// The ids of the job's live processes, as many as fit, and whether that
+/// is all of them.
+unsafe fn job_ids(job: HANDLE) -> (Vec<u32>, bool) {
     #[repr(C)]
     struct Ids {
         assigned: u32,
@@ -90,16 +114,16 @@ unsafe fn job_processes(job: HANDLE) -> Vec<Proc> {
     }
     unsafe {
         let mut list: Ids = zeroed();
-        // More than fit fails with the list filled as far as it goes: enough.
-        QueryInformationJobObject(
+        // More than fit fails, with the list filled as far as it goes.
+        let complete = QueryInformationJobObject(
             job,
             JobObjectBasicProcessIdList,
             (&raw mut list).cast(),
             size_of::<Ids>() as u32,
             null_mut(),
-        );
+        ) != 0;
         let n = (list.listed as usize).min(list.ids.len());
-        list.ids[..n].iter().filter_map(|&pid| about(pid as u32)).collect()
+        (list.ids[..n].iter().map(|&pid| pid as u32).collect(), complete)
     }
 }
 
@@ -152,6 +176,23 @@ mod tests {
             p(14, 12, 5, "node.exe"), // the agent's own helper
         ];
         assert_eq!(newest_child(10, &procs), Some(12));
+    }
+
+    #[test]
+    fn only_console_hosts_may_be_left_with_the_shell() {
+        let name = |pid: u32| match pid {
+            10 => Some("pwsh.exe".to_string()),
+            11 => Some("conhost.exe".into()),
+            12 => Some("OpenConsole.exe".into()),
+            13 => Some("node.exe".into()),
+            _ => None,
+        };
+        assert!(only_root(10, &[10], name));
+        assert!(only_root(10, &[11, 10, 12], name));
+        assert!(!only_root(10, &[10, 13], name), "a program outlived its parent");
+        assert!(!only_root(10, &[10, 14], name), "one that could not be read");
+        assert!(!only_root(10, &[11], name), "not the job asked about");
+        assert!(!only_root(10, &[], name));
     }
 
     #[test]

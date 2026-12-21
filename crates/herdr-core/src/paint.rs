@@ -55,8 +55,9 @@ pub struct Metrics {
 }
 
 pub struct Source {
-    /// Windows terminals: both screens' kitty key flags set first (`kitty::repaint_prefix`).
-    kitty_keys: Option<Vec<u8>>,
+    /// `Terminal::win32_keys`: both screens' kitty key flags set first (the
+    /// paint sets only the active one's); whether it is on the alternate.
+    kitty_keys: Option<bool>,
     snapshot: Bytes,
     tail: Bytes,
     pub size: (u16, u16),
@@ -85,7 +86,7 @@ impl Source {
             tail.write_all(status.encode(rid).as_bytes())?;
         }
         Ok(Self {
-            kitty_keys: terminal.win32_input.then(|| crate::kitty::repaint_prefix(st, id)),
+            kitty_keys: terminal.win32_keys().then(|| screen.alt_screen()),
             snapshot,
             tail,
             size: screen.size(),
@@ -193,11 +194,22 @@ impl Job {
                     // Do not decode or format before the first actual CREDIT grant.
                     let result = (|| {
                         sink.permit()?;
+                        let prefix = match source.kitty_keys {
+                            None => None,
+                            Some(true) => Some(ghostty_vt::Terminal::kitty_keys_prefix(0)),
+                            Some(false) => Some(
+                                ghostty_vt::Terminal::kitty_keys_of_snapshot(
+                                    source.snapshot.as_slice(),
+                                    &source.budget,
+                                )
+                                .ok_or_else(|| io::Error::other("paint_limit"))?,
+                            ),
+                        };
                         let mut frozen =
                             ghostty_vt::Terminal::restore_budget(source.snapshot.as_slice(), &source.budget)
                                 .ok_or_else(|| io::Error::other("paint_limit"))?;
-                        if let Some(prefix) = &source.kitty_keys {
-                            sink.write_all(prefix)?;
+                        if let Some(prefix) = prefix {
+                            sink.write_all(&prefix)?;
                         }
                         if source.continuation {
                             frozen.paint_with_colors_to(source.history, &mut sink)?;

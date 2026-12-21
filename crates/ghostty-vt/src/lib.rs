@@ -658,23 +658,21 @@ impl Terminal {
     /// The kitty keyboard flags of the screen that is not active (each
     /// screen keeps its own), read from a copy.
     pub fn other_kitty_flags(&self) -> u8 {
-        let Some(mut copy) = self.snapshot().and_then(|s| Self::restore(&s, usize::MAX)) else { return 0 };
-        copy.write(if self.alt_screen() { b"\x18\x1b[?47l" } else { b"\x18\x1b[?47h" });
-        copy.kitty_flags()
+        let Some(copy) = self.snapshot().and_then(|s| Self::restore(&s, usize::MAX)) else { return 0 };
+        if self.alt_screen() {
+            let mut copy = copy;
+            copy.write(b"\x18\x1b[?47l");
+            copy.kitty_flags()
+        } else {
+            copy.alternate_kitty_flags()
+        }
     }
 
-    /// The kitty keyboard flags of the screen that is not active, read in
-    /// place: switched to and back with mode 47, which neither erases nor
-    /// saves. None when not at ground.
-    pub fn other_kitty_flags_in_place(&mut self) -> Option<u8> {
-        if !self.at_ground() {
-            return None;
-        }
-        let alt = self.alt_screen();
-        self.write(if alt { b"\x1b[?47l" } else { b"\x1b[?47h" });
-        let flags = self.kitty_flags();
-        self.write(if alt { b"\x1b[?47h" } else { b"\x1b[?47l" });
-        Some(flags)
+    /// The alternate screen's flags, on a copy about to be dropped: switching
+    /// screens ends the cursor's link and cancels a sequence in progress.
+    fn alternate_kitty_flags(mut self) -> u8 {
+        self.write(b"\x18\x1b[?47h");
+        self.kitty_flags()
     }
 
     /// Before a repaint: sets a viewer's kitty keyboard flags on both
@@ -687,24 +685,34 @@ impl Terminal {
         format!("\x1b[?1049h\x1b[={alternate};1u\x1b[?1049l\x1b[=0;1u").into_bytes()
     }
 
-    /// Clears the kitty keyboard flags of both screens and stays on the
-    /// active one, its cursor and both screens' contents as they were; at
-    /// ground only. Which had any: (active, other).
-    pub fn clear_kitty_flags(&mut self) -> (bool, bool) {
-        let (active, other) = (self.kitty_flags() != 0, self.other_kitty_flags() != 0);
+    /// `kitty_keys_prefix` for a repaint of this terminal, the alternate
+    /// screen's flags read from a copy.
+    pub fn repaint_kitty_keys(&self) -> Vec<u8> {
+        Self::kitty_keys_prefix(if self.alt_screen() { 0 } else { self.other_kitty_flags() })
+    }
+
+    /// Clears the kitty keyboard flags of both screens in place and stays on
+    /// the active one, its cursor and both screens' contents as they were.
+    /// Which had any: (active, other); None when not at ground (switching
+    /// screens there would break the sequence in progress).
+    pub fn clear_kitty_flags(&mut self) -> Option<(bool, bool)> {
+        if !self.at_ground() {
+            return None;
+        }
+        let active = self.kitty_flags() != 0;
         if active {
             self.write(b"\x1b[=0;1u");
         }
+        // Mode 47 switches screens without erasing or saving: it only
+        // carries the cursor across, and back.
+        let alt = self.alt_screen();
+        self.write(if alt { b"\x1b[?47l" } else { b"\x1b[?47h" });
+        let other = self.kitty_flags() != 0;
         if other {
-            // Mode 47 switches screens without erasing or saving: it only
-            // carries the cursor across, and back.
-            self.write(if self.alt_screen() {
-                b"\x1b[?47l\x1b[=0;1u\x1b[?47h"
-            } else {
-                b"\x1b[?47h\x1b[=0;1u\x1b[?47l"
-            });
+            self.write(b"\x1b[=0;1u");
         }
-        (active, other)
+        self.write(if alt { b"\x1b[?47h" } else { b"\x1b[?47l" });
+        Some((active, other))
     }
 
     /// A DEC private mode (e.g. 1004 focus reporting).
