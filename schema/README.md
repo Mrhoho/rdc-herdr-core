@@ -64,8 +64,9 @@ most 16 MiB.
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
 A client that is done sending half-closes its socket. The core then reads no
-more requests. Its viewers and subscriptions end with the input, and an attach
-or subscribe that runs after it is answered `connection_closed`; execs and
+more requests. Its viewers and event subscriptions end with the input, and an
+attach or subscribe that runs after it is answered `connection_closed` (a
+notification subscription it already had ends with the connection); execs and
 uploads end too. It answers the other calls it already read, sends the replies
 it queued and closes: within 5 s at most. A connection that errs, can no longer
 be written to (also while it finishes) or is ended by the core closes at once.

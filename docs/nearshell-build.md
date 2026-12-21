@@ -92,7 +92,7 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 
 ## 远端构建（Windows）
 
-状态：实现中（2026-12-21），由 `nearshell.yml` 的 `windows-build` 与 `windows-test` 验证。
+状态：实现中（2026-12-22），由 `nearshell.yml` 的 `windows-build` 与 `windows-test` 验证。
 
 同一远端构建（`nearshell`，不开 `managed`）在 Windows 上：`nhc.exe` 在 Linux（或 macOS）上以 MinGW（UCRT）交叉编译，随包带 ConPTY；生命周期、程序环境与安装同 Linux，下面只列不同之处。
 
@@ -124,16 +124,45 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 - core 与 holder 建管道时首个实例被拒，按同样的规则读占用者的属主再报码。
 - `server stop`、`server restart` 与安装问“有没有运行中的 core”时，管道在但被拒同样报上面的码，不当成没有 core：有提升的 core 在跑时安装不换文件、不报成功。
 
-- UAC 拆分出的提升令牌（`TokenElevationTypeFull`）不隐式启动 core，返回 `core_unavailable`；`server start` 等显式启动不受影响，`Default` 与 `Limited` 照常。
+### 谁可以起 core
+
+防的是**意外**起出提升的、或脱离桌面登录的 core（之后服务的普通完整性节点连不上它，或它在会话 0 里不随注销结束、它起的窗口程序看不见），不是对抗同一用户的管理员。
+
+- 规则（产品构建；`nearshell-test` 见下）：进程**主令牌**同时满足三条才起 core——含 `INTERACTIVE`（S-1-5-4，且不是仅拒绝）；所在会话不是 0（`TokenSessionId`）；提升类型不是 `TokenElevationTypeFull`。隐式与显式（`server start`/`restart`）一律，没有旗标；读不到令牌按不允许。判定读主令牌：线程模拟不改变起出来的 core 是谁（属主核对仍按线程令牌，见上）。
+- 于是：桌面上的普通窗口与 Nearshell 的服务（登录任务，`Limited`）、关了 UAC 或内置 Administrator 在桌面上（`Default`，节点同为 High）起；ssh（NETWORK、会话 0）、服务、WinRM、批处理与 S4U 任务（无 `INTERACTIVE`）、从会话 0 用凭据新建的交互登录（`runas`/`Start-Process -Credential`，会话 0）、管理员窗口（`Full`）不起。判定表在 `platform/windows_vectors.json` 的 `start`，宿主服务读同一张表。
+- 三处判定：
+  1. `serve` 自身（权威）：`core_preflight` 之后、建状态目录、拿 `core.lock`、建管道之前。被拒时向 stderr 写固定码（`--json` 时是一行 JSON 错误）并以非零码退出；客户端与 holder 起的 `serve` 的 stderr 进 `core.log`。直接敲 `nhc serve`、holder 重启、其他启动器都过这一处。
+  2. 客户端起 core 之前（`spawn_core`：隐式、`server start`、`server restart` 之后）：立即返回 `core_unavailable`，不等起 core 的超时。
+  3. holder 重启 core 之前：被拒（`core_unavailable`）时在 `holder.log` 记一行并不再重试，终端留在 holder 里，等允许的上下文里起的 core 接管。
+- 可以交出、不能起：被拒的上下文可以连已有的 core，可以让它以交接方式退出，自己不起新的：
+  - `server start`：已有 core 时只连上并报状态，不判定；没有 core 时被拒。
+  - `server restart`：发 `server.restart`（core 退出、holder 保留终端），然后只轮询“有没有 core 在答”，最多 75 s（holder 在 grace 3 s 后用它自己的令牌重启 core，连续重启退避翻倍、封顶 60 s）：回来就报它的状态；core 原先没有活着的终端（holder 随之退出）就报 `{"stopped": true, "starts_on_next_connection": true}`；等不到报 `unavailable`。stderr 是终端时每 5 s 打印一行进度。
+  - `server restart --fresh`：先拒绝、不动作（不论有没有 core）：它会把调用者的环境写给下一个 core。
+  - 安装（`install`）见下面“ConPTY 与安装”。
+  - `server stop` 照常（停不是起；holder 结束全部终端里的程序后退出）。
+- 拒绝码：`core_unavailable`，提示在桌面上的普通窗口运行或等这台机器的 Nearshell 服务起 core。上游“经 ssh、提升且该用户有桌面会话时不隐式起”的检查与提示在 nearshell 构建里不再出现（新规则涵盖它）。
+- `nearshell-test`：测试在 cargo 的 job 里跑（关闭即杀），所以测试构建不读令牌与 job，而从 `NEARSHELL_TEST_START_CONTEXT` 读（`<interactive 0|1>:<会话号>:<default|full|limited>[:<job 限制位十六进制>]`，或 `@<文件>`，文件内容同前；不设时按桌面普通窗口），判定逻辑与产品相同。
+
+### core 不能活在关闭即杀的 job 里（`core_job_bound`）
+
+- `serve` 在同一处（令牌判定之后）读自己**直属** job（`IsProcessInJob` + `QueryInformationJobObject(NULL, …)`）的限制位：带 `KILL_ON_JOB_CLOSE` 就以 `core_job_bound` 拒绝（`core.log` 里有这一行），不论它怎么进去的。holder 等其他派生不查。
+- 客户端起 core 之前预检自己的直属 job：关闭即杀、且既不许脱离（`BREAKAWAY_OK`）也不静默脱离（`SILENT_BREAKAWAY_OK`）时，起出的 core 必然留在里面，直接返回 `core_job_bound`。允许脱离时 core 带 `CREATE_BREAKAWAY_FROM_JOB` 离开它、落到外一层，由 `serve` 自查兜底：外一层若关闭即杀，客户端只能等到起 core 的超时（15 s）后报 `unavailable`，原因在 `core.log`。判定表在 `windows_vectors.json` 的 `jobs`。
+- 已知盲区：只读得到直属 job；直属 job 不关闭即杀、再外一层关闭即杀时查不出。未见真实例子。
+- 会误伤的情形：在“关闭即杀且不许脱离”的启动器（哪些启动器如此未核对）的终端里手工运行 `nhc` 且还没有 core 时报 `core_job_bound`：先让服务起 core（或在普通窗口 `nhc server start`），之后这里的 `nhc` 只连已有的 core。holder 不预先知道 `serve` 会被 job 拒绝，会按退避（封顶 60 s）重试，`core.log` 约每分钟一行；这时终端程序仍在，在桌面普通窗口运行 `nhc` 即可接上。
+- 计划任务的进程在所有任务共享的 job 里（不关闭即杀、不许脱离，Windows 10 22H2 上以 `/Run` 与时间触发实测），core 留在其中，不受这条检查影响。
+
+### 执行速度限速
+
+core 与 holder 启动时关掉本进程的执行速度限速（`SetProcessInformation(ProcessPowerThrottling)`，EcoQoS）：设备的输入不因桌面焦点在别处而变慢。只设不读（Windows 10 读不回来）；子进程是否继承未核对，所以两者各自设。
 
 ### ConPTY 与安装
 
-- `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）。起 core 之前（隐式或 `server start`）客户端先核对，缺失或不符直接返回 `conpty_missing`；core 启动时再核对一次（失败只写 `core.log`）。起终端时同样不回退系统自带的 ConPTY，那时 ConPTY 不在报 `spawn_failed`，消息以 `conpty_missing:` 开头。
-- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；某个旧文件放不回原处时改名为 `<名>.nhc.keep.<标记>` 保留并写进错误（清理不删它）。仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core（Windows 上用 `server start` 起新 core 核对）。暂存里缺 ConPTY 时安装返回 `conpty_missing`；已装同一构建但 `bin\conpty` 缺失或不符时照常成组换入。每次安装清掉不再被占用、原名处已有文件的 `.nhc.old.` 文件与陈旧的暂存目录（原名处没有文件的旧副本不删）。
+- `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）。起 core 之前（隐式或 `server start`）客户端先按自己的钉核对，缺失或不符直接返回 `conpty_missing`；core 启动时再按它自己的钉核对一次（权威，失败只写 `core.log`）。holder 重启 core 时只查两个文件在不在：它起的可能是更新后的新构建，旁边是新构建钉的 ConPTY，旧 holder 的钉对不上。起终端时同样不回退系统自带的 ConPTY，那时 ConPTY 不在报 `spawn_failed`，消息以 `conpty_missing:` 开头。
+- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；某个旧文件放不回原处时改名为 `<名>.nhc.keep.<标记>` 保留并写进错误（清理不删它）。仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core（Windows 上用 `server start` 起新 core 核对）；本进程不能起 core 时（见“谁可以起 core”：ssh、管理员窗口，或 job 预检不过）改走交接：先读 core 的状态，发 `server.restart`，core 原先有活着的终端时最多等 75 s 让 holder 从它记下的原路径（`<根>\bin\nhc.exe`，已是新文件）起回 core，核对它跑的是候选构建（结果多一个字段 `"handover": "holder"`，`restarted` 为 true；等不到或不是候选报 `install_unverified`）；没有活着的终端时 holder 随 core 退出，文件已是候选，下一条允许的连接起它（`"handover": "next_connection"`，`restarted` 为 false）。能起 core 时结果没有 `handover` 字段，与以前相同。暂存里缺 ConPTY 时安装返回 `conpty_missing`；已装同一构建但 `bin\conpty` 缺失或不符时照常成组换入。每次安装清掉不再被占用、原名处已有文件的 `.nhc.old.` 文件与陈旧的暂存目录（原名处没有文件的旧副本不删）。
 
 ### 程序环境
 
-`Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。前台程序的 cwd 与 home 先展开 8.3 短路径；Space 自动名与 home 的比较在 Windows 上不区分大小写。
+`Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。终端的目录在建终端时（`run`、布局等调用方给的 cwd）、前台程序的 cwd 与 home 都先展开 8.3 短路径；Space 自动名与 home 的比较在 Windows 上不区分大小写。
 
 ### framed 连接的输入结束
 
@@ -150,7 +179,7 @@ python3 -B scripts/build-windows.py --commit "$(git rev-parse HEAD)" --patchset 
 
 驱动用与 `build-remote.py` 相同的干净快照与身份规则，构建前断言工具链版本（同一个 Zig 既编 Ghostty 又做链接），以 `cargo zigbuild` 编 `x86_64-pc-windows-gnu` 的 `nhc.exe`，用 `scripts/check-imports.py --env gnu` 检查导入表（普通与延迟加载，DLL 须在写死的 Windows 自带名单内；MinGW 另许 UCRT；VC++ 与 MinGW 运行库一律拒绝），放上 ConPTY（`fetch-conpty.py`），写 `manifest.json`（`os`、`target`、`build`、`executed:false`、各文件 sha256、导入的 DLL、源码、驱动 hash、工具链、profile）。
 
-CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。
+CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022 与 windows-2025 两项矩阵；后者与 Windows 11 24H2 同一代码基，只覆盖内核与 ConPTY 层面，不代替 Windows 11 桌面）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、打印步骤进程的起 core 依据（令牌组、会话号、提升类型、直属 job 的限制位）、产品的起 core 规则（三种 job 与一个 S4U 任务里的 `ls`、`server start`、`serve`、`server restart --fresh` 被拒且没有 core）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。后一项（集成测试）只在 windows-2022 上跑：它在 runner 上以 MSVC 目标编测试框架，windows-2025 镜像的 Visual Studio（18，MSVC 14.52）的 STL 要求 Clang 22，Zig 0.16 自带的 Clang 编不过 ghostty 的 simdutf。
 
 ## 远端 core 的安装（`nhc install`）
 

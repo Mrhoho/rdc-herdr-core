@@ -515,7 +515,7 @@ impl Core {
         self.part(conn, channel, channel.is_none());
     }
 
-    /// Its viewers and subscriptions leave as its input ends, and no new ones
+    /// Its viewers and event subscriptions leave as its input ends, and no new ones
     /// are let in; the replies it still has coming are kept (`detach` with
     /// None follows).
     pub fn leave(&self, conn: &Arc<Conn>) {
