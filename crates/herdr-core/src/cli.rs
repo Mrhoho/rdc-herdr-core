@@ -976,12 +976,18 @@ fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
     std::thread::spawn(move || {
-        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
+        let ended =
+            forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
-        // A pipe can't half-close, so on Windows the core never sees this end:
-        // close once every plain request has its reply.
-        if cfg!(unix) || owed.replies == 0 {
+        // A pipe can't half-close. Framed (ended between frames): an END
+        // frame says it, and every byte the core sends until it closes still
+        // comes through. Plain: close once every request has its reply.
+        if crate::platform::INPUT_END_FRAME && ended == Ended::BetweenFrames {
+            owed.awaits_close =
+                std::io::Write::write_all(&mut to_core, &crate::wire::encode(0, crate::wire::END, &[])).is_ok();
+        }
+        if cfg!(unix) || (owed.replies == 0 && !owed.awaits_close) {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
@@ -1002,7 +1008,7 @@ fn connect(paths: &Paths, declare: Option<Value>) -> Result<(), RpcError> {
             owed.replies = owed.replies.saturating_sub(1);
             counting = !(owed.plain_ended && owed.replies == 0);
         }
-        if cfg!(windows) && owed.input_done && owed.replies == 0 {
+        if cfg!(windows) && owed.input_done && owed.replies == 0 && !owed.awaits_close {
             break;
         }
     }
@@ -1016,15 +1022,28 @@ struct Owed {
     /// A framed `hello` or `events.subscribe` was sent: nothing after it is a plain reply.
     plain_ended: bool,
     input_done: bool,
+    /// Framed input ended with an END frame: read until the core closes.
+    awaits_close: bool,
+}
+
+/// How the caller's input ended.
+#[derive(PartialEq, Debug)]
+enum Ended {
+    /// In plain mode, or after a plain `events.subscribe`.
+    Plain,
+    /// In framed mode, after a whole frame.
+    BetweenFrames,
+    /// In framed mode, inside a frame (or the core stopped taking input).
+    MidFrame,
 }
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
-fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) {
+fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) -> Ended {
     let mut line = Vec::new();
     loop {
         line.clear();
         if !matches!(from.read_until(b'\n', &mut line), Ok(1..)) {
-            return;
+            return Ended::Plain;
         }
         // Input that ends mid-line still ends that line, as EOF does on Unix.
         if line.last() != Some(&b'\n') {
@@ -1037,11 +1056,54 @@ fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed:
             owed.plain_ended |= last;
         }
         if to.write_all(&line).is_err() {
-            return;
+            return Ended::Plain;
         }
         if last {
-            return pump(from, to);
+            let framed = line_is_framed_hello(&line);
+            let mut frames = Frames::default();
+            let whole = pump(from, to, |bytes| frames.feed(bytes));
+            return match framed {
+                false => Ended::Plain,
+                true if whole && frames.between() => Ended::BetweenFrames,
+                true => Ended::MidFrame,
+            };
         }
+    }
+}
+
+fn line_is_framed_hello(line: &[u8]) -> bool {
+    let request: Value = serde_json::from_slice(line).unwrap_or_default();
+    request["method"] == "hello" && request["params"]["framed"] == true
+}
+
+/// Where a stream of frames stands: whether it stopped between two frames.
+#[derive(Default)]
+struct Frames {
+    header: Vec<u8>,
+    payload_left: usize,
+}
+
+impl Frames {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.payload_left > 0 {
+                let n = self.payload_left.min(bytes.len());
+                self.payload_left -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (crate::wire::HEADER - self.header.len()).min(bytes.len());
+            self.header.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.header.len() == crate::wire::HEADER {
+                self.payload_left = u32::from_le_bytes(self.header[5..9].try_into().unwrap()) as usize;
+                self.header.clear();
+            }
+        }
+    }
+
+    fn between(&self) -> bool {
+        self.header.is_empty() && self.payload_left == 0
     }
 }
 
@@ -1059,13 +1121,16 @@ fn plain_line(line: &[u8]) -> (bool, bool) {
     (answered, last)
 }
 
-fn pump(from: &mut impl Read, to: &mut impl std::io::Write) {
+/// Copies until the input ends (true) or the core stops taking it (false).
+fn pump(from: &mut impl Read, to: &mut impl std::io::Write, mut seen: impl FnMut(&[u8])) -> bool {
     let mut buf = [0u8; 64 * 1024];
     while let Ok(n @ 1..) = from.read(&mut buf) {
+        seen(&buf[..n]);
         if to.write_all(&buf[..n]).is_err() {
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// Which API method each command calls. Methods missing here are API-only.

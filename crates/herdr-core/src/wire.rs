@@ -23,6 +23,9 @@ pub const FACTS: u8 = 5;
 pub const AUTOMATIC_INPUT: u8 = 6;
 /// Ordered paint metadata; opt-in viewer streams only, no DATA credit charged.
 pub const MARK: u8 = 6;
+/// Client → core, channel 0, empty: no more input, as a half-close says on a
+/// socket. Windows pipes can't half-close; only Windows cores read it.
+pub const END: u8 = 7;
 mod viewer;
 use viewer::ViewerQueue;
 

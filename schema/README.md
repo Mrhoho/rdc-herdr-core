@@ -59,8 +59,15 @@ most 16 MiB.
 | 5 | FACTS | viewer → core: JSON display facts (`Display` in the schema) |
 | 6 | AUTOMATIC_INPUT | viewer → core: terminal-generated reply bytes, not human activity |
 | 6 | MARK | core → viewer: ordered paint metadata (opt-in, see below) |
+| 7 | END | client → core, channel 0, empty: no more input (Windows cores only, see below) |
 
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
+
+A client that is done sending half-closes its socket; the core then ends the
+connection as when it closes. Windows named pipes cannot half-close: there a
+client sends END instead (`connect` does, when its input ends between two
+frames) and keeps reading until the core closes. Only Windows cores read END;
+others ignore it like any unknown channel-0 kind.
 
 ### Attach streams
 

@@ -565,6 +565,8 @@ async fn read_frames(
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
                 }
             }
+            // Windows: the client's input ended (its pipe can't say so by half-closing).
+            (0, wire::END) if platform::INPUT_END_FRAME => break,
             (0, _) => {}
             (ch, wire::DATA) => core.viewer_input(conn, ch, &payload, false),
             (ch, wire::AUTOMATIC_INPUT) => core.viewer_input(conn, ch, &payload, true),

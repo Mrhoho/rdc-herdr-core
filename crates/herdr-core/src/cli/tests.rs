@@ -166,3 +166,19 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
 }
+
+#[test]
+fn connect_tells_whether_framed_input_ended_between_frames() {
+    let owed = std::sync::Mutex::new(Owed::default());
+    let hello = "{\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n";
+    let frame = crate::wire::encode(0, crate::wire::DATA, b"{\"id\":2,\"method\":\"terminal.list\"}");
+    let ended = |input: &[u8]| forward(&mut std::io::BufReader::new(input), &mut Vec::new(), &owed);
+    let whole = [hello.as_bytes(), &frame, &frame].concat();
+    assert_eq!(ended(&whole), Ended::BetweenFrames);
+    assert_eq!(ended(hello.as_bytes()), Ended::BetweenFrames, "no frame yet");
+    assert_eq!(ended(&whole[..whole.len() - 3]), Ended::MidFrame, "inside a payload");
+    assert_eq!(ended(&whole[..hello.len() + 4]), Ended::MidFrame, "inside a header");
+    let subscribe = "{\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
+    assert_eq!(ended(subscribe.as_bytes()), Ended::Plain);
+    assert_eq!(ended(b"{\"id\":1,\"method\":\"terminal.list\"}\n"), Ended::Plain);
+}

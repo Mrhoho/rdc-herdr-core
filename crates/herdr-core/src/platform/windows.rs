@@ -114,6 +114,9 @@ impl Pipe {
     }
 }
 
+/// Pipes can't half-close: a framed client ends its input with a `wire::END` frame.
+pub const INPUT_END_FRAME: bool = true;
+
 /// A connection to a core or a holder (blocking, safe to read and write from
 /// different threads at once).
 #[derive(Clone)]
