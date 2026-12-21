@@ -55,6 +55,14 @@ impl Residue {
     }
 }
 
+/// Before a Windows terminal's repaint: a viewer's kitty key flags on both
+/// screens set as the core's (the repaint sets only the active screen's).
+pub(crate) fn repaint_prefix(st: &State, id: u32) -> Vec<u8> {
+    let on_alt = st.screens.get(&id).is_some_and(|s| s.alt_screen());
+    let alternate = if on_alt { 0 } else { st.kitty_alt.get(&id).copied().unwrap_or(0) };
+    ghostty_vt::Terminal::kitty_keys_prefix(alternate)
+}
+
 impl Core {
     /// After terminal `id`'s foreground sample: clears what its program left.
     pub(crate) fn kitty_sample(&self, st: &mut State, id: u32, front: Option<&Foreground>) {
@@ -77,18 +85,38 @@ impl Core {
         }
         st.kitty.remove(&id);
         let (shown, other) = st.screens.get_mut(&id).expect("ready").clear_kitty_flags();
-        let mut repaint = Vec::new();
-        for v in st.viewers.get_mut(&id).into_iter().flatten() {
+        st.kitty_alt.insert(id, 0);
+        // Marked viewers repaint through their queue; unmarked ones get the
+        // first paint as data (as when they fall behind). One waiting for a
+        // resize repaint gets nothing now: that repaint carries this.
+        let (mut marked, mut unmarked) = (Vec::new(), Vec::new());
+        for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate() {
+            if !v.marks && v.repaint_pending {
+                continue;
+            }
             let mut sent = true;
             if shown {
                 v.conn.with(|out| sent = out.data(v.channel, b"\x1b[=0;1u"));
             }
             if other || !sent {
-                repaint.push((v.conn.clone(), v.channel));
+                if v.marks { marked.push((v.conn.clone(), v.channel)) } else { unmarked.push(index) }
             }
         }
-        for (conn, channel) in repaint {
+        for (conn, channel) in marked {
             self.enqueue_paint(st, id, &conn, channel, 0, crate::paint::Reason::Resync, false, 0);
+        }
+        if !unmarked.is_empty() {
+            let paint = crate::viewers::first_paint(st, id, 0);
+            let viewers = st.viewers.get_mut(&id).expect("viewers to repaint");
+            for index in unmarked {
+                let v = &viewers[index];
+                v.conn.with(|out| {
+                    if !out.data(v.channel, &paint) {
+                        // Too far behind: its backlog is gone, the paint replaces it.
+                        out.data(v.channel, &paint);
+                    }
+                });
+            }
         }
     }
 }

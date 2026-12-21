@@ -663,11 +663,29 @@ impl Terminal {
         copy.kitty_flags()
     }
 
-    /// Before a repaint: clears a viewer's kitty keyboard flags on both
-    /// screens (a repaint only sets the screens' flags that are on, and the
-    /// alternate screen's only when it is active). The repaint erases what
-    /// switching screens here leaves.
-    pub const CLEAR_KITTY_KEYS: &'static [u8] = b"\x1b[?1049h\x1b[=0;1u\x1b[?1049l\x1b[=0;1u";
+    /// The kitty keyboard flags of the screen that is not active, read in
+    /// place: switched to and back with mode 47, which neither erases nor
+    /// saves. None when not at ground.
+    pub fn other_kitty_flags_in_place(&mut self) -> Option<u8> {
+        if !self.at_ground() {
+            return None;
+        }
+        let alt = self.alt_screen();
+        self.write(if alt { b"\x1b[?47l" } else { b"\x1b[?47h" });
+        let flags = self.kitty_flags();
+        self.write(if alt { b"\x1b[?47h" } else { b"\x1b[?47l" });
+        Some(flags)
+    }
+
+    /// Before a repaint: sets a viewer's kitty keyboard flags on both
+    /// screens, the alternate screen's to `alternate` and the primary's to
+    /// none. A repaint sets only the flags that are on, and the alternate
+    /// screen's only when it is active: from a screen on the primary one,
+    /// pass its alternate screen's flags; from one on the alternate, 0. The
+    /// repaint erases what switching screens here leaves.
+    pub fn kitty_keys_prefix(alternate: u8) -> Vec<u8> {
+        format!("\x1b[?1049h\x1b[={alternate};1u\x1b[?1049l\x1b[=0;1u").into_bytes()
+    }
 
     /// Clears the kitty keyboard flags of both screens and stays on the
     /// active one, its cursor and both screens' contents as they were; at

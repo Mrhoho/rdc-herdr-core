@@ -36,7 +36,8 @@ pub struct Relay {
     /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
     /// for key events), until taken. The screen doesn't keep it.
     pub win32_input: Option<bool>,
-    /// The program set kitty key flags (`CSI > … u`, `CSI = … u`), until taken.
+    /// The program set kitty key flags (`CSI > … u`, `CSI = … u`) or reset
+    /// the terminal, until taken.
     pub kitty_set: bool,
     /// An image the screen answered went to viewers, and none has answered yet.
     waiting: bool,
@@ -143,7 +144,8 @@ impl Relay {
             self.held.push(b);
             if let Seq::Done { maybe_query } = self.judge() {
                 let seq = std::mem::take(&mut self.held);
-                if (seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u") {
+                if (seq.starts_with(b"\x1b[>") || seq.starts_with(b"\x1b[=")) && seq.ends_with(b"u") || seq == b"\x1bc"
+                {
                     self.kitty_set = true;
                 }
                 if maybe_query {
@@ -356,6 +358,7 @@ mod tests {
             (b"\x1b[<u", false),
             (b"\x1b[u\x1b[s", false),
             (b"\x1b[>4;2m", false),
+            (b"\x1bc", true),
         ] {
             for split in [false, true] {
                 let mut screen = Screen::new(80, 24, 1 << 20);

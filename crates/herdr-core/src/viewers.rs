@@ -44,7 +44,7 @@ pub struct Viewer {
     pub channel: u32,
     pub observe: bool,
     resize_notifications: bool,
-    repaint_pending: bool,
+    pub(crate) repaint_pending: bool,
     size: (u16, u16),
     /// None: not active since it came back after a dropped line.
     active_at: Option<Instant>,
@@ -197,15 +197,25 @@ impl Core {
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
         // Only viewers that may type answer the program's queries.
         let typist = self.typist(st, id);
-        let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
+        let State { screens, relays, viewers, holders, output_watch, gates, reg, kitty_alt, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
         let recovering = viewers.get(&id).into_iter().flatten().any(|v| v.recovering);
+        let was_alt = screen.alt_screen();
         let (out, recovered) =
             if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
         let win32_input = relay.win32_input.take();
         let kitty_set = std::mem::take(&mut relay.kitty_set);
+        // Windows: the alternate screen's flags as they stand, for repaints
+        // from the primary one, once they may have changed.
+        let w32 = win32_input.unwrap_or_else(|| reg.terminals.get(&id).is_some_and(|t| t.win32_input));
+        if w32 && !screen.alt_screen() && (kitty_set || was_alt || !kitty_alt.contains_key(&id)) {
+            match screen.other_kitty_flags_in_place() {
+                Some(flags) => kitty_alt.insert(id, flags),
+                None => kitty_alt.remove(&id),
+            };
+        }
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -703,7 +713,7 @@ fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {
     let mut paint = vec![0x18];
     let t = &st.reg.terminals[&id];
     if t.win32_input {
-        paint.extend(ghostty_vt::Terminal::CLEAR_KITTY_KEYS);
+        paint.extend(crate::kitty::repaint_prefix(st, id));
     }
     paint.extend(screen);
     paint.extend(if t.win32_input { b"\x1b[?9001h" } else { b"\x1b[?9001l" });

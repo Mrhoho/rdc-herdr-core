@@ -86,8 +86,9 @@ minus terminal queries the core already answered. A viewer that honors 9001
 sends its own keys as key events in that format; the core encodes only the
 keys it types itself (`terminal.keys`, `terminal.interrupt`, template keys),
 as `crates/herdr-core/src/keys_win32_vectors.json` lists. On a 9001 terminal
-every first paint and repaint starts with `CSI ?1049h CSI =0;1u CSI ?1049l
-CSI =0;1u`: no kitty key flags on either screen but the ones it then sets.
+every first paint and repaint starts with `CSI ?1049h CSI =A;1u CSI ?1049l
+CSI =0;1u`, `A` the core's alternate screen flags when it shows the primary
+screen (else 0): both screens' kitty key flags end as the core's.
 When a program that set kitty key flags has ended and its shell is back, the
 core clears them: `CSI =0;1u` on the stream for the screen a viewer shows,
 and a repaint when the other screen had them too (never a switch of screens

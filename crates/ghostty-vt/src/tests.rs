@@ -402,13 +402,38 @@ fn a_viewer_on_the_alternate_screen_loses_stale_kitty_flags_on_both_screens_and_
     plain.write(&core.paint(0));
     assert_eq!((plain.alt_screen(), plain.other_kitty_flags()), (true, 1));
     // With the clearing first, both screens end as the core's, on the screen it shows.
-    viewer.write(Terminal::CLEAR_KITTY_KEYS);
+    viewer.write(&Terminal::kitty_keys_prefix(0));
     viewer.write(&core.paint(0));
     assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 0, 0));
     assert!(viewer.plain_text().contains("full screen"));
     // And the core's own flags come back over it.
     core.write(b"\x1b[>3u");
-    viewer.write(Terminal::CLEAR_KITTY_KEYS);
+    viewer.write(&Terminal::kitty_keys_prefix(0));
     viewer.write(&core.paint(0));
     assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 3, 0));
+}
+
+#[test]
+fn a_repaint_from_the_primary_screen_carries_the_alternate_screens_kitty_flags() {
+    // The core is back on the primary screen; its alternate screen keeps flags.
+    let mut core = Terminal::new(40, 10, 1 << 20);
+    core.write(b"PS> \x1b[?1049hfull\x1b[>9u\x1b[?1049l\x1b[>1u");
+    assert_eq!((core.kitty_flags(), core.other_kitty_flags()), (1, 9));
+    let before = core.paint(100);
+    assert_eq!(core.other_kitty_flags_in_place(), Some(9));
+    assert_eq!(core.paint(100), before, "reading in place changes nothing");
+    // A viewer with other flags on both screens ends with the core's.
+    let mut viewer = Terminal::new(40, 10, 1 << 20);
+    viewer.write(b"\x1b[>5u\x1b[?1049h\x1b[>7u");
+    viewer.write(&Terminal::kitty_keys_prefix(9));
+    viewer.write(&core.paint(0));
+    assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (false, 1, 9));
+    // From the alternate screen, the repaint itself carries both.
+    core.write(b"\x1b[?1049h");
+    assert_eq!(core.other_kitty_flags_in_place(), Some(1));
+    viewer.write(&Terminal::kitty_keys_prefix(0));
+    viewer.write(&core.paint(0));
+    assert_eq!((viewer.alt_screen(), viewer.kitty_flags(), viewer.other_kitty_flags()), (true, 9, 1));
+    core.write(b"\x1b[31");
+    assert_eq!(core.other_kitty_flags_in_place(), None, "not at ground");
 }
