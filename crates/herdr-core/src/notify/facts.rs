@@ -240,7 +240,8 @@ mod tests {
     #[test]
     fn a_root_naming_another_agent_says_nothing() {
         let mut facts = Facts { created_ms: 1, ..Facts::default() };
-        facts.foreground(&json!({"agent": "claude", "instance": "9@1", "cwd": "/w/proj/"}));
+        let cwd = if cfg!(windows) { r"C:\w\proj\" } else { "/w/proj/" };
+        facts.foreground(&json!({"agent": "claude", "instance": "9@1", "cwd": cwd}));
         let mut status = |s: Value| {
             facts.root = Root::of(&s);
             facts.activity("c", "t1").unwrap().status

@@ -502,12 +502,17 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
         page["activities"].as_array().unwrap().iter().find(|a| a["terminal"] == t).cloned()
     };
     wait_until("the activity working", || activity(&mut c).is_some_and(|a| a["status"] == "working"));
-    // Whatever was due for the start is out (Windows starts the shell's tools slower).
-    let settle = if cfg!(windows) { 4000 } else { 1500 };
-    sub.notifies(channel, Instant::now() + Duration::from_millis(settle));
+    // Whatever was due for the start is out.
+    sub.notifies(channel, Instant::now() + Duration::from_millis(1500));
     let before = activity(&mut c);
     core.touch("spin");
     let start = Instant::now();
+    if cfg!(windows) {
+        // ConPTY passes a title on only when it next draws: the first one
+        // arrives with the spinner, and is told once.
+        wait_until("the title", || activity(&mut c).is_some_and(|a| a["title"] == "Fixing build"));
+        sub.notifies(channel, Instant::now() + Duration::from_millis(1500));
+    }
     wait_until("the spinner done", || core.file("spun").exists());
     let spun = sub.notifies(channel, Instant::now() + Duration::from_millis(300));
     assert!(start.elapsed() > Duration::from_secs(2), "the spinner ran");
