@@ -295,3 +295,29 @@ fn a_core_that_is_there_but_refuses_is_not_taken_for_none() {
         impersonating(medium_token(), || crate::client::existing(&paths_at(&name)).map(|s| s.is_some())).unwrap_err();
     assert_eq!(e.kind, "pipe_access_denied", "{}", e.message);
 }
+
+/// A core or holder making a name someone holds is told whose it is, as a
+/// client would be: another account's, or this user's elevated one.
+#[test]
+fn making_a_held_name_says_whose_it_is() {
+    if !super::windows_nearshell::elevated() {
+        eprintln!("not elevated: no forged owner or HI pipe to make");
+        return;
+    }
+    let kind = |e: std::io::Error| refusal_error(&e).map_or_else(|| format!("io: {e}"), |r| r.kind);
+    let make_async = |name: &Path| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async { super::AsyncListener::serve(name.into()).map(drop) })
+    };
+    let sid = user_sid_text().unwrap();
+    let name = pipe("held-forged");
+    let _p = make(&name, &format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;HI)"));
+    assert_eq!(kind(super::listen(&name).map(drop).unwrap_err()), "pipe_name_taken");
+    assert_eq!(kind(make_async(&name).unwrap_err()), "pipe_name_taken");
+    let name = pipe("held-elevated");
+    let _p = make(&name, &pipe_sddl(&sid, "HI"));
+    let holder = impersonating(medium_token(), || super::listen(&name).map(drop));
+    assert_eq!(kind(holder.unwrap_err()), "pipe_access_denied");
+    let core = impersonating(medium_token(), || make_async(&name));
+    assert_eq!(kind(core.unwrap_err()), "pipe_access_denied");
+}

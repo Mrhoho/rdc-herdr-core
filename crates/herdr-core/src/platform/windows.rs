@@ -321,7 +321,7 @@ pub fn merge_env(env: &mut BTreeMap<String, String>, extra: BTreeMap<String, Str
 
 pub fn listen(path: &Path) -> io::Result<Listener> {
     let name = wide(path.as_os_str());
-    let first = new_instance(&name, true)?;
+    let first = new_instance(&name, true).map_err(|e| first_refused(&name, e))?;
     Ok(Listener { name, next: std::sync::Mutex::new(Some(first)) })
 }
 
@@ -374,10 +374,8 @@ impl AsyncListener {
         let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
         options.first_pipe_instance(first).reject_remote_clients(true);
         let made = unsafe { options.create_with_security_attributes_raw(name, pipe_security()? as *mut c_void) };
-        // Nearshell: a name already taken is another account's (ours would have answered).
-        #[cfg(feature = "nearshell")]
-        if first && made.as_ref().is_err_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)) {
-            return Err(super::windows_nearshell::refused(super::windows_nearshell::PipeRefusal::NameTaken));
+        if first {
+            return made.map_err(|e| first_refused(&wide(name.as_os_str()), e));
         }
         made
     }
@@ -387,6 +385,17 @@ impl AsyncListener {
         let connected = std::mem::replace(&mut self.next, Self::create(&self.name, false)?);
         Ok(tokio::io::split(connected))
     }
+}
+
+/// Nearshell: the first instance of a name someone already holds is refused
+/// as its owner says: this user's elevated core, another account, or either.
+fn first_refused(name: &[u16], e: io::Error) -> io::Error {
+    #[cfg(feature = "nearshell")]
+    if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+        return super::windows_nearshell::denied(name);
+    }
+    let _ = name;
+    e
 }
 
 /// Pipe names vanish with their last handle.
