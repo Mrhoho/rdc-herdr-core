@@ -1032,8 +1032,6 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
 /// the console reports changes to the new size, and back.
 #[test]
 fn a_viewer_resizes_the_console_its_program_sees() {
-    use herdr_core::wire;
-    use std::io::{BufRead, Read, Write};
     let s = Session::new();
     s.json(&["server", "start"]);
     let t = s.bg(&[
@@ -1043,52 +1041,110 @@ fn a_viewer_resizes_the_console_its_program_sees() {
         "while ($true) { Write-Host (\"size=\" + [Console]::WindowWidth + \"x\" + [Console]::WindowHeight); Start-Sleep -Milliseconds 200 }",
     ]);
     s.shows(&t, "size=");
-    let mut child = cmd(&s.name, &s.root)
-        .arg("connect")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    // Frames arrive on a thread: a pipe read has no timeout.
-    let (tx, frames) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        loop {
-            let mut header = [0u8; wire::HEADER];
-            if stdout.read_exact(&mut header).is_err() {
-                return;
-            }
-            let (channel, kind, len) = wire::decode_header(&header).unwrap();
-            let mut payload = vec![0; len];
-            if stdout.read_exact(&mut payload).is_err() || tx.send((channel, kind, payload)).is_err() {
-                return;
-            }
-        }
-    });
-    let attach = json!({"jsonrpc": "2.0", "id": 2, "method": "terminal.attach",
-        "params": {"terminal": t, "cols": 100, "rows": 30}});
-    stdin.write_all(&wire::encode(0, wire::DATA, attach.to_string().as_bytes())).unwrap();
-    let channel = loop {
-        let (ch, kind, payload) = frames.recv_timeout(Duration::from_secs(20)).expect("attach reply");
-        if (ch, kind) == (0, wire::DATA) {
-            let reply: Value = serde_json::from_slice(&payload).unwrap();
-            break reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32;
-        }
-    };
+    let mut viewer = Viewer::attach(&s, &t);
     for (cols, rows) in [(100u16, 30u16), (72, 20), (100, 30)] {
-        let mut size = cols.to_le_bytes().to_vec();
-        size.extend_from_slice(&rows.to_le_bytes());
-        stdin.write_all(&wire::encode(channel, wire::RESIZE, &size)).unwrap();
+        viewer.resize(cols, rows);
         let want = format!("size={cols}x{rows}");
         wait_until(&format!("{t} reports {want}"), || {
-            while frames.try_recv().is_ok() {}
+            viewer.skip();
             s.read(&t).lines().rfind(|l| l.contains("size=")).is_some_and(|l| l.contains(&want))
         });
     }
-    drop(stdin);
-    let _ = child.wait();
+}
+
+/// Resizing redraws the console; its history keeps every line once, in order.
+#[test]
+fn resizes_neither_repeat_nor_lose_history() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let t = s.bg(&[
+        "powershell.exe",
+        "-NoProfile",
+        "-Command",
+        "foreach ($i in 0..299) { Write-Output ('row-' + $i) }; Start-Sleep -Seconds 600",
+    ]);
+    s.shows(&t, "row-299");
+    let mut viewer = Viewer::attach(&s, &t);
+    for (cols, rows) in [(100u16, 30u16), (60, 15), (120, 40), (80, 24)].iter().cycle().take(20) {
+        viewer.resize(*cols, *rows);
+        std::thread::sleep(Duration::from_millis(150));
+        viewer.skip();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let text = s.json(&["read", &t, "--lines", "2000"])["text"].as_str().unwrap().to_string();
+    let rows: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with("row-")).collect();
+    let want: Vec<String> = (0..300).map(|i| format!("row-{i}")).collect();
+    assert_eq!(rows, want, "history after 20 resizes:\n{text}");
+}
+
+/// A framed connection attached to a terminal (100x30); frames are read on a
+/// thread (a pipe read has no timeout). Its input ends on drop.
+struct Viewer {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    channel: u32,
+    frames: std::sync::mpsc::Receiver<(u32, u8, Vec<u8>)>,
+}
+
+impl Viewer {
+    fn attach(s: &Session, t: &str) -> Viewer {
+        use herdr_core::wire;
+        use std::io::{BufRead, Read, Write};
+        let mut child = cmd(&s.name, &s.root)
+            .arg("connect")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"framed":true}}}}"#).unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let (tx, frames) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut header = [0u8; wire::HEADER];
+                if stdout.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let (channel, kind, len) = wire::decode_header(&header).unwrap();
+                let mut payload = vec![0; len];
+                if stdout.read_exact(&mut payload).is_err() || tx.send((channel, kind, payload)).is_err() {
+                    return;
+                }
+            }
+        });
+        let attach = json!({"jsonrpc": "2.0", "id": 2, "method": "terminal.attach",
+            "params": {"terminal": t, "cols": 100, "rows": 30}});
+        stdin.write_all(&wire::encode(0, wire::DATA, attach.to_string().as_bytes())).unwrap();
+        let channel = loop {
+            let (ch, kind, payload) = frames.recv_timeout(Duration::from_secs(20)).expect("attach reply");
+            if (ch, kind) == (0, wire::DATA) {
+                let reply: Value = serde_json::from_slice(&payload).unwrap();
+                break reply["result"]["channel"].as_u64().unwrap_or_else(|| panic!("{reply}")) as u32;
+            }
+        };
+        Viewer { child, stdin: Some(stdin), channel, frames }
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        use std::io::Write;
+        let mut size = cols.to_le_bytes().to_vec();
+        size.extend_from_slice(&rows.to_le_bytes());
+        let frame = herdr_core::wire::encode(self.channel, herdr_core::wire::RESIZE, &size);
+        self.stdin.as_mut().unwrap().write_all(&frame).unwrap();
+    }
+
+    /// Drops what arrived so far.
+    fn skip(&self) {
+        while self.frames.try_recv().is_ok() {}
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
 }
