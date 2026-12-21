@@ -129,7 +129,7 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 ### ConPTY 与安装
 
 - `nhc.exe` 编进它所用 ConPTY 两个文件的 sha256（`remote_build::CONPTY`，与 `scripts/fetch-conpty.ps1`、`fetch-conpty.py` 钉住的相同）。起 core 之前（隐式或 `server start`）客户端先核对，缺失或不符直接返回 `conpty_missing`；core 启动时再核对一次（失败只写 `core.log`）。起终端时同样不回退系统自带的 ConPTY，那时 ConPTY 不在报 `spawn_failed`，消息以 `conpty_missing:` 开头。
-- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；某个旧文件放不回原处时改名为 `<名>.nhc.keep.<标记>` 保留并写进错误（清理不删它）。仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core（Windows 上用 `server start` 起新 core 核对）。暂存里缺 ConPTY 时安装返回 `conpty_missing`；已装同一构建但 `bin\conpty` 缺失或不符时照常成组换入。每次安装清掉不再被占用的 `.nhc.old.` 文件与陈旧的暂存目录。
+- 安装时 `nhc.exe` 与 `conpty\…` 一起暂存在 `<根>\bin\.nhc.new.<pid>\`，从那里运行 `nhc.exe install --from <它自己> --expect <hex>`。在 `install.lock`（`LockFileEx`）下核对暂存的 ConPTY，再把三个文件成组换入：已有的逐个改名为 `<名>.nhc.old.<pid>-<8 位十六进制>`，新文件改名放入，任何一步失败全部换回；某个旧文件放不回原处时改名为 `<名>.nhc.keep.<标记>` 保留并写进错误（清理不删它）。仍在运行的旧 holder 与旧终端继续使用改名后的文件。之后照 Linux 重启 core（Windows 上用 `server start` 起新 core 核对）。暂存里缺 ConPTY 时安装返回 `conpty_missing`；已装同一构建但 `bin\conpty` 缺失或不符时照常成组换入。每次安装清掉不再被占用、原名处已有文件的 `.nhc.old.` 文件与陈旧的暂存目录（原名处没有文件的旧副本不删）。
 
 ### 程序环境
 

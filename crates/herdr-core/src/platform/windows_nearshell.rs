@@ -224,7 +224,10 @@ pub fn remove_staged(path: &Path) -> io::Result<()> {
 pub fn sweep_aside(bin: &Path) {
     for dir in [bin.to_path_buf(), bin.join("conpty"), bin.join(r"conpty\x64")] {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().contains(ASIDE) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((was, _)) = name.split_once(ASIDE) else { continue };
+            // Nothing where it was: an install could not put it back, keep it.
+            if entry.path().with_file_name(was).exists() {
                 let _ = std::fs::remove_file(entry.path()); // still mapped: next time
             }
         }
@@ -769,6 +772,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(bin.join(LANDED[0])).unwrap(), format!("old {}", LANDED[0]));
         sweep_aside(&bin);
         assert!(kept.is_file(), "a sweep took the only old copy");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// When even the kept name can't be given, the old copy is not swept while
+    /// nothing stands where it was.
+    #[test]
+    fn an_old_file_with_nothing_in_its_place_is_not_swept() {
+        let base =
+            std::env::temp_dir().join(format!("ns-keep2-{}-{}", std::process::id(), &super::super::random_hex()[..8]));
+        let (bin, staged) = (base.join("bin"), base.join("staged"));
+        for (dir, what) in [(&bin, "old"), (&staged, "new")] {
+            for f in LANDED {
+                std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(f), format!("{what} {f}")).unwrap();
+            }
+        }
+        let pairs: Vec<_> = LANDED.iter().map(|f| (staged.join(f), bin.join(f))).collect();
+        let second = bin.join(LANDED[1]);
+        // A folder under the kept name: that rename fails too.
+        std::fs::create_dir_all(format!("{}{KEEP}1-dddddddd", second.display())).unwrap();
+        let mv = |from: &Path, to: &Path| {
+            if to == second { Err(io::Error::other("held")) } else { std::fs::rename(from, to) }
+        };
+        swap_group_with(&pairs, "1-dddddddd", &mv).unwrap_err();
+        let aside = PathBuf::from(format!("{}{ASIDE}1-dddddddd", second.display()));
+        assert!(!second.exists() && aside.is_file());
+        sweep_aside(&bin);
+        assert_eq!(
+            std::fs::read_to_string(&aside).unwrap(),
+            format!("old {}", LANDED[1]),
+            "a sweep took the only old copy"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
