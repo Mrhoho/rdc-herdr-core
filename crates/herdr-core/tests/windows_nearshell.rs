@@ -422,6 +422,7 @@ fn from_where_a_core_may_not_start_a_running_one_is_used_and_handed_over() {
     // --fresh would give the next core this shell's environment: refused, the core untouched.
     let e = core.error_from(SSH, &["server", "restart", "--fresh"]);
     assert_eq!(e["kind"], "core_unavailable", "{e}");
+    assert!(!e["message"].as_str().unwrap().contains("no core"), "a core runs: {e}");
     assert_eq!(core.core_pid(), Some(first.clone()));
     // A restart hands over: the holder starts the next core, the terminal lives on.
     let next = core.json_from(SSH, &["server", "restart"]);
