@@ -1,0 +1,20 @@
+{
+  "about": "Windows names and the root's access rule, as the core derives and checks them. Anything else that derives or checks the same (a host service) tests against these vectors too.",
+  "pipes": [
+    {"sid": "S-1-5-21-1004336348-1177238915-682003330-1001", "bundle": "com.nearshell.agent", "suffix": "445dd0fd",
+     "pipe": "\\\\.\\pipe\\nearshell-S-1-5-21-1004336348-1177238915-682003330-1001-445dd0fd-c"},
+    {"sid": "S-1-5-21-1-2-3-500", "bundle": "com.nearshell.agent.dev", "suffix": "b141fa68",
+     "pipe": "\\\\.\\pipe\\nearshell-S-1-5-21-1-2-3-500-b141fa68-c"}
+  ],
+  "roots": [
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-18", "S-1-5-21-1-2-3-1001"], "ok": true},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-32-544", "allowed": ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-2-3-1001"], "ok": true},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1002", "allowed": ["S-1-5-21-1-2-3-1001"], "ok": false, "why": "another user owns it"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-18", "allowed": ["S-1-5-21-1-2-3-1001"], "ok": false, "why": "SYSTEM is not an owner it expects"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "S-1-1-0"], "ok": false, "why": "Everyone"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "S-1-5-11"], "ok": false, "why": "Authenticated Users"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "S-1-5-32-545"], "ok": false, "why": "Users"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"], "ok": false, "why": "another user"},
+    {"user": "S-1-5-21-1-2-3-1001", "owner": "S-1-5-21-1-2-3-1001", "allowed": ["S-1-5-21-1-2-3-1001", "ace-type-9"], "ok": false, "why": "an entry it cannot read"}
+  ]
+}

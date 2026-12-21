@@ -216,16 +216,7 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
 /// Puts the staged copy in place: one rename on Unix; on Windows nhc.exe and
 /// its ConPTY together (checked against the pins first), all or none.
 fn put(staged: &Path, bin: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let _ = bin;
-        std::fs::rename(staged, dest)
-    }
-    #[cfg(windows)]
-    {
-        let _ = dest;
-        crate::platform::land_files(staged.parent().expect("staged in a folder"), bin)
-    }
+    crate::platform::put_landed(staged, bin, dest)
 }
 
 /// Removes temp copies of failed earlier installs, never one still arriving,
@@ -244,7 +235,6 @@ fn sweep(bin: &Path, own: &Path) {
             };
         }
     }
-    #[cfg(windows)]
     crate::platform::sweep_aside(bin);
 }
 

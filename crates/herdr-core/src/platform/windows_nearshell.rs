@@ -50,10 +50,22 @@ pub fn process_gone(pid: u32) -> bool {
     }
 }
 
+/// Where Nearshell's build of `bundle` lives: `<Local AppData>\nearshell\<bundle>`
+/// and a pipe named for the user's SID and `suffix`. An error is a message and a hint.
+#[cfg(not(feature = "nearshell-test"))]
+pub fn nearshell_place(bundle: &str, suffix: &str) -> Result<(PathBuf, PathBuf), (String, &'static str)> {
+    let root = nearshell_root(bundle).map_err(|_| {
+        ("this account has no local application data folder".to_string(), "check the account's profile")
+    })?;
+    let socket =
+        nearshell_socket(suffix).map_err(|e| (format!("cannot read this account's SID: {e}"), "check the account"))?;
+    Ok((root, socket))
+}
+
 /// `<Local AppData>\nearshell\<bundle-id>`, from the account's known folder
 /// (not LOCALAPPDATA: a program's environment moves nothing).
 #[cfg(not(feature = "nearshell-test"))]
-pub fn nearshell_root(bundle: &str) -> io::Result<PathBuf> {
+fn nearshell_root(bundle: &str) -> io::Result<PathBuf> {
     use windows_sys::Win32::UI::Shell::{CSIDL_LOCAL_APPDATA, SHGetFolderPathW};
     let mut buf = [0u16; MAX_PATH as usize];
     let hr = unsafe { SHGetFolderPathW(null_mut(), CSIDL_LOCAL_APPDATA as i32, null_mut(), 0, buf.as_mut_ptr()) };
@@ -72,7 +84,7 @@ pub fn nearshell_root(bundle: &str) -> io::Result<PathBuf> {
 /// beside it (`…-c.holder.<id>.sock`). Pipe names are machine-wide, so the
 /// user's SID keeps two accounts apart, and the owner check keeps them honest.
 #[cfg(not(feature = "nearshell-test"))]
-pub fn nearshell_socket(suffix: &str) -> io::Result<PathBuf> {
+fn nearshell_socket(suffix: &str) -> io::Result<PathBuf> {
     Ok(pipe_name("nearshell", &user_sid_text()?, suffix))
 }
 
@@ -167,6 +179,12 @@ pub(crate) fn swap_group(pairs: &[(PathBuf, PathBuf)], tag: &str) -> io::Result<
         }
     }
     Ok(())
+}
+
+/// Puts an install's staged folder (`staged` is its nhc.exe) in `bin`: [`land_files`].
+#[cfg(not(feature = "managed"))]
+pub fn put_landed(staged: &Path, bin: &Path, _dest: &Path) -> io::Result<()> {
+    land_files(staged.parent().ok_or_else(|| io::Error::other("staged in no folder"))?, bin)
 }
 
 /// Removes what earlier installs moved aside, unless something still runs it.
@@ -451,6 +469,11 @@ fn root_sddl(sid: &str) -> String {
     format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
 }
 
+/// The root is private (the pipe's owner is checked on every dial).
+pub fn nearshell_private(root: &Path, _socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    nearshell_private_root(root)
+}
+
 /// The root: made private if missing (with its parents), refused if anyone
 /// else may get in. Never repaired.
 pub fn nearshell_private_root(root: &Path) -> Result<(), crate::rpc::RpcError> {
@@ -625,16 +648,28 @@ mod tests {
         assert!(!implicit_start_allowed(TokenElevationTypeFull));
     }
 
+    /// The vectors a host service checks its own derivation against.
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("windows_vectors.json")).unwrap()
+    }
+
+    #[test]
+    fn pipe_names_follow_the_shared_vectors() {
+        for v in vectors()["pipes"].as_array().unwrap() {
+            let (sid, suffix) = (v["sid"].as_str().unwrap(), v["suffix"].as_str().unwrap());
+            assert_eq!(pipe_name("nearshell", sid, suffix), Path::new(v["pipe"].as_str().unwrap()), "{v}");
+        }
+    }
+
     #[test]
     fn a_root_is_private_to_the_user_system_and_administrators() {
-        let me = "S-1-5-21-1-2-3-1001";
-        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(acl_ok(me, me, &v(&[SYSTEM, me])));
-        assert!(acl_ok(me, ADMINISTRATORS, &v(&[SYSTEM, ADMINISTRATORS, me])));
-        assert!(!acl_ok(me, "S-1-5-21-1-2-3-1002", &v(&[me])), "another user owns it");
-        assert!(!acl_ok(me, SYSTEM, &v(&[me])), "SYSTEM is not an owner we expect");
-        for other in ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-21-1-2-3-1002", "ace-type-9"] {
-            assert!(!acl_ok(me, me, &v(&[me, other])), "{other}");
+        assert_eq!((SYSTEM, ADMINISTRATORS), ("S-1-5-18", "S-1-5-32-544"));
+        let roots = vectors()["roots"].as_array().unwrap().clone();
+        assert!(roots.len() >= 9);
+        for v in roots {
+            let allowed: Vec<String> = serde_json::from_value(v["allowed"].clone()).unwrap();
+            let got = acl_ok(v["user"].as_str().unwrap(), v["owner"].as_str().unwrap(), &allowed);
+            assert_eq!(got, v["ok"].as_bool().unwrap(), "{v}");
         }
     }
 

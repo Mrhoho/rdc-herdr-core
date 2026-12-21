@@ -962,6 +962,54 @@ pub fn account_home() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Where Nearshell's build of `bundle` lives: `<home>/.local/share/nearshell/<bundle>`
+/// (home from the account database) and `/tmp/nearshell-<uid>-<suffix>/c.sock`.
+/// An error is a message and a hint.
+#[cfg(all(feature = "nearshell", not(feature = "managed"), not(feature = "nearshell-test")))]
+pub fn nearshell_place(bundle: &str, suffix: &str) -> Result<(PathBuf, PathBuf), (String, &'static str)> {
+    let home = account_home().map_err(|_| {
+        ("this account has no usable home in the account database".to_string(), "check `getent passwd $(id -u)`")
+    })?;
+    Ok((nearshell_root_in(&home, bundle), managed_socket_dir(suffix).join("c.sock")))
+}
+
+/// `<home>/.local/share/nearshell/<bundle-id>`: Release and every Dev bundle apart.
+#[cfg(all(feature = "nearshell", not(feature = "managed")))]
+#[cfg_attr(feature = "nearshell-test", allow(dead_code))]
+pub fn nearshell_root_in(home: &Path, bundle: &str) -> PathBuf {
+    home.join(".local/share/nearshell").join(bundle)
+}
+
+/// The socket's folder is private: predictable in /tmp, another account can
+/// take the name first. Refused, never repaired.
+#[cfg(all(feature = "nearshell", not(feature = "managed")))]
+pub fn nearshell_private(_root: &Path, socket: &Path) -> Result<(), crate::rpc::RpcError> {
+    let dir = socket.parent().expect("socket has a parent");
+    managed_private_dir(dir).map_err(|_| {
+        crate::rpc::RpcError::new(
+            "nearshell_socket_dir",
+            format!("{} is not a private directory of this account", dir.display()),
+            "it must be a real directory you own with mode 0700; remove what is there (or ask an administrator), then retry",
+        )
+    })
+}
+
+/// Puts an install's staged copy in place: one rename.
+#[cfg(all(feature = "nearshell", not(feature = "managed")))]
+pub fn put_landed(staged: &Path, _bin: &Path, dest: &Path) -> io::Result<()> {
+    std::fs::rename(staged, dest)
+}
+
+/// Installs move nothing aside on Unix (a rename replaces a running file).
+#[cfg(all(feature = "nearshell", not(feature = "managed")))]
+pub fn sweep_aside(_bin: &Path) {}
+
+/// A test build's socket: inside its scratch root.
+#[cfg(feature = "nearshell-test")]
+pub fn nearshell_test_socket(root: &Path) -> io::Result<PathBuf> {
+    Ok(root.join("run/c.sock"))
+}
+
 #[cfg(all(feature = "nearshell", not(feature = "nearshell-test")))]
 pub fn managed_socket_dir(suffix: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/nearshell-{}-{suffix}", unsafe { libc::getuid() }))

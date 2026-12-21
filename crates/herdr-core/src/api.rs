@@ -33,9 +33,6 @@ pub const FEATURES: &[&str] = &[
     // Kept as a compatibility token: Nearshell's apps require it in the hello.
     "machine-events",
     "history-segments",
-    // Reads `wire::END` (Windows: pipes can't half-close).
-    #[cfg(windows)]
-    "input-end",
     #[cfg(feature = "nearshell")]
     "agents",
     #[cfg(feature = "nearshell")]
@@ -317,7 +314,13 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         core: core.info.clone(),
         framed: p.framed,
         methods: METHOD_NAMES.iter().map(|m| m.to_string()).collect(),
-        features: FEATURES.iter().map(|f| f.to_string()).collect(),
+        // Windows: `input-end`, it reads `wire::END` (pipes can't half-close).
+        features: FEATURES
+            .iter()
+            .copied()
+            .chain(crate::platform::INPUT_END_FRAME.then_some("input-end"))
+            .map(String::from)
+            .collect(),
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
