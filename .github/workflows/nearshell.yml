@@ -368,6 +368,10 @@ jobs:
           $reply = '{"jsonrpc":"2.0","id":1,"method":"terminal.list"}' | & $nhc connect | Out-String
           $reply
           if (-not ($reply -match '"result"')) { throw "no reply over the pipe" }
+          # What it says of this system: Windows; the systemd fields null.
+          $hello = '{"jsonrpc":"2.0","id":1,"method":"hello","params":{}}' | & $nhc connect | Out-String
+          $hello
+          if (-not ($hello -match '"platform":"windows"') -or -not ($hello -match '"keeps_running_after_logout":null')) { throw "hello does not name Windows" }
           & $nhc server stop
           if ($LASTEXITCODE) { throw "stop failed" }
       # Where a step runs: what decides whether it may start a core (the
@@ -532,14 +536,15 @@ jobs:
         env:
           HC_TEST_EXE_TARGET_ENV: gnu
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --test windows --test history --test input_end --no-run
+          $suites = "windows", "history", "input_end", "windows_keys", "platform_facts"
+          cargo test --locked --target x86_64-pc-windows-msvc @($suites | ForEach-Object { "--test", $_ }) --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"
           scripts/fetch-conpty.ps1 -Dest $dir
           Copy-Item -Force xbuild/default/herdr-core.exe "$dir/herdr-core.exe"
           (Get-FileHash "$dir/herdr-core.exe").Hash
           $failed = @()
-          foreach ($name in "windows", "history", "input_end") {
+          foreach ($name in $suites) {
             $t = Get-ChildItem "$dir/deps/$name-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             & $t.FullName --test-threads 2
             if ($LASTEXITCODE) { $failed += $name }

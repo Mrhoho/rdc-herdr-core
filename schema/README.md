@@ -82,8 +82,16 @@ before. Other cores ignore END like any unknown channel-0 kind.
 (the current screen, optional history, the latest status report and title,
 and `CSI ?9001h` or `l`: whether the program asked for win32-input-mode,
 as Windows' ConPTY does when it starts), then the program's raw output,
-minus terminal queries the core already answered. The core never encodes
-keys: a viewer that honors 9001 sends key events in that format itself.
+minus terminal queries the core already answered. A viewer that honors 9001
+sends its own keys as key events in that format; the core encodes only the
+keys it types itself (`terminal.keys`, `terminal.interrupt`, template keys),
+as `crates/herdr-core/src/keys_win32_vectors.json` lists. On a 9001 terminal
+every first paint and repaint starts with `CSI ?1049h CSI =0;1u CSI ?1049l
+CSI =0;1u`: no kitty key flags on either screen but the ones it then sets.
+When a program that set kitty key flags has ended and its shell is back, the
+core clears them: `CSI =0;1u` on the stream for the screen a viewer shows,
+and a repaint when the other screen had them too (never a switch of screens
+on the stream).
 The viewer sends keys as DATA on the same channel, and RESIZE,
 FOCUS and FACTS as it changes. The last active viewer sets the size
 (active: it attached, typed, resized or gained focus); `observe` viewers never type or resize.

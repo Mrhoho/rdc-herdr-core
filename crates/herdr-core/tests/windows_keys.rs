@@ -1,0 +1,250 @@
+#![cfg(windows)]
+//! Windows keys end to end: what reaches programs on ConPTY when the core
+//! types keys into a terminal whose program asked for win32-input-mode
+//! (DEC 9001, every ConPTY terminal), and the kitty key flags a killed
+//! program leaves behind.
+
+mod common;
+
+use common::framed::Viewer;
+use common::*;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// A program on this machine's PATH (the core's cleared one lacks these).
+fn tool(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{name}.exe")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("{name}.exe is not on PATH"))
+        .display()
+        .to_string()
+}
+
+fn helper() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("windows_keys_helper.py").display().to_string()
+}
+
+/// A session sampling foregrounds every 100 ms.
+fn session() -> Session {
+    let mut s = Session::new();
+    s.env.push(("HC_FOREGROUND_MS".into(), "100".into()));
+    s
+}
+
+fn front_pid(s: &Session, t: &str) -> i64 {
+    get(s, t)["foreground"]["pid"].as_i64().unwrap_or(-1)
+}
+
+fn program_pid(s: &Session, t: &str) -> i64 {
+    get(s, t)["pid"].as_i64().unwrap()
+}
+
+/// The helper's `keys` mode in a new terminal, ready; its log.
+fn reader(s: &Session, kind: &str, extra: &[&str]) -> (String, PathBuf) {
+    let log = s.root.join(format!("keys-{kind}-{}.log", extra.join("-")));
+    let (python, helper, log_arg) = (tool("python"), helper(), log.display().to_string());
+    let mut argv = vec![python.as_str(), "-u", helper.as_str(), "keys", log_arg.as_str(), kind];
+    argv.extend(extra);
+    let t = run(s, &argv);
+    wait_until("the reader ready", || text(s, &t).contains("ready"));
+    (t, log)
+}
+
+/// The key-down records logged, waiting until there are `n`.
+fn downs(log: &Path, n: usize) -> Vec<Value> {
+    let read = || -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["down"] == true)
+            .collect()
+    };
+    let start = Instant::now();
+    while read().len() < n && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rows = read();
+    assert!(rows.len() >= n, "{n} keys pressed, {} logged: {rows:?}", rows.len());
+    rows
+}
+
+const SHIFT: u64 = 1;
+const CTRL: u64 = 2;
+const ALT: u64 = 4;
+
+/// A record's virtual key, Shift/Ctrl/Alt as held (either side), character.
+fn key(row: &Value) -> (u64, u64, u64) {
+    let cs = row["cs"].as_u64().unwrap();
+    let held = [(0x10, SHIFT), (0xc, CTRL), (0x3, ALT)].iter().filter(|(bits, _)| cs & bits != 0).map(|(_, m)| m).sum();
+    (row["vk"].as_u64().unwrap(), held, row["ch"].as_u64().unwrap())
+}
+
+/// What a VT input mode program read, as text.
+fn chars(rows: &[Value]) -> String {
+    let units: Vec<u16> = rows.iter().map(|r| r["ch"].as_u64().unwrap() as u16).filter(|c| *c != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[test]
+fn keys_reach_a_program_reading_console_records_as_typed() {
+    let s = session();
+    let (t, log) = reader(&s, "console", &[]);
+    for keys in [&["esc"][..], &["alt+backspace"], &["shift+enter"], &["esc", "enter"], &["ctrl+space"], &["ctrl+/"]] {
+        s.json(&[&["keys", &t][..], keys].concat());
+    }
+    let got: Vec<_> = downs(&log, 7).iter().map(key).collect();
+    assert_eq!(
+        got,
+        [
+            (27, 0, 27),
+            (8, ALT, 8),
+            (13, SHIFT, 13),
+            // Esc, then an Enter that is not Alt+Enter.
+            (27, 0, 27),
+            (13, 0, 13),
+            (32, CTRL, 0),
+            (191, CTRL, 31),
+        ]
+    );
+}
+
+#[test]
+fn keys_reach_a_program_in_vt_input_mode() {
+    let s = session();
+    let (t, log) = reader(&s, "vt", &[]);
+    s.json(&["keys", &t, "esc"]);
+    downs(&log, 1);
+    s.json(&["keys", &t, "alt+backspace"]);
+    downs(&log, 3);
+    s.json(&["keys", &t, "ctrl+enter", "enter"]);
+    assert_eq!(chars(&downs(&log, 5)), "\x1b\x1b\x7f\n\r");
+}
+
+#[test]
+fn a_program_that_asked_for_kitty_keys_still_gets_them() {
+    let s = session();
+    let (t, log) = reader(&s, "vt", &["kitty"]);
+    s.json(&["keys", &t, "esc", "shift+enter"]);
+    let want = "\x1b[27u\x1b[13;2u";
+    assert_eq!(chars(&downs(&log, want.len())), want);
+}
+
+#[test]
+fn interrupt_gives_a_program_that_reports_status_esc() {
+    let s = session();
+    let (t, log) = reader(&s, "console", &["report"]);
+    wait_until("its status", || get(&s, &t)["status"]["state"] == "working");
+    let out = s.json(&["interrupt", &t, "--timeout", "0.5"]);
+    assert_eq!(out["key"], "esc", "{out}");
+    assert_eq!(key(&downs(&log, 1)[0]), (27, 0, 27));
+}
+
+/// A shell at its prompt, attached.
+fn shell(s: &Session, argv: &[String]) -> (String, Viewer) {
+    let t = run(s, &argv.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut v = Viewer::attach(s, &t, 100, 30, json!({}));
+    v.until("the prompt", |v| v.text().contains('>'));
+    (t, v)
+}
+
+fn pwsh() -> Vec<String> {
+    vec![tool("pwsh"), "-NoLogo".into(), "-NoProfile".into()]
+}
+
+/// Starts `ping -t` and stops it with `stop`; the shell is back in front.
+fn ping_stopped_by(s: &Session, t: &str, stop: impl FnOnce()) {
+    let shell = program_pid(s, t);
+    let before = text(s, t).matches("Reply from").count();
+    s.json(&["send", t, "ping -t 127.0.0.1"]);
+    wait_until("ping in front", || front_pid(s, t) != shell);
+    wait_until("ping replying", || text(s, t).matches("Reply from").count() >= before + 2);
+    stop();
+    wait_until("the shell back in front", || front_pid(s, t) == shell);
+}
+
+/// Measured: a win32-input-mode Ctrl+C and a VT 0x03 both stop a program
+/// that leaves Ctrl+C to Windows (`ping -t`), in pwsh and in cmd. The core
+/// sends the first, for `interrupt` and `keys ctrl+c` alike.
+#[test]
+fn interrupt_and_ctrl_c_stop_ping_in_pwsh_and_cmd() {
+    for argv in [pwsh(), vec!["cmd.exe".into()]] {
+        let s = session();
+        let (t, mut v) = shell(&s, &argv);
+        ping_stopped_by(&s, &t, || {
+            let out = s.json(&["interrupt", &t, "--timeout", "5"]);
+            assert_eq!((out["key"].as_str(), out["outcome"].as_str()), (Some("ctrl+c"), Some("stopped")), "{out}");
+        });
+        ping_stopped_by(&s, &t, || {
+            s.json(&["keys", &t, "ctrl+c"]);
+        });
+        ping_stopped_by(&s, &t, || v.typed(b"\x03"));
+    }
+}
+
+/// `CSI > … u` or `CSI = … u` in `raw`: kitty key flags set.
+fn sets_kitty_flags(raw: &[u8]) -> bool {
+    let raw = String::from_utf8_lossy(raw);
+    raw.match_indices("\x1b[").any(|(i, _)| {
+        let rest = &raw[i + 2..];
+        (rest.starts_with('>') || rest.starts_with('='))
+            && rest[1..].trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').starts_with('u')
+    })
+}
+
+#[test]
+fn shells_ask_for_win32_input_and_set_no_kitty_flags() {
+    let powershell = vec!["powershell.exe".into(), "-NoLogo".into(), "-NoProfile".into()];
+    for argv in [pwsh(), vec!["cmd.exe".into()], powershell] {
+        let s = session();
+        let (t, mut v) = shell(&s, &argv);
+        s.json(&["send", &t, "echo typed-line"]);
+        v.until("the echo", |v| v.text().matches("typed-line").count() >= 2);
+        s.json(&["keys", &t, "esc", "up", "esc"]);
+        v.drain(Duration::from_millis(500));
+        assert!(String::from_utf8_lossy(&v.raw).contains("\x1b[?9001h"), "{}", argv[0]);
+        assert!(!sets_kitty_flags(&v.raw), "{}: {:?}", argv[0], String::from_utf8_lossy(&v.raw));
+        assert_eq!((v.screen.kitty_flags(), v.screen.other_kitty_flags()), (0, 0), "{}", argv[0]);
+    }
+}
+
+/// A program that asked for kitty keys was killed: once pwsh is back in
+/// front, both screens' flags are cleared, in the core and in a viewer
+/// (which stays on the screen it shows), and keys reach pwsh as keys.
+#[test]
+fn kitty_flags_a_killed_program_left_are_cleared_when_pwsh_is_back() {
+    let s = session();
+    let (t, mut v) = shell(&s, &pwsh());
+    let shell_pid = program_pid(&s, &t);
+    s.json(&["send", &t, &format!("& '{}' -u '{}' push alt", tool("python"), helper())]);
+    v.until("flags on both screens", |v| v.screen.kitty_flags() == 3 && v.screen.other_kitty_flags() == 1);
+    wait_until("the program in front", || front_pid(&s, &t) != shell_pid);
+    let pushed = front_pid(&s, &t);
+    // While it runs, they stay.
+    v.drain(Duration::from_millis(800));
+    assert_eq!((v.screen.kitty_flags(), v.screen.other_kitty_flags()), (3, 1));
+    let out = std::process::Command::new("taskkill").args(["/F", "/PID", &pushed.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    wait_until("pwsh back in front", || front_pid(&s, &t) == shell_pid);
+    v.until("flags cleared", |v| v.screen.kitty_flags() == 0 && v.screen.other_kitty_flags() == 0);
+    // A new viewer sees the core's screens: no flags, and the screen the
+    // first one shows (clearing switched nobody's).
+    let mut fresh = Viewer::attach(&s, &t, 100, 30, json!({}));
+    fresh.until("the first paint", |f| f.received > 0);
+    fresh.drain(Duration::from_millis(300));
+    v.drain(Duration::from_millis(300));
+    assert_eq!((fresh.screen.kitty_flags(), fresh.screen.other_kitty_flags()), (0, 0));
+    assert_eq!(fresh.screen.alt_screen(), v.screen.alt_screen());
+    // Esc and Ctrl+C reach pwsh as keys again, not as text.
+    s.json(&["keys", &t, "esc"]);
+    s.json(&["send", &t, "echo after-clear"]);
+    wait_until("the echo", || text(&s, &t).matches("after-clear").count() >= 2);
+    ping_stopped_by(&s, &t, || {
+        s.json(&["keys", &t, "ctrl+c"]);
+    });
+    let screen = text(&s, &t);
+    assert!(!screen.contains("27u") && !screen.contains("99;5u"), "{screen}");
+}

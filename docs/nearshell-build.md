@@ -171,6 +171,26 @@ core 与 holder 启动时关掉本进程的执行速度限速（`SetProcessInfor
 
 命名管道不能半关。Windows core 在 hello 的 `features` 里列出 `input-end`，读通道 0 的 `END` 帧（kind 7，空负载）并与半关同样处理；`nhc connect` 在 framed 输入于帧边界结束且 core 列出该特性时发 `END`，然后读到 core 关闭为止，否则照旧在答复收齐后断开。见 `schema/README.md`。
 
+### 按键（win32-input-mode）
+
+ConPTY 在每个终端开头请求 win32-input-mode（`CSI ?9001h`），core 记在终端上（`win32_input`）。随包 ConPTY 对这类终端把 VT 字节再翻成按键：Esc 与 Alt+Backspace 到不了读控制台记录的程序，Shift+Enter 丢掉 Shift，Ctrl+Space、Ctrl+/ 变成别的键。所以 core 自己发的按键（`terminal.keys`、`terminal.interrupt`、模板的提交与停止键）按下面选编码：
+
+1. 程序推了 kitty 键盘标志：照旧按 kitty 编码（Ghostty 编码器）。
+2. 否则终端开着 9001：具名键（Enter、Esc、Tab、Backspace、方向、Home/End、Insert/Delete、PageUp/PageDown、F1–F12）与带 Ctrl 或 Alt 的键发 9001 按键事件 `CSI Vk;Sc;Uc;Kd;Cs;Rc _`，按下、抬起各一个（美式布局的虚拟键码与扫描码；`Uc` 是 Windows 对该键与所按 Shift、Ctrl 给出的字符，Alt 不加字符；`Cs` 为 Shift 0x10、左 Ctrl 0x8、左 Alt 0x2、扩展键 0x100）。不带 Ctrl/Alt 的可打印字符（含 Shift 得到的大写与符号）仍按 UTF-8 文本发；带 Super 的键没有对应事件，按 VT 发。
+3. 否则照旧发 VT 字节。
+
+全部键的字节见 `crates/herdr-core/src/keys_win32_vectors.json`（客户端共用；`measured` 为在 Windows 上实测读对的键，其余由 Windows 单元测试与 `MapVirtualKeyExW`/`ToUnicodeEx` 核对）。查看端自己发的按键不经过这里。
+
+Ctrl+C：Windows CI 实测 9001 的 Ctrl+C 事件与 VT 的 `0x03` 都能打断 pwsh 与 cmd 里的 `ping -t`（交给 Windows 处理 Ctrl+C 的程序），所以 Ctrl+C 不单列例外，同样发 9001 事件（`tests/windows_keys.rs`）。
+
+kitty 标志残留：程序推了 kitty 标志后被杀或崩溃、没有弹出，标志会留在屏幕上，回到的 pwsh、cmd、Windows PowerShell 会把 Esc 读成文字。只对开着 9001 的终端：core 记下推标志后第一次采样时在前台的程序（pid 与创建时间）；该程序已退出、且前台回到终端自己的 shell（根 shell，在提示符处）时，在解析处于两个序列之间、且没有在拼接读取时，清掉 core 两屏的 kitty 标志（模式 47 切屏，内容与光标不变）。查看端：在线只发作用于当前屏的 `CSI =0;1u`，不切屏；另一屏也有标志（或在线那条没发出去）时再排一次整帧重绘（`Resync`），9001 终端的整帧重绘一律以 `CSI ?1049h CSI =0;1u CSI ?1049l CSI =0;1u` 开头，清掉两屏后再画出 core 的状态。推标志时前台就是 shell（推的程序已在一次采样内结束，或 shell 不等它）时不知道是谁推的，不清；推标志的程序还在而前台短暂回到 shell 时也不清。实测 pwsh、cmd、Windows PowerShell 自己不推 kitty 标志。Linux 与 macOS 上 shell 会自己推（fish），不清。
+
+shell 的判定（Windows）：pwsh 与 powershell 带 `-Command`/`-c`、`-File`/`-f`、`-EncodedCommand`/`-e`、`-CommandWithArgs`/`-cwa`（不分大小写、`-` 或 `/`、可带 `:值`，接受无歧义的前缀缩写）或带一个不是参数的词时不算根 shell，同时带 `-NoExit` 仍算；`-NoLogo`、`-NoProfile`、`-ExecutionPolicy <值>` 等不影响；认不出的参数判为不是根。cmd 带 `/c`、`/r` 不算，`/k` 仍算。
+
+### 平台事实
+
+`hello` 与 `server.status` 多两个字段：`platform`（`linux`、`macos`、`windows`）与 `ends_at_logout`（core 及其程序是否随用户注销结束）。Linux 取 `keeps_running_after_logout` 的反（未知时为 null）；Windows 按 core 所在会话：登录会话（会话号非 0，登录任务起的 core 即此）为 true，会话 0 为 false；macOS 为 null。Windows 上 `keeps_running_after_logout` 与 `logout_linger_user` 仍为 null（它们是 systemd 的 linger）。
+
 ### 构建与 CI
 
 ```sh
@@ -180,7 +200,7 @@ python3 -B scripts/build-windows.py --commit "$(git rev-parse HEAD)" --patchset 
 
 驱动用与 `build-remote.py` 相同的干净快照与身份规则，构建前断言工具链版本（同一个 Zig 既编 Ghostty 又做链接），以 `cargo zigbuild` 编 `x86_64-pc-windows-gnu` 的 `nhc.exe`，用 `scripts/check-imports.py --env gnu` 检查导入表（普通与延迟加载，DLL 须在写死的 Windows 自带名单内；MinGW 另许 UCRT；VC++ 与 MinGW 运行库一律拒绝），放上 ConPTY（`fetch-conpty.py`），写 `manifest.json`（`os`、`target`、`build`、`executed:false`、各文件 sha256、导入的 DLL、源码、驱动 hash、工具链、profile）。
 
-CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022 与 windows-2025 两项矩阵；后者与 Windows 11 24H2 同一代码基，在其上跑的部分只覆盖那一代内核与 ConPTY 的产品冒烟和单元测试，不代替 Windows 11 桌面）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、打印步骤进程的起 core 依据（令牌组、会话号、提升类型、直属 job 的限制位）、产品的起 core 规则（三种 job 与一个 S4U 任务里的 `ls`、`server start`、`serve`、`server restart --fresh` 被拒且没有 core）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的上游 `tests/windows.rs` 与 `tests/windows_nearshell.rs`。后一项（集成测试）只在 windows-2022 上跑：它在 runner 上以 MSVC 目标编测试框架，windows-2025 镜像的 Visual Studio（18，MSVC 14.52）的 STL 要求 Clang 22，Zig 0.16 自带的 Clang 编不过 ghostty 的 simdutf。
+CI：`windows-build`（Linux）按 `build-windows.py --pins` 装工具链，编产品 `nhc.exe`、默认与 `nearshell-test` 的 `herdr-core.exe`、lib 单元测试；`windows-test`（windows-2022 与 windows-2025 两项矩阵；后者与 Windows 11 24H2 同一代码基，在其上跑的部分只覆盖那一代内核与 ConPTY 的产品冒烟和单元测试，不代替 Windows 11 桌面）做导入表检查、产品冒烟（`--version`、`build-info`、ConPTY 下起终端、经管道连接、停止）、打印步骤进程的起 core 依据（令牌组、会话号、提升类型、直属 job 的限制位）、产品的起 core 规则（三种 job 与一个 S4U 任务里的 `ls`、`server start`、`serve`、`server restart --fresh` 被拒且没有 core）、MinGW 单元测试（含临时第二账户的抢注测试），并把交叉编出的 exe 换入本机编的集成测试（默认 exe：`windows`、`history`、`input_end`、`windows_keys`、`platform_facts`；`nearshell-test` exe：`windows_nearshell`、`layout`、`notify`、`agents`）。后一项（集成测试）只在 windows-2022 上跑：它在 runner 上以 MSVC 目标编测试框架，windows-2025 镜像的 Visual Studio（18，MSVC 14.52）的 STL 要求 Clang 22，Zig 0.16 自带的 Clang 编不过 ghostty 的 simdutf。
 
 ## 远端 core 的安装（`nhc install`）
 
@@ -527,6 +547,21 @@ Argument words are read up to 8, from at most 256 KiB (macOS) or 16 KiB
 (Linux), the environment never. `tests/agents.rs` covers wrappers, script
 runtimes, exec, an agent ending under its wrapper and the prompt on both
 (managed-test on macOS, `check-remote.sh` on Linux).
+
+Windows has no process groups: what is in front is the newest live child of
+the terminal's shell (console hosts aside), else the shell. Names and script
+paths are split at `\` and `/` alike, mixed or doubled as npm's shims write
+them. npm installs an agent as a package that `node.exe` runs (behind a cmd
+or a pwsh shim, which start node themselves): when the script's own name is
+not in the catalog, the package after its last `node_modules`
+(`@anthropic-ai/claude-code`, `@openai/codex`, any case) names the agent. A
+node launcher that starts a native program (Codex) stays in front and is
+named by its script. A walk's child must have started after its parent (a
+reused pid is another process's), and reads at most 64 processes.
+`instance`'s start is the creation time (100 ns since 1601). These rules
+follow programs written to behave like npm's shims and launchers on
+Windows CI (`tests/agents.rs`); they are not checked against real Claude
+Code or Codex.
 
 ## Agent notifications
 
