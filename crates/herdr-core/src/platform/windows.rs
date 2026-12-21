@@ -277,13 +277,19 @@ pub struct Listener {
 }
 
 pub fn may_autostart(explicit: bool) -> Result<(), crate::rpc::RpcError> {
-    if explicit {
-        return Ok(());
-    }
-    super::windows_session::check_autostart()?;
+    // Nearshell: one rule, implicit or explicit, before upstream's ssh check.
     #[cfg(feature = "nearshell")]
-    super::windows_nearshell::may_start_core()?;
-    Ok(())
+    {
+        let _ = explicit;
+        super::start_refusal().map_or(Ok(()), Err)
+    }
+    #[cfg(not(feature = "nearshell"))]
+    {
+        if explicit {
+            return Ok(());
+        }
+        super::windows_session::check_autostart()
+    }
 }
 
 pub fn status_may_start_core() -> bool {

@@ -308,3 +308,214 @@ fn concurrent_installs_take_turns_and_never_leave_an_older_build() {
     }
     eventually("the newer build in place", || (build_info(&w.installed()) == cur_b).then_some(()));
 }
+
+// --- Who may start the core -----------------------------------------------
+//
+// A test build takes where it runs from NEARSHELL_TEST_START_CONTEXT
+// (`<interactive>:<session>:<elevation>[:<job flags>]`, or `@<file>`): the
+// product reads the same from its token and job.
+
+/// An administrator over ssh: no INTERACTIVE, session 0, not split.
+const SSH: &str = "0:0:default";
+
+impl Core {
+    /// A root no core runs in yet.
+    fn empty() -> Core {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ns-refused-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Core { root }
+    }
+
+    /// The command, run from `context`.
+    fn from(&self, context: &str) -> Command {
+        let mut cmd = self.cmd();
+        cmd.env("NEARSHELL_TEST_START_CONTEXT", context);
+        cmd
+    }
+
+    fn json_from(&self, context: &str, args: &[&str]) -> Value {
+        let out = self.from(context).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn error_from(&self, context: &str, args: &[&str]) -> Value {
+        error(self.from(context).arg("--json").args(args).output().unwrap())
+    }
+
+    /// `serve` run from `context`: what it said on exiting; None when it
+    /// still served after 10 s (stopped then).
+    fn serve_from(&self, context: &str) -> Option<Output> {
+        let mut serve =
+            self.from(context).args(["--json", "serve"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if serve.try_wait().unwrap().is_some() {
+                return Some(serve.wait_with_output().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = serve.kill();
+        let _ = serve.wait();
+        None
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.join(r"state\herdr-core\default")
+    }
+
+    /// The core's pid, if one answers.
+    fn core_pid(&self) -> Option<Value> {
+        let out = self.cmd().args(["--json", "server", "status"]).output().unwrap();
+        out.status.success().then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap()["pid"].clone())
+    }
+}
+
+#[test]
+fn from_where_a_core_may_not_start_none_starts() {
+    let core = Core::empty();
+    // ssh; an administrator's elevated window; an interactive logon made from session 0.
+    for context in [SSH, "1:1:full", "1:0:limited"] {
+        for args in [&["ls"][..], &["server", "start"], &["server", "restart"]] {
+            let started = Instant::now();
+            let e = core.error_from(context, args);
+            assert_eq!(e["kind"], "core_unavailable", "{context} {args:?}: {e}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{context} {args:?}: told after {:?}",
+                started.elapsed()
+            );
+        }
+        // --fresh is refused before it writes this shell's environment for the next core.
+        let e = core.error_from(context, &["server", "restart", "--fresh"]);
+        assert_eq!(e["kind"], "core_unavailable", "{context}: {e}");
+        assert!(!core.state().join("restart-env.json").exists(), "{context}: --fresh wrote its environment");
+        // Serve itself refuses, however it was started: its code on stderr, nothing served.
+        let out = core.serve_from(context).unwrap_or_else(|| panic!("{context}: serve ran"));
+        assert_eq!(error(out)["kind"], "core_unavailable", "{context}");
+        assert!(core.core_pid().is_none(), "{context}: a core started");
+    }
+    // A job that would keep a started core and end it on closing: refused at once.
+    let e = core.error_from("1:1:limited:2000", &["ls"]);
+    assert_eq!(e["kind"], "core_job_bound", "{e}");
+    // A core in a job that ends it on closing does not serve, however it got in.
+    for job in ["2000", "2800", "3000"] {
+        let out = core.serve_from(&format!("1:1:limited:{job}")).unwrap_or_else(|| panic!("{job}: serve ran"));
+        assert_eq!(error(out)["kind"], "core_job_bound", "{job}");
+    }
+    assert!(core.core_pid().is_none());
+    // From the desktop it starts.
+    core.json(&["server", "start"]);
+}
+
+#[test]
+fn from_where_a_core_may_not_start_a_running_one_is_used_and_handed_over() {
+    let core = Core::new();
+    let address = core.run(&PING);
+    let pid = core.json(&["get", &address])["pid"].clone();
+    let first = core.core_pid().unwrap();
+    // It is there: connecting, listing and asking start nothing.
+    assert_eq!(core.json_from(SSH, &["server", "start"])["pid"], first);
+    assert!(core.json_from(SSH, &["ls"])["terminals"].as_array().is_some_and(|t| t.len() == 1));
+    // --fresh would give the next core this shell's environment: refused, the core untouched.
+    let e = core.error_from(SSH, &["server", "restart", "--fresh"]);
+    assert_eq!(e["kind"], "core_unavailable", "{e}");
+    assert_eq!(core.core_pid(), Some(first.clone()));
+    // A restart hands over: the holder starts the next core, the terminal lives on.
+    let next = core.json_from(SSH, &["server", "restart"]);
+    assert_ne!(next["pid"], first, "{next}");
+    let kept = core.json(&["get", &address]);
+    assert_eq!((&kept["state"], &kept["pid"]), (&json!("live"), &pid), "the terminal outlived the handover");
+}
+
+#[test]
+fn a_core_with_no_terminal_handed_over_waits_for_the_next_connection() {
+    let core = Core::new();
+    let stopped = core.json_from(SSH, &["server", "restart"]);
+    assert_eq!(stopped, json!({"stopped": true, "starts_on_next_connection": true}));
+    assert!(core.core_pid().is_none());
+    core.json(&["ls"]);
+    assert!(core.core_pid().is_some());
+}
+
+#[test]
+fn a_holder_that_may_not_start_a_core_stops_trying() {
+    let core = Core::empty();
+    let context = core.root.with_extension("context");
+    std::fs::write(&context, "1:1:limited").unwrap();
+    let from_file = format!("@{}", context.display());
+    let started = core.json_from(&from_file, &["run", "--bg", PING[0], PING[1], PING[2], PING[3]]);
+    let address = started["address"].as_str().unwrap().to_string();
+    let pid = core.json(&["get", &address])["pid"].clone();
+    // The core and its holder now run where none may start; the core goes.
+    std::fs::write(&context, SSH).unwrap();
+    let core_pid = core.core_pid().unwrap();
+    let kill = Command::new("taskkill").args(["/F", "/PID", &core_pid.to_string()]).output().unwrap();
+    assert!(kill.status.success(), "{kill:?}");
+    let log = core.state().join("holder.log");
+    wait_until("the holder's refusal", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("core_unavailable") && l.contains("not trying again"))
+    });
+    // It does not try again, even once it could: its next try would be 6 s on.
+    std::fs::write(&context, "1:1:limited").unwrap();
+    std::thread::sleep(Duration::from_secs(9));
+    assert!(core.core_pid().is_none(), "the holder started a core after its refusal");
+    // A core started where one may adopts its terminal.
+    core.json(&["server", "start"]);
+    let kept = core.json(&["get", &address]);
+    assert_eq!((&kept["state"], &kept["pid"]), (&json!("live"), &pid), "the terminal waited for a core");
+    let _ = std::fs::remove_file(&context);
+}
+
+#[test]
+#[ignore = "the CI job supplies builds of differing identity (NEARSHELL_REMOTE_TEST_BINS)"]
+fn an_install_from_where_a_core_may_not_start_hands_over_to_the_holder() {
+    let [(cur, cur_b), (old, old_b), _, _] = variants();
+    // A terminal on the old core: its holder starts the new one from <root>\bin.
+    let w = World::empty(&cur);
+    value(land(&w, &old, 1));
+    let t = installed(&w, &["run", "--bg", PING[0], PING[1], PING[2], PING[3]]);
+    let address = t["address"].as_str().unwrap().to_string();
+    let pid = installed(&w, &["get", &address])["pid"].clone();
+    let old_core = installed(&w, &["server", "status"])["pid"].clone();
+    let updated = value(land_from(&w, &cur, 2, SSH));
+    assert_eq!(
+        updated,
+        json!({"build": cur_b, "was": old_b, "replaced": true, "restarted": true, "handover": "holder"})
+    );
+    let now = installed(&w, &["server", "status"]);
+    assert_eq!(now["build"], cur_b);
+    assert_ne!(now["pid"], old_core);
+    let kept = installed(&w, &["get", &address]);
+    assert_eq!((&kept["state"], &kept["pid"]), (&json!("live"), &pid), "the terminal outlived the update");
+    // No terminal: no holder stays; the next connection starts the new build.
+    let w = World::empty(&cur);
+    value(land(&w, &old, 1));
+    installed(&w, &["server", "start"]);
+    let updated = value(land_from(&w, &cur, 2, SSH));
+    assert_eq!(
+        updated,
+        json!({"build": cur_b, "was": old_b, "replaced": true, "restarted": false, "handover": "next_connection"})
+    );
+    assert!(w.cli_as(&w.installed(), &["server", "status"]).status.code() != Some(0));
+    assert_eq!(installed(&w, &["server", "start"])["build"], cur_b);
+    installed(&w, &["server", "stop"]);
+}
+
+/// [`land`], from `context`.
+fn land_from(w: &World, bin: &Path, n: u32, context: &str) -> Output {
+    let staged = w.root.join("bin").join(format!("{}{n}", herdr_core::branding::STAGED_PREFIX));
+    let conpty = Path::new(NHC).parent().unwrap();
+    for file in LANDED {
+        let from = if file == "nhc.exe" { bin.to_path_buf() } else { conpty.join(file) };
+        std::fs::create_dir_all(staged.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(from, staged.join(file)).unwrap();
+    }
+    let exe = staged.join("nhc.exe");
+    let mut cmd = w.command(&exe);
+    cmd.env("NEARSHELL_TEST_START_CONTEXT", context);
+    cmd.args(["--json", "install", "--from", exe.to_str().unwrap(), "--expect", &expect(&build_info(bin))]);
+    cmd.output().unwrap()
+}

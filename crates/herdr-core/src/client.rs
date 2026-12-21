@@ -231,10 +231,21 @@ fn the_build_is_named_by_the_linkers_build_id() {
 }
 
 pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
+    start_core(paths, false)
+}
+
+/// A holder starting the core again: as [`spawn_core`], but its ConPTY need
+/// only be there (`platform::conpty_present`): the file it runs may be a
+/// newer build than the holder, with a ConPTY the holder does not pin.
+pub fn respawn_core(paths: &Paths) -> Result<(), RpcError> {
+    start_core(paths, true)
+}
+
+fn start_core(paths: &Paths, by_holder: bool) -> Result<(), RpcError> {
     // A managed core is its launch agent's to start. A test build without one
     // starts only on an explicit `server start` (as fixtures do), never here.
     #[cfg(feature = "managed")]
-    let _ = paths;
+    let _ = (paths, by_holder);
     #[cfg(feature = "managed")]
     return match crate::platform::macos_agent::label() {
         Some(label) => crate::platform::macos_agent::kickstart(&label, false),
@@ -242,12 +253,23 @@ pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
     };
     #[cfg(not(feature = "managed"))]
     {
+        // Who may start one (Windows Nearshell): at once, not after waiting for a core.
+        if let Some(refused) = platform::start_refusal() {
+            return Err(refused);
+        }
         let exe = EXE.get().cloned().map_or_else(std::env::current_exe, Ok);
         if let Ok(exe) = exe {
-            platform::conpty_ready(&platform::core_executable(&exe))?;
+            beside_core(&platform::core_executable(&exe), by_holder)?;
         }
         spawn_detached(paths, &["serve"], "core.log").map_err(|e| unavailable(format!("cannot start core: {e}")))
     }
+}
+
+/// What must sit beside the core `exe` before it is started: a client checks
+/// the ConPTY against its own build's pins, a holder only that it is there.
+#[cfg_attr(feature = "managed", allow(dead_code))]
+fn beside_core(exe: &std::path::Path, by_holder: bool) -> Result<(), RpcError> {
+    if by_holder { platform::conpty_present(exe) } else { platform::conpty_ready(exe) }
 }
 
 /// Starts `herdr-core <args>` on its own (Linux: as a user service), logging
@@ -285,6 +307,64 @@ pub fn spawn_detached(paths: &Paths, args: &[&str], log: &str) -> std::io::Resul
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
     platform::spawn_detached(cmd, log)
+}
+
+/// How long a handover waits for the holder: its restarts back off from its
+/// grace (3 s) up to 60 s apart, and the new core then has to come up.
+pub const HANDOVER_WAIT: Duration = Duration::from_secs(75);
+
+/// What came of a core here handing over (`server.restart`) from where this
+/// process may not start one: the holder starts the next core, with its own
+/// token, from where it was started.
+#[derive(Debug, PartialEq)]
+pub enum Handover {
+    /// A core answers again: its `server.status`.
+    Back(Value),
+    /// It ran no live terminal: its holder leaves with it, and the next
+    /// connection from where a core may start starts one.
+    NoHolder,
+    /// Its holder brought none back in time.
+    NotBack,
+}
+
+/// After a handover: none to wait for when the core ran no live terminal
+/// (`live`, from its status before), else the core `probe` finds answering
+/// again, for at most `wait`. A person at a terminal sees how long so far.
+pub fn await_handover(
+    live: u64,
+    wait: Duration,
+    mut probe: impl FnMut() -> Result<Option<Value>, RpcError>,
+) -> Result<Handover, RpcError> {
+    if live == 0 {
+        return Ok(Handover::NoHolder);
+    }
+    let start = Instant::now();
+    let mut told = Duration::ZERO;
+    let tell = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    loop {
+        if let Some(status) = probe()? {
+            return Ok(Handover::Back(status));
+        }
+        let waited = start.elapsed();
+        if waited >= wait {
+            return Ok(Handover::NotBack);
+        }
+        if tell && waited >= told + Duration::from_secs(5) {
+            told = waited;
+            eprintln!(
+                "waiting for the core's holder to start it again: {} s of at most {} s",
+                waited.as_secs(),
+                wait.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100).min(wait / 4));
+    }
+}
+
+/// The core here answering, if one is: its `server.status`. A core that is
+/// not ours to use is an error; one going away mid-call is none yet.
+pub fn status_if_running(paths: &Paths) -> Result<Option<Value>, RpcError> {
+    Ok(existing(paths)?.and_then(|stream| call(&stream, "server.status", json!({})).ok()))
 }
 
 /// How long a starting core or holder may take to answer. A busy machine (or
@@ -366,4 +446,66 @@ pub fn terminal_id() -> Option<String> {
     let own_core = std::env::var_os("HC_TERMINAL_SOCKET")
         .is_none_or(|s| Paths::from_env().is_ok_and(|p| p.socket.as_os_str() == s));
     std::env::var("HC_TERMINAL_ID").ok().filter(|_| own_core)
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+
+    #[test]
+    fn a_handover_waits_for_the_holder_to_bring_a_core_back() {
+        let mut tries = 0;
+        let came = await_handover(1, Duration::from_secs(10), || {
+            tries += 1;
+            Ok((tries == 3).then(|| json!({"pid": 7})))
+        });
+        assert_eq!((came, tries), (Ok(Handover::Back(json!({"pid": 7}))), 3));
+    }
+
+    #[test]
+    fn a_core_that_ran_no_live_terminal_leaves_no_holder_to_wait_for() {
+        let came = await_handover(0, Duration::from_secs(10), || panic!("waited for a holder that left"));
+        assert_eq!(came, Ok(Handover::NoHolder));
+    }
+
+    #[test]
+    fn a_holder_that_brings_none_back_is_waited_for_only_so_long() {
+        let started = Instant::now();
+        assert_eq!(await_handover(2, Duration::from_millis(300), || Ok(None)), Ok(Handover::NotBack));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_core_that_is_not_ours_ends_the_wait() {
+        let theirs = RpcError::new("pipe_name_taken", "taken", "");
+        assert_eq!(await_handover(1, Duration::from_secs(10), || Err(theirs.clone())), Err(theirs));
+    }
+
+    /// Unix starts its core wherever it runs: every restart and install there
+    /// takes the direct route, as before.
+    #[cfg(unix)]
+    #[test]
+    fn unix_refuses_no_start() {
+        assert!(platform::start_refusal().is_none() && platform::serve_refusal().is_none());
+    }
+
+    /// A holder's restart only finds the ConPTY there: the file it starts may
+    /// be a newer build's, beside a ConPTY that build pins and it does not.
+    #[cfg(all(windows, feature = "nearshell"))]
+    #[test]
+    fn a_holder_starts_a_core_beside_a_conpty_its_own_build_does_not_pin() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-beside-{}-{}", std::process::id(), &platform::random_hex()[..8]));
+        std::fs::create_dir_all(dir.join(r"conpty\x64")).unwrap();
+        let exe = dir.join("nhc.exe");
+        for (file, _) in crate::remote_build::CONPTY {
+            std::fs::write(dir.join(file), "a newer build's ConPTY").unwrap();
+        }
+        assert_eq!(beside_core(&exe, false).unwrap_err().kind, "conpty_missing", "a client checks its pins");
+        beside_core(&exe, true).unwrap();
+        std::fs::remove_file(dir.join(crate::remote_build::CONPTY[1].0)).unwrap();
+        assert_eq!(beside_core(&exe, true).unwrap_err().kind, "conpty_missing", "missing is missing");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -269,7 +269,8 @@ pub use windows_exec::*;
 mod windows_env;
 #[cfg(windows)]
 mod windows_foreground;
-#[cfg(windows)]
+// Upstream's ssh check; Nearshell's start rule takes its place.
+#[cfg(all(windows, not(feature = "nearshell")))]
 mod windows_session;
 #[cfg(windows)]
 mod windows_swap;
@@ -300,6 +301,48 @@ pub fn conpty_ready(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
     {
         let _ = exe;
         Ok(())
+    }
+}
+
+/// A holder restarting its core: its ConPTY files are there. Their bytes are
+/// the new core's to check (`core_preflight`, its own pins): a holder from
+/// before an update pins the ConPTY it was built with.
+pub fn conpty_present(exe: &std::path::Path) -> Result<(), crate::rpc::RpcError> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::conpty_files_present(exe).map_err(|_| windows_nearshell::conpty_missing());
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    {
+        let _ = exe;
+        Ok(())
+    }
+}
+
+/// Why this process may not start a core here, if so (Windows Nearshell:
+/// who it runs as, and the job a core it starts would stay in). Clients,
+/// holders, restarts and installs ask before starting one; None elsewhere.
+pub fn start_refusal() -> Option<crate::rpc::RpcError> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::refuse_start();
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    None
+}
+
+/// Why this process may not serve as the core, if so: `serve` asks itself
+/// before any folder, lock or pipe, whoever started it (Windows Nearshell:
+/// who it runs as, and whether it sits in a job that ends it). None elsewhere.
+pub fn serve_refusal() -> Option<crate::rpc::RpcError> {
+    #[cfg(all(windows, feature = "nearshell"))]
+    return windows_nearshell::refuse_serve();
+    #[cfg(not(all(windows, feature = "nearshell")))]
+    None
+}
+
+/// A core or holder keeps its full speed in the background (Windows
+/// Nearshell: no execution speed throttling); nothing elsewhere.
+pub fn full_speed() {
+    #[cfg(all(windows, feature = "nearshell"))]
+    if let Err(error) = windows_nearshell::no_power_throttling() {
+        eprintln!("cannot turn off execution speed throttling: {error}");
     }
 }
 

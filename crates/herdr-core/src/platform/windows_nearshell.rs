@@ -128,6 +128,42 @@ pub fn check_conpty(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The ConPTY files sit beside `exe`, whatever their bytes.
+pub fn conpty_files_present(exe: &Path) -> io::Result<()> {
+    let dir = exe.parent().ok_or_else(|| io::Error::other("no folder"))?;
+    match crate::remote_build::CONPTY.iter().all(|(file, _)| dir.join(file).is_file()) {
+        true => Ok(()),
+        false => Err(io::Error::other(CONPTY_MISSING)),
+    }
+}
+
+// --- Speed --------------------------------------------------------------------
+
+/// Turns off execution speed throttling (EcoQoS) for this process: a core
+/// and its holder answer a device at once, whatever window has focus. Set
+/// only: Windows 10 does not read it back.
+pub fn no_power_throttling() -> io::Result<()> {
+    let state = power_state(0);
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Execution speed throttling, its control bit set (we decide), its state bit as given.
+fn power_state(state: u32) -> PROCESS_POWER_THROTTLING_STATE {
+    PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: state,
+    }
+}
+
 /// The files an install puts in `<root>\bin`, as they sit in the staged folder.
 const LANDED: [&str; 3] = ["nhc.exe", r"conpty\conpty.dll", r"conpty\x64\OpenConsole.exe"];
 /// What an install moves aside: `<file>.nhc.old.<pid>-<8 hex>`.
@@ -302,24 +338,6 @@ pub(super) fn pipe_sddl(sid: &str, level: &str) -> String {
     format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{level})")
 }
 
-/// Whether this process is the elevated half of a UAC split token (an
-/// administrator's elevated window): it must not start the core others share.
-pub fn elevated_split_token() -> bool {
-    let Ok(token) = process_token() else { return false };
-    let mut kind = 0i32;
-    let mut n = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle() as HANDLE,
-            TokenElevationType,
-            (&raw mut kind).cast(),
-            size_of::<i32>() as u32,
-            &mut n,
-        )
-    };
-    ok != 0 && !implicit_start_allowed(kind)
-}
-
 // --- Where this process runs ---------------------------------------------------
 
 /// What decides whether this process may start the core: its primary token
@@ -412,6 +430,125 @@ fn direct_job() -> io::Result<Option<u32>> {
     }
 }
 
+/// The start rule: only an interactive logon's process, in a desktop
+/// session, that is not UAC's elevated half starts the core. Not over ssh
+/// (NETWORK, session 0), from a service, a batch or S4U task, nor from an
+/// administrator window (Full); Default (UAC off, the built-in Administrator)
+/// and Limited (a normal window) start it on the desktop.
+pub fn may_start(interactive: bool, session: u32, elevation: i32) -> bool {
+    interactive && session != 0 && elevation != TokenElevationTypeFull
+}
+
+const KILL_ON_CLOSE: u32 = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+const BREAKAWAY_OK: u32 = 0x800; // JOB_OBJECT_LIMIT_BREAKAWAY_OK
+const SILENT_BREAKAWAY_OK: u32 = 0x1000; // JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+
+/// A core this process starts would stay in its job, which ends it on
+/// closing: kill-on-close, and leaving it allowed neither way.
+pub fn job_keeps_core(flags: u32) -> bool {
+    flags & KILL_ON_CLOSE != 0 && flags & (BREAKAWAY_OK | SILENT_BREAKAWAY_OK) == 0
+}
+
+/// A core in this job ends when the job closes (the core's own check: it
+/// is in the job, whatever let it in).
+pub fn job_ends_core(flags: u32) -> bool {
+    flags & KILL_ON_CLOSE != 0
+}
+
+/// Where the start rule reads from. A test build takes it from
+/// NEARSHELL_TEST_START_CONTEXT (`<interactive 0|1>:<session>:<default|full|limited>[:<job flags hex>]`,
+/// or `@<file>` holding that), else a desktop window's: its tests run under
+/// cargo, in a job that ends on closing, and drive refused contexts this way.
+fn context() -> io::Result<StartContext> {
+    #[cfg(feature = "nearshell-test")]
+    return test_context(std::env::var("NEARSHELL_TEST_START_CONTEXT").ok());
+    #[cfg(not(feature = "nearshell-test"))]
+    start_context()
+}
+
+#[cfg(feature = "nearshell-test")]
+fn test_context(given: Option<String>) -> io::Result<StartContext> {
+    let Some(given) = given else {
+        return Ok(StartContext { interactive: true, session: 1, elevation: TokenElevationTypeLimited, job: None });
+    };
+    let text = match given.strip_prefix('@') {
+        Some(file) => std::fs::read_to_string(file)?,
+        None => given,
+    };
+    parse_context(text.trim()).ok_or_else(|| io::Error::other(format!("not a start context: {text}")))
+}
+
+/// `<interactive 0|1>:<session>:<default|full|limited>[:<job flags hex>]`.
+#[cfg_attr(not(any(test, feature = "nearshell-test")), allow(dead_code))]
+fn parse_context(text: &str) -> Option<StartContext> {
+    let mut parts = text.split(':');
+    let interactive = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let session = parts.next()?.parse().ok()?;
+    let elevation = match parts.next()? {
+        "default" => TokenElevationTypeDefault,
+        "full" => TokenElevationTypeFull,
+        "limited" => TokenElevationTypeLimited,
+        _ => return None,
+    };
+    let job = parts.next().map(|f| u32::from_str_radix(f, 16)).transpose().ok()?;
+    parts.next().is_none().then_some(StartContext { interactive, session, elevation, job })
+}
+
+/// `core_unavailable`: who this process runs as starts no core here.
+fn not_here() -> crate::rpc::RpcError {
+    crate::rpc::RpcError::new(
+        "core_unavailable",
+        "no core runs here, and this Windows computer's core starts only from its desktop sign-in, in a normal (not administrator) window or by Nearshell's service: not over ssh, from a service or task, or from an administrator window",
+        format!(
+            "run {} in a normal window on the desktop, or wait for this computer's Nearshell service to start the core",
+            crate::branding::COMMAND
+        ),
+    )
+}
+
+/// `core_job_bound`: the core would live in a job that ends it.
+fn job_bound(serving: bool) -> crate::rpc::RpcError {
+    let message = if serving {
+        "this core runs in a job that ends everything in it when the job closes: it would not outlive what started it"
+    } else {
+        "this process runs in a job that ends everything it starts when the job closes, and won't let the core leave it"
+    };
+    crate::rpc::RpcError::new(
+        "core_job_bound",
+        message,
+        format!(
+            "let this computer's Nearshell service start the core, or run {} server start in a normal window outside this launcher; after that {} here only connects to it",
+            crate::branding::COMMAND,
+            crate::branding::COMMAND
+        ),
+    )
+}
+
+/// Why this process may not start a core here, if so: the start rule on its
+/// primary token, then its job (a core started from it would stay there).
+/// An unreadable token refuses.
+pub(super) fn refuse_start() -> Option<crate::rpc::RpcError> {
+    let Ok(c) = context() else { return Some(not_here()) };
+    if !may_start(c.interactive, c.session, c.elevation) {
+        return Some(not_here());
+    }
+    c.job.filter(|f| job_keeps_core(*f)).map(|_| job_bound(false))
+}
+
+/// Why this process may not serve as the core, if so: the start rule, and
+/// whether it already sits in a job that ends it (however it got there).
+pub(super) fn refuse_serve() -> Option<crate::rpc::RpcError> {
+    let Ok(c) = context() else { return Some(not_here()) };
+    if !may_start(c.interactive, c.session, c.elevation) {
+        return Some(not_here());
+    }
+    c.job.filter(|f| job_ends_core(*f)).map(|_| job_bound(true))
+}
+
 /// Whether this process runs elevated (its pipes get the HI label).
 #[cfg(test)]
 pub(super) fn elevated() -> bool {
@@ -423,12 +560,6 @@ pub(super) fn elevated() -> bool {
         GetTokenInformation(token.as_raw_handle() as HANDLE, TokenElevation, (&raw mut elevation).cast(), size, &mut n)
     };
     ok != 0 && elevation.TokenIsElevated != 0
-}
-
-/// Default (no UAC split: UAC off, the built-in Administrator, a service)
-/// and Limited (a normal window) may start the core; Full may not.
-pub(crate) fn implicit_start_allowed(elevation_type: i32) -> bool {
-    elevation_type != TokenElevationTypeFull
 }
 
 // --- Pipe owners -----------------------------------------------------------
@@ -535,22 +666,6 @@ pub(super) fn refusal_error(error: &io::Error) -> Option<crate::rpc::RpcError> {
         ),
     };
     Some(crate::rpc::RpcError::new(&why.to_string(), message, hint))
-}
-
-/// An elevated window does not start the core: the service's normal-integrity
-/// node could never open what it would start.
-pub(super) fn may_start_core() -> Result<(), crate::rpc::RpcError> {
-    if !elevated_split_token() {
-        return Ok(());
-    }
-    Err(crate::rpc::RpcError::new(
-        "core_unavailable",
-        "no core runs here, and an elevated (administrator) window does not start one",
-        format!(
-            "run {} from a normal window, or wait for this computer's Nearshell service to start the core",
-            crate::branding::COMMAND
-        ),
-    ))
 }
 
 // --- The root's ACL ----------------------------------------------------------
@@ -770,11 +885,78 @@ mod tests {
         println!("start context: {context:?}; logon groups: {groups:?}; elevated: {}", elevated());
     }
 
+    /// A core and its holder turn off execution speed throttling as they
+    /// start (`platform::full_speed`). Where Windows reads it back (not
+    /// Windows 10), it reads as set and off.
     #[test]
-    fn only_an_elevated_split_token_does_not_start_the_core() {
-        assert!(implicit_start_allowed(TokenElevationTypeDefault));
-        assert!(implicit_start_allowed(TokenElevationTypeLimited));
-        assert!(!implicit_start_allowed(TokenElevationTypeFull));
+    fn a_core_turns_off_execution_speed_throttling() {
+        super::super::full_speed();
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let ok = unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        if ok == 0 {
+            eprintln!("this Windows does not read throttling back: {}", io::Error::last_os_error());
+            return;
+        }
+        println!("throttling read back: control 0x{:x} state 0x{:x}", state.ControlMask, state.StateMask);
+        assert_ne!(state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0, "not set");
+        assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0, "throttled");
+        assert_eq!(
+            (power_state(0).ControlMask, power_state(0).StateMask),
+            (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0)
+        );
+    }
+
+    #[test]
+    fn the_start_rule_follows_the_shared_vectors() {
+        let rows = vectors()["start"].as_array().unwrap().clone();
+        assert!(rows.len() >= 12);
+        for v in rows {
+            let elevation = match v["elevation"].as_str().unwrap() {
+                "default" => TokenElevationTypeDefault,
+                "full" => TokenElevationTypeFull,
+                "limited" => TokenElevationTypeLimited,
+                other => panic!("{other}"),
+            };
+            let got = may_start(v["interactive"].as_bool().unwrap(), v["session"].as_u64().unwrap() as u32, elevation);
+            assert_eq!(got, v["start"].as_bool().unwrap(), "{v}");
+        }
+    }
+
+    #[test]
+    fn jobs_a_core_may_not_live_in_follow_the_shared_vectors() {
+        for v in vectors()["jobs"].as_array().unwrap() {
+            let flags = v["job_flags"].as_u64().map(|f| f as u32);
+            assert_eq!(!flags.is_some_and(job_keeps_core), v["client_starts"].as_bool().unwrap(), "{v}");
+            assert_eq!(!flags.is_some_and(job_ends_core), v["core_serves"].as_bool().unwrap(), "{v}");
+        }
+        use windows_sys::Win32::System::JobObjects::*;
+        assert_eq!(
+            (KILL_ON_CLOSE, BREAKAWAY_OK, SILENT_BREAKAWAY_OK),
+            (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+        );
+    }
+
+    #[test]
+    fn a_test_build_reads_its_start_context_from_its_environment() {
+        let desktop = StartContext { interactive: true, session: 1, elevation: TokenElevationTypeLimited, job: None };
+        assert_eq!(parse_context("1:1:limited"), Some(desktop));
+        let ssh =
+            StartContext { interactive: false, session: 0, elevation: TokenElevationTypeDefault, job: Some(0x2800) };
+        assert_eq!(parse_context("0:0:default:2800"), Some(ssh));
+        for bad in ["", "1:1", "2:1:limited", "1:x:limited", "1:1:high", "1:1:limited:zz", "1:1:limited:0:0"] {
+            assert_eq!(parse_context(bad), None, "{bad}");
+        }
     }
 
     /// The vectors a host service checks its own derivation against.

@@ -91,6 +91,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     let login_session = platform::login_session();
     platform::prepare_holder();
     platform::raise_nofile_limit();
+    platform::full_speed();
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     paths.create_dirs()?;
     // A taken path means another holder lives there; a stale file is removed by the core.
@@ -435,6 +436,10 @@ impl Holder {
 
     /// Starts a core when the last one crashed and none came back in time.
     fn supervise(&self) {
+        // Where this holder may not start a core (`core_unavailable`: who it
+        // runs as, which does not change), it stops trying; its terminals
+        // wait for a core started where one may be.
+        let mut refused = false;
         loop {
             std::thread::sleep(self.grace.min(Duration::from_millis(100)));
             let mut st = self.lock();
@@ -446,7 +451,7 @@ impl Holder {
             }
             // Managed holders preserve PTYs for the next core to adopt: the
             // launch agent starts it, never a holder.
-            if cfg!(feature = "managed") {
+            if cfg!(feature = "managed") || refused {
                 continue;
             }
             let now = Instant::now();
@@ -462,8 +467,10 @@ impl Holder {
                 let _ = writeln!(io::stderr(), "holder: original GUI login unavailable; waiting for a fresh launcher");
                 continue;
             }
-            if let Err(e) = crate::client::spawn_core(&self.paths) {
-                let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}");
+            if let Err(e) = crate::client::respawn_core(&self.paths) {
+                refused = e.kind == "core_unavailable";
+                let after = if refused { "; not trying again" } else { "" };
+                let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}{after}");
             }
         }
     }

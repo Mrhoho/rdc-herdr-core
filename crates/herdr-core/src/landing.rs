@@ -26,6 +26,12 @@ pub struct Landed {
     pub replaced: bool,
     /// Whether a running core here was restarted onto it.
     pub restarted: bool,
+    /// From where this process may not start a core (Windows Nearshell: ssh,
+    /// an administrator window), the running core handed over: `holder`, its
+    /// holder started the new one; `next_connection`, it ran no terminal and
+    /// the next connection from the desktop starts the new one. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
 }
 
 /// Why an installed or running build keeps its place: its name is the error code.
@@ -210,12 +216,12 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
     if replaced {
         put(staged, bin, &dest).map_err(|e| failed(format!("cannot put it at {}: {e}", dest.display())))?;
     }
-    let restarted = match running {
+    let (restarted, handover) = match running {
         Some(core) if core.as_ref() != Some(&candidate) => restart_onto(paths, &dest, &candidate)?,
-        _ => false,
+        _ => (false, None),
     };
     drop(lock);
-    Ok(Landed { build: candidate, was, replaced, restarted })
+    Ok(Landed { build: candidate, was, replaced, restarted, handover: handover.map(String::from) })
 }
 
 /// Puts the staged copy in place: one rename on Unix; on Windows nhc.exe and
@@ -249,11 +255,22 @@ fn build_of(bin: &Path) -> Option<BuildInfo> {
 /// A running core on an older build restarts onto the installed one (its
 /// terminals stay with the holder) and must come back as the candidate. The
 /// new core starts from `<root>/bin/nhc`: this process's own path is gone.
-fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<bool, RpcError> {
-    let Some(stream) = crate::client::existing(paths)? else { return Ok(false) };
+/// Where this process may not start a core, it hands over instead: the
+/// holder starts the new one ([`handed_over`]).
+fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<(bool, Option<&'static str>), RpcError> {
+    let Some(stream) = crate::client::existing(paths)? else { return Ok((false, None)) };
+    let refused = crate::platform::start_refusal().is_some();
+    let before = if refused { Some(crate::client::call(&stream, "server.status", json!({}))?) } else { None };
     crate::client::call(&stream, "server.restart", json!({}))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let _ = std::io::Read::read_to_end(&mut &stream, &mut Vec::new());
+    if let Some(before) = before {
+        let live = before["live"].as_u64().unwrap_or(1);
+        let came = crate::client::await_handover(live, crate::client::HANDOVER_WAIT, || {
+            crate::client::status_if_running(paths)
+        })?;
+        return handed_over(came, candidate);
+    }
     // Where asking its status starts no core (Windows), the new one is started explicitly.
     let ask = if crate::platform::status_may_start_core() { "status" } else { "start" };
     let out = Command::new(dest).args(["--json", "server", ask]).stdin(Stdio::null()).output();
@@ -261,14 +278,36 @@ fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<boo
         out.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok());
     let running = status.as_ref().and_then(|s| serde_json::from_value::<BuildInfo>(s["build"].clone()).ok());
     if running.as_ref() != Some(candidate) {
-        let now = running.as_ref().map_or("no core".into(), describe);
-        return Err(RpcError::new(
-            "install_unverified",
-            format!("installed, but after its restart the core here runs {now}"),
-            "check `nhc server status` there; an update retries the restart",
-        ));
+        return Err(unverified(running.as_ref()));
     }
-    Ok(true)
+    Ok((true, None))
+}
+
+fn unverified(running: Option<&BuildInfo>) -> RpcError {
+    let now = running.map_or("no core".into(), describe);
+    RpcError::new(
+        "install_unverified",
+        format!("installed, but after its restart the core here runs {now}"),
+        "check `nhc server status` there; an update retries the restart",
+    )
+}
+
+/// A handover's outcome for an install: the holder brought back the
+/// candidate, or no holder stayed (the installed file is the candidate:
+/// the next connection starts it). Anything else is unverified.
+fn handed_over(came: crate::client::Handover, candidate: &BuildInfo) -> Result<(bool, Option<&'static str>), RpcError> {
+    use crate::client::Handover;
+    match came {
+        Handover::Back(status) => {
+            let running = serde_json::from_value::<BuildInfo>(status["build"].clone()).ok();
+            if running.as_ref() != Some(candidate) {
+                return Err(unverified(running.as_ref()));
+            }
+            Ok((true, Some("holder")))
+        }
+        Handover::NoHolder => Ok((false, Some("next_connection"))),
+        Handover::NotBack => Err(unverified(None)),
+    }
 }
 
 #[cfg(test)]
@@ -295,6 +334,32 @@ mod tests {
         assert_eq!(e.message, "the remote core here is built as dev:com.e:remote, not dev:com.e:remote:scratch-test");
         let e = refused(Refusal::MachineNewer, &build(6, "c6", config), &candidate);
         assert_eq!((e.kind.as_str(), e.hint.as_str()), ("machine_newer", "install a core of that release or newer"));
+    }
+
+    #[test]
+    fn a_handover_is_verified_by_what_the_holder_brought_back() {
+        use crate::client::Handover;
+        let config = "dev:com.e:remote";
+        let (candidate, old) = (build(5, "c5", config), build(4, "c4", config));
+        let back = |b: &BuildInfo| Handover::Back(json!({"build": b}));
+        assert_eq!(handed_over(back(&candidate), &candidate), Ok((true, Some("holder"))));
+        let e = handed_over(back(&old), &candidate).unwrap_err();
+        assert_eq!((e.kind.as_str(), e.message.contains("c4")), ("install_unverified", true), "{e:?}");
+        assert_eq!(handed_over(Handover::NoHolder, &candidate), Ok((false, Some("next_connection"))));
+        let e = handed_over(Handover::NotBack, &candidate).unwrap_err();
+        assert_eq!(
+            (e.kind.as_str(), e.message.as_str()),
+            ("install_unverified", "installed, but after its restart the core here runs no core")
+        );
+    }
+
+    /// Without a handover the result is what it always was.
+    #[test]
+    fn a_result_without_a_handover_names_none() {
+        let b = build(5, "c5", "dev:com.e:remote");
+        let landed = Landed { build: b, was: None, replaced: true, restarted: true, handover: None };
+        let keys: Vec<String> = serde_json::to_value(landed).unwrap().as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["build", "replaced", "restarted", "was"]);
     }
 
     /// Only Windows stages a folder; elsewhere a folder by that name is left alone.

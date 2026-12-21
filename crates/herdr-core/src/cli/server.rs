@@ -15,7 +15,22 @@ pub(super) enum ServerCmd {
     },
 }
 
-pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
+/// Restarts the core here. Where this process may not start one (Windows
+/// Nearshell: ssh, an administrator window), the core hands over to its
+/// holder and this waits for it: the result is returned. `--fresh` is refused
+/// there before anything: it would give the next core this shell's environment.
+pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<Option<Out>, RpcError> {
+    let refused = crate::platform::start_refusal();
+    if fresh && let Some(refused) = &refused {
+        return Err(RpcError {
+            message: format!(
+                "--fresh gives the next core this shell's environment, and from here: {}",
+                refused.message
+            ),
+            hint: format!("run {CLI_NAME} server restart --fresh in a normal window on the desktop"),
+            ..refused.clone()
+        });
+    }
     if fresh && std::env::var_os("HC_TERMINAL_ID").is_some() {
         eprintln!(
             "hc: this shell carries Herdr's environment; run --fresh from a terminal outside Herdr or unset unwanted variables first"
@@ -29,8 +44,10 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
                 RpcError::new("unavailable", e.to_string(), "retry hc server restart --fresh once the core is running")
             })?;
         }
-        return Ok(());
+        return Ok(None);
     };
+    // What it runs, before it goes: with no live terminal no holder stays to bring it back.
+    let before = if refused.is_some() { Some(client::call(&stream, "server.status", json!({}))?) } else { None };
     let params = if fresh {
         let hello = client::call(&stream, "hello", json!({}))?;
         if !hello["features"].as_array().is_some_and(|f| f.contains(&json!("restart_environment"))) {
@@ -46,7 +63,23 @@ pub(super) fn restart(paths: &Paths, fresh: bool) -> Result<(), RpcError> {
     };
     client::call(&stream, "server.restart", params)?;
     wait_closed(&stream);
-    Ok(())
+    let Some(before) = before else { return Ok(None) };
+    let live = before["live"].as_u64().unwrap_or(1);
+    match client::await_handover(live, client::HANDOVER_WAIT, || client::status_if_running(paths))? {
+        client::Handover::Back(status) => Ok(Some(super::status_out(status))),
+        client::Handover::NoHolder => Ok(Some(Out {
+            json: json!({"stopped": true, "starts_on_next_connection": true}),
+            human: "core stopped; it ran no terminals, so the next connection from the desktop starts it".into(),
+        })),
+        client::Handover::NotBack => Err(RpcError::new(
+            "unavailable",
+            format!(
+                "the core stopped, and its holder did not start it again within {} s",
+                client::HANDOVER_WAIT.as_secs()
+            ),
+            format!("terminals kept running; run {CLI_NAME} server start in a normal window on the desktop"),
+        )),
+    }
 }
 
 /// Stops the core and returns once it has exited (its connection closes).

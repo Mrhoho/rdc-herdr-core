@@ -361,6 +361,19 @@ fn print(out: &Out, json: bool) {
     }
 }
 
+/// A core's `server.status`, as `server start`/`status`/`restart` print it.
+fn status_out(r: Value) -> Out {
+    let id = r["core"]["id"].as_str().unwrap_or("?");
+    let human = format!(
+        "core {} ({}) running, pid {}, up {}s",
+        r["core"]["name"].as_str().unwrap_or("?"),
+        id.get(..8).unwrap_or(id),
+        r["pid"],
+        r["uptime_ms"].as_u64().unwrap_or(0) / 1000
+    );
+    Out { json: r, human }
+}
+
 fn fail(err: &RpcError, json: bool) -> i32 {
     if err.kind == "cancelled" {
         // Esc in the picker: nothing to report.
@@ -551,7 +564,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 managed::launch_failed(e)?;
             }
             crate::platform::prepare_core();
-            let code = crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
+            let code = crate::server::serve().map_err(crate::server::serve_error)?;
             // serve() has returned: its runtime, core and registry writers are gone.
             if code != 0 {
                 std::process::exit(code);
@@ -786,8 +799,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Server { action: action @ (ServerCmd::Start | ServerCmd::Status | ServerCmd::Restart { .. }) } => {
-            if let ServerCmd::Restart { fresh } = action {
-                restart(&paths, fresh)?;
+            if let ServerCmd::Restart { fresh } = action
+                && let Some(out) = restart(&paths, fresh)?
+            {
+                return Ok(Some(out));
             }
             let r = if crate::platform::status_may_start_core() {
                 call("server.status", json!({}))?
@@ -799,15 +814,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 };
                 client::call(&stream, "server.status", json!({}))?
             };
-            let id = r["core"]["id"].as_str().unwrap_or("?");
-            let human = format!(
-                "core {} ({}) running, pid {}, up {}s",
-                r["core"]["name"].as_str().unwrap_or("?"),
-                id.get(..8).unwrap_or(id),
-                r["pid"],
-                r["uptime_ms"].as_u64().unwrap_or(0) / 1000
-            );
-            Out { json: r, human }
+            status_out(r)
         }
         Cmd::Server { action: ServerCmd::Stop } => stop(&paths)?,
         Cmd::Update { from: None, version, force } => {

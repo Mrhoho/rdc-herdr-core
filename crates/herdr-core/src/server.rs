@@ -38,6 +38,26 @@ pub(crate) async fn send_cancelled() -> RpcError {
     }
 }
 
+/// Why `serve` would not be the core, as its caller reports it.
+#[derive(Debug)]
+pub struct Refused(pub RpcError);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0.kind, self.0.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// `serve`'s error as a command reports it: its refusal as given, else internal.
+pub fn serve_error(e: io::Error) -> RpcError {
+    match e.get_ref().and_then(|e| e.downcast_ref::<Refused>()) {
+        Some(Refused(refused)) => refused.clone(),
+        None => RpcError::internal(e.to_string()),
+    }
+}
+
 type Reader = BufReader<platform::AsyncRead>;
 type Writer = platform::AsyncWrite;
 
@@ -48,6 +68,12 @@ type Writer = platform::AsyncWrite;
 pub fn serve() -> io::Result<i32> {
     platform::raise_nofile_limit();
     platform::core_preflight()?;
+    // Who may be the core (Windows Nearshell), however this was started:
+    // before any folder, lock or pipe of its own.
+    if let Some(refused) = platform::serve_refusal() {
+        return Err(io::Error::other(Refused(refused)));
+    }
+    platform::full_speed();
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     #[cfg(feature = "managed")]
     {
