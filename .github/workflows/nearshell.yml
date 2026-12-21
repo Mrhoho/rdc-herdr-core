@@ -69,7 +69,8 @@ jobs:
           python --version
       - name: A second local account (for the squatting probe)
         run: |
-          $pw = 'H7a!' + [guid]::NewGuid().ToString('N')
+          # 14 characters at most: net user asks before taking a longer one.
+          $pw = 'H7a!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
           Write-Output "::add-mask::$pw"
           net user h7probe $pw /add | Out-Null
           if ($LASTEXITCODE) { throw "net user failed" }
@@ -93,7 +94,9 @@ jobs:
         run: cargo test --locked --target x86_64-pc-windows-msvc --test h7_pipe_probe h7_pipe_security -- --ignored --nocapture --test-threads 1
       - name: Remove the second account
         if: always()
-        run: net user h7probe /delete
+        run: |
+          net user h7probe /delete
+          exit 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
