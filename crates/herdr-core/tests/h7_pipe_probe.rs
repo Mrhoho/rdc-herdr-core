@@ -192,6 +192,63 @@ fn name_sd(name: &str) -> Value {
     v
 }
 
+/// The token this thread acts with: its impersonation token, else the process's.
+fn effective_token() -> HANDLE {
+    let mut t = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut t) } != 0 {
+        return t;
+    }
+    process_token()
+}
+
+/// The check the plan adds (2.1): the pipe's owner is this user.
+fn owner_is_me(h: HANDLE) -> Value {
+    let (mut owner, mut sd) = (null_mut(), null_mut());
+    let e = unsafe {
+        GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if e != 0 {
+        return json!({"error": e});
+    }
+    let me = effective_token();
+    let same =
+        token_info(me, TokenUser).map(|b| unsafe { EqualSid(owner, (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid) } != 0);
+    unsafe { LocalFree(sd) };
+    json!(same)
+}
+
+/// Runs `f` on this thread impersonating `token` (an impersonation copy of it).
+fn impersonating<T>(token: HANDLE, f: impl FnOnce() -> T) -> Result<T, String> {
+    let mut imp = null_mut();
+    if unsafe { DuplicateTokenEx(token, TOKEN_ALL_ACCESS, null(), SecurityImpersonation, TokenImpersonation, &mut imp) }
+        == 0
+    {
+        return Err(format!("DuplicateTokenEx {}", unsafe { GetLastError() }));
+    }
+    if unsafe { SetThreadToken(null(), imp) } == 0 {
+        return Err(format!("SetThreadToken {}", unsafe { GetLastError() }));
+    }
+    let v = f();
+    unsafe {
+        RevertToSelf();
+        CloseHandle(imp);
+    }
+    Ok(v)
+}
+
+fn imp_value(r: Result<Value, String>) -> Value {
+    r.unwrap_or_else(|e| json!({"error": e}))
+}
+
 /// Opens `name` as a core client would, then reads what it can about the server.
 fn client_probe(name: &str) -> Value {
     let n = wide(name);
@@ -210,6 +267,7 @@ fn client_probe(name: &str) -> Value {
         return json!({"open": false, "error": unsafe { GetLastError() }});
     }
     let sd = handle_sd(h);
+    let mine = owner_is_me(h);
     let mut pid = 0u32;
     let server = if unsafe { GetNamedPipeServerProcessId(h, &mut pid) } != 0 {
         let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -231,7 +289,7 @@ fn client_probe(name: &str) -> Value {
         json!({"pid_known": false, "error": unsafe { GetLastError() }})
     };
     unsafe { CloseHandle(h) };
-    json!({"open": true, "seen_by_client": sd, "server_process": server})
+    json!({"open": true, "seen_by_client": sd, "owner_is_me": mine, "server_process": server, "client_token": token_facts(effective_token())})
 }
 
 /// This process's token, restricted the way UAC filters an administrator:
@@ -477,6 +535,7 @@ fn h7_pipe_security() {
         Ok(r) => {
             report["restricted"] = token_facts(*r);
             report["restricted_child_sees"] = child(*r, "facts", "", "", "facts");
+            report["restricted_impersonated_sees"] = imp_value(impersonating(*r, || token_facts(effective_token())));
         }
         Err(e) => report["restricted"] = json!({"error": e}),
     }
@@ -497,8 +556,9 @@ fn h7_pipe_security() {
         let code = run_as(r, &format!("\"{BIN}\" server start"), Duration::from_secs(60));
         report["core_restricted"] = json!({"start_exit": format!("{code:?}"), "by_name": name_sd(&pipe_name("h7b"))});
         // Medium client → HI pipe (A) and → ME pipe (B).
-        report["medium_client_to_elevated_core"] = child(r, "client", &pipe_name("h7a"), "", "c-a");
-        report["medium_client_to_restricted_core"] = child(r, "client", &pipe_name("h7b"), "", "c-b");
+        report["medium_process_client_to_elevated_core"] = child(r, "client", &pipe_name("h7a"), "", "c-a");
+        report["medium_impersonated_client_to_elevated_core"] =
+            imp_value(impersonating(r, || client_probe(&pipe_name("h7a"))));
         let _ = hc("h7b", &root_b).args(["server", "stop"]).output();
     }
     report["elevated_client_to_elevated_core"] = client_probe(&pipe_name("h7a"));
@@ -523,14 +583,22 @@ fn h7_pipe_security() {
     if let Some(r) = restricted {
         for (tag, owner) in [("default", ""), ("user", "user")] {
             let name = format!(r"\\.\pipe\h7-probe-{}-r-{tag}", std::process::id());
-            let made = child(r, "creator", &name, owner, &format!("cr-{tag}"));
-            let seen = client_probe(&name);
-            let medium = child(r, "client", &name, "", &format!("cr-{tag}-mc"));
-            std::fs::write(base.join(format!("cr-{tag}.stop")), "").unwrap();
-            c.insert(
-                format!("restricted_creator_{tag}"),
-                json!({"creator": made, "elevated_client": seen, "medium_client": medium}),
-            );
+            let made = impersonating(r, || {
+                let me = effective_token();
+                let sddl = pipe_sddl(me, owner);
+                (sddl.clone(), make_pipe(&name, &sddl, true), token_facts(me))
+            });
+            let v = match made {
+                Ok((sddl, Ok(h), facts)) => {
+                    let seen = client_probe(&name);
+                    let medium = imp_value(impersonating(r, || client_probe(&name)));
+                    unsafe { CloseHandle(h) };
+                    json!({"creator_token": facts, "sddl": sddl, "elevated_client": seen, "medium_client": medium})
+                }
+                Ok((sddl, Err(e), facts)) => json!({"creator_token": facts, "sddl": sddl, "create_error": e}),
+                Err(e) => json!({"error": e}),
+            };
+            c.insert(format!("restricted_impersonated_creator_{tag}"), v);
         }
     }
     report["probe_pipes"] = Value::Object(c);
@@ -564,7 +632,7 @@ fn h7_pipe_security() {
                 d["squatter"] = read_json(&result, Duration::from_secs(30));
                 d["elevated_client"] = client_probe(&pipe);
                 if let Some(r) = restricted {
-                    d["medium_client"] = child(r, "client", &pipe, "", "d-mc");
+                    d["medium_impersonated_client"] = imp_value(impersonating(r, || client_probe(&pipe)));
                 }
                 // The real core for that session now: start, and a status call.
                 let root_d = base.join("d");
@@ -599,6 +667,47 @@ fn h7_pipe_security() {
             Err(e) => d["error"] = json!(e),
         }
         report["other_account_squat"] = d;
+
+        // E. The real core started by a standard (never elevated) account:
+        // its pipe's owner and label, seen from here; a same-user medium
+        // client of ours is refused by its DACL.
+        let core = public.join("herdr-core.exe");
+        std::fs::copy(BIN, &core).unwrap();
+        let home = public.join("e");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env_e: Vec<(String, String)> = ["SystemRoot", "SystemDrive", "PATH", "PATHEXT", "COMSPEC"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+            .collect();
+        env_e.extend([
+            ("USERNAME".into(), user.clone()),
+            ("TEMP".into(), home.display().to_string()),
+            ("TMP".into(), home.display().to_string()),
+            ("HC_SESSION".into(), "h7e".into()),
+            ("XDG_STATE_HOME".into(), home.join("state").display().to_string()),
+            ("XDG_CONFIG_HOME".into(), home.join("config").display().to_string()),
+        ]);
+        let other_pipe = {
+            let u: String = user.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            format!(r"\\.\pipe\herdr-core-{u}-h7e.sock")
+        };
+        let mut e = json!({"pipe_name_user": user});
+        let cl = format!("\"{}\" server start", core.display());
+        e["start"] = match start_as_other(&user, &pw, &cl, &env_e) {
+            Ok(pi) => json!(format!("{:?}", finish(pi, Duration::from_secs(60)))),
+            Err(err) => json!(err),
+        };
+        e["by_name_from_elevated"] = name_sd(&other_pipe);
+        e["elevated_client"] = client_probe(&other_pipe);
+        if let Some(r) = restricted {
+            e["medium_impersonated_client_same_user_as_us"] = imp_value(impersonating(r, || client_probe(&other_pipe)));
+        }
+        let cl = format!("\"{}\" server stop", core.display());
+        e["stop"] = match start_as_other(&user, &pw, &cl, &env_e) {
+            Ok(pi) => json!(format!("{:?}", finish(pi, Duration::from_secs(60)))),
+            Err(err) => json!(err),
+        };
+        report["standard_user_core"] = e;
     } else {
         report["other_account_squat"] = json!("skipped: H7_OTHER_USER/H7_OTHER_PW unset");
     }

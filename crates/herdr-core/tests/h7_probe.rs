@@ -475,13 +475,16 @@ fn h7_resize_history() {
             c.send(ch, wire::RESIZE, &p);
             c.drain(ch, &mut live, Duration::from_millis(150));
         }
+        // The last of the 20 was 40x15: did the terminal take it?
+        let took = c.call("terminal.get", json!({"terminal": t}))["result"].clone();
+        let size_after_20 = json!({"cols": took["cols"], "rows": took["rows"]});
         c.send(ch, wire::RESIZE, &[100, 0, 30, 0]);
         c.drain(ch, &mut live, Duration::from_millis(2500));
         let after = read(&mut c);
         let b = count(before["text"].as_str().unwrap_or(""));
         let a = count(after["text"].as_str().unwrap_or(""));
         rows.push(json!({
-            "line_width": width, "printed": done,
+            "line_width": width, "printed": done, "size_after_20": size_after_20,
             "before": {"why": before["why"], "complete": before["complete"], "unique": b.0, "missing": b.1, "duplicated": b.2, "in_order": b.3},
             "after_20_resizes": {"why": after["why"], "complete": after["complete"], "unique": a.0, "missing": a.1, "duplicated": a.2, "in_order": a.3},
             "after_text_head": after["text"].as_str().map(|t| t.lines().take(3).collect::<Vec<_>>().join(" | ")),
