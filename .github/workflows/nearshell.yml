@@ -378,6 +378,137 @@ jobs:
           "session: " + [System.Diagnostics.Process]::GetCurrentProcess().SessionId
           & xbuild/unit/herdr-core-lib-tests.exe the_start_context_of_this_process_reads --nocapture
           if ($LASTEXITCODE) { throw "cannot read the start context" }
+      # Who may start a core (the product, its token and job): this step's
+      # context starts one (the smoke above), a job that would end it does
+      # not, and neither does a batch logon (an S4U task: no INTERACTIVE,
+      # session 0). Each refused case leaves no core.
+      - name: Product start rule (jobs, S4U task)
+        run: |
+          $nhc = (Resolve-Path xbuild/product/nhc.exe).Path
+          $state = Join-Path $env:LOCALAPPDATA 'nearshell\com.nearshell.ci.agent\state\herdr-core\default'
+          $log = Join-Path $state 'core.log'
+          function NoCore($why) {
+            & $nhc --json server status *> $null
+            if ($LASTEXITCODE -eq 0) { throw "a core runs: $why" }
+          }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NsJob {
+            [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr sa, IntPtr name);
+            [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, int size);
+            [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+            [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+            [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+            [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            struct STARTUPINFO { public int cb; public string r, d, t; public int x, y, w, h, cx, cy, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
+            [StructLayout(LayoutKind.Sequential)]
+            struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            static extern bool CreateProcessW(string app, System.Text.StringBuilder line, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes on x64), LimitFlags at 16.
+            public static IntPtr Job(uint flags) {
+              IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+              if (job == IntPtr.Zero) throw new Exception("CreateJobObject " + Marshal.GetLastWin32Error());
+              IntPtr info = Marshal.AllocHGlobal(144);
+              for (int i = 0; i < 144; i++) Marshal.WriteByte(info, i, 0);
+              Marshal.WriteInt32(info, 16, (int)flags);
+              bool ok = SetInformationJobObject(job, 9, info, 144);
+              Marshal.FreeHGlobal(info);
+              if (!ok) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
+              return job;
+            }
+            // Runs `line` suspended, puts it in each job in turn (outer first), lets it go, waits.
+            public static uint RunIn(IntPtr[] jobs, string line) {
+              STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si);
+              PROCESS_INFORMATION pi;
+              // CREATE_SUSPENDED | CREATE_NO_WINDOW
+              if (!CreateProcessW(null, new System.Text.StringBuilder(line), IntPtr.Zero, IntPtr.Zero, false, 0x08000004, IntPtr.Zero, null, ref si, out pi))
+                throw new Exception("CreateProcess " + Marshal.GetLastWin32Error());
+              foreach (IntPtr job in jobs)
+                if (!AssignProcessToJobObject(job, pi.process)) throw new Exception("AssignProcessToJobObject " + Marshal.GetLastWin32Error());
+              ResumeThread(pi.thread);
+              WaitForSingleObject(pi.process, 120000);
+              uint code; GetExitCodeProcess(pi.process, out code);
+              CloseHandle(pi.thread); CloseHandle(pi.process);
+              return code;
+            }
+          }
+          '@
+          $kill = 0x2000; $breakaway = 0x800
+          $out = Join-Path $env:RUNNER_TEMP 'job'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          function StartIn($jobs, $name) {
+            $line = "cmd.exe /c `"`"$nhc`" --json server start > `"$out\$name.out`" 2> `"$out\$name.err`"`""
+            $code = [NsJob]::RunIn($jobs, $line)
+            Write-Host "$name -> exit $code"
+            Get-Content "$out\$name.out", "$out\$name.err" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            return $code
+          }
+          NoCore "before the job cases"
+          # 1. Ends its processes on closing, no leaving: refused at once, no core.
+          $job = [NsJob]::Job($kill)
+          $code = StartIn @($job) 'kill'
+          [NsJob]::CloseHandle($job) | Out-Null
+          if ($code -eq 0) { throw "started inside a job that ends it" }
+          if (-not ((Get-Content "$out\kill.err" -Raw) -match '"kind":"core_job_bound"')) { throw "not core_job_bound" }
+          NoCore "after a job that ends it"
+          # 2. Ends them, but lets the core leave: it starts, and outlives the job.
+          $job = [NsJob]::Job($kill -bor $breakaway)
+          $code = StartIn @($job) 'breakaway'
+          [NsJob]::CloseHandle($job) | Out-Null
+          if ($code -ne 0) { throw "did not start from a job it may leave" }
+          Start-Sleep -Seconds 2
+          & $nhc --json server status
+          if ($LASTEXITCODE) { throw "the core ended with the job it left" }
+          & $nhc server stop
+          if ($LASTEXITCODE) { throw "stop failed" }
+          # 3. Nested: the core leaves the inner job for an outer one that ends
+          # it: the core itself refuses (its log says why); the client times out.
+          Remove-Item -Force $log -ErrorAction SilentlyContinue
+          $outer = [NsJob]::Job($kill); $inner = [NsJob]::Job($kill -bor $breakaway)
+          $code = StartIn @($outer, $inner) 'nested'
+          [NsJob]::CloseHandle($inner) | Out-Null; [NsJob]::CloseHandle($outer) | Out-Null
+          if ($code -eq 0) { throw "a core started in a job that ends it" }
+          NoCore "after a nested job"
+          Get-Content $log
+          if (-not ((Get-Content $log -Raw) -match 'core_job_bound')) { throw "core.log does not say core_job_bound" }
+          # A batch logon (S4U task, this account): no INTERACTIVE, session 0.
+          $dir = Join-Path $env:RUNNER_TEMP 's4u'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $lines = @('@echo off', "whoami /groups > `"$dir\groups.txt`"")
+          foreach ($c in @('ls', 'server start', 'serve', 'server restart --fresh')) {
+            $n = $c -replace '[ -]+', '_'
+            $lines += "`"$nhc`" --json $c > `"$dir\$n.out`" 2> `"$dir\$n.err`""
+            $lines += "echo %ERRORLEVEL% > `"$dir\$n.code`""
+          }
+          $lines += "echo done > `"$dir\done`""
+          Set-Content -Encoding ascii "$dir\run.cmd" $lines
+          $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
+          $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$dir\run.cmd`""
+          try {
+            Register-ScheduledTask -TaskName nearshell-ci-s4u -Action $action -Principal $principal -ErrorAction Stop | Out-Null
+          } catch {
+            "::warning::cannot register an S4U task here ($_): the batch-logon refusal is covered by unit tests only"
+            exit 0
+          }
+          Start-ScheduledTask -TaskName nearshell-ci-s4u
+          $end = (Get-Date).AddSeconds(120)
+          while (-not (Test-Path "$dir\done") -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 500 }
+          Get-ScheduledTaskInfo -TaskName nearshell-ci-s4u | Format-List LastRunTime, LastTaskResult
+          Unregister-ScheduledTask -TaskName nearshell-ci-s4u -Confirm:$false
+          Get-Content "$dir\groups.txt" -ErrorAction SilentlyContinue | Select-String 'BATCH|INTERACTIVE|NETWORK|SERVICE'
+          if (-not (Test-Path "$dir\done")) { throw "the S4U task did not finish (a serve that ran?)" }
+          foreach ($n in 'ls', 'server_start', 'serve', 'server_restart_fresh') {
+            $code = (Get-Content "$dir\$n.code").Trim(); $err = Get-Content "$dir\$n.err" -Raw
+            "$n -> $code $err"
+            if ($code -eq '0' -or -not ($err -match '"kind":"core_unavailable"')) { throw "$n was not refused as core_unavailable" }
+          }
+          if (Test-Path (Join-Path $state 'restart-env.json')) { throw "--fresh wrote this logon's environment for the next core" }
+          NoCore "after the S4U task"
+          exit 0
       # A second local account for the pipe-squatting tests (this runner only).
       - name: Lib unit tests (MinGW)
         run: |
@@ -393,9 +524,12 @@ jobs:
           if ($LASTEXITCODE) { throw "unit tests failed" }
           # What the pipe tests measured (they accept either documented outcome).
           & xbuild/unit/herdr-core-lib-tests.exe platform::windows_pipe_tests --test-threads 1 --nocapture
+      # The integration suites build their harness here with the MSVC target;
+      # windows-2025's Visual Studio STL wants a newer Clang than Zig's, so
+      # they run on windows-2022 only (windows-2025 runs everything above).
       - name: Upstream Windows tests (MinGW default exe)
         # Each suite runs whatever failed before it: one run shows every failure.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.runner == 'windows-2022' }}
         env:
           HC_TEST_EXE_TARGET_ENV: gnu
         run: |
@@ -415,7 +549,7 @@ jobs:
       # After the upstream tests: this build replaces their exe.
       - name: Nearshell Windows tests (MinGW nearshell-test exe)
         # Each suite runs whatever failed before it: one run shows every failure.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.runner == 'windows-2022' }}
         run: |
           $suites = "windows_nearshell", "layout", "notify", "agents"
           cargo test --locked --target x86_64-pc-windows-msvc --features nearshell-test @($suites | ForEach-Object { "--test", $_ }) --no-run
