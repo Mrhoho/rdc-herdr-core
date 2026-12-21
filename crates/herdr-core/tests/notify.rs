@@ -492,9 +492,9 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
          i=$((i+1)); done; : > {spun}; {steps}; i=0; \
          while [ $i -lt 60 ]; do printf '\\033]0;step %s\\007' $i; i=$((i+1)); sleep 0.05; done; : > {stepped}; sleep 100",
         spin = core.wait_for("spin"),
-        spun = core.file("spun").display(),
+        spun = os::sh_path(&core.file("spun")),
         steps = core.wait_for("steps"),
-        stepped = core.file("stepped").display(),
+        stepped = os::sh_path(&core.file("stepped")),
     );
     let t = core.run(&[&claude, "-c", &script]);
     let activity = |c: &mut Plain| {

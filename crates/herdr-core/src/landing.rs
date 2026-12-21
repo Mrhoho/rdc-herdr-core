@@ -253,7 +253,9 @@ fn restart_onto(paths: &Paths, dest: &Path, candidate: &BuildInfo) -> Result<boo
     crate::client::call(&stream, "server.restart", json!({}))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let _ = std::io::Read::read_to_end(&mut &stream, &mut Vec::new());
-    let out = Command::new(dest).args(["--json", "server", "status"]).stdin(Stdio::null()).output();
+    // Where asking its status starts no core (Windows), the new one is started explicitly.
+    let ask = if crate::platform::status_may_start_core() { "status" } else { "start" };
+    let out = Command::new(dest).args(["--json", "server", ask]).stdin(Stdio::null()).output();
     let status: Option<Value> =
         out.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok());
     let running = status.as_ref().and_then(|s| serde_json::from_value::<BuildInfo>(s["build"].clone()).ok());

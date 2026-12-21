@@ -120,8 +120,23 @@ const WAITS: &str = "-c 'read x'";
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ok() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if Instant::now() >= deadline {
+            explain();
+            panic!("timed out waiting for {what}");
+        }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What ran when a wait timed out (Windows: the process tree, with parents).
+fn explain() {
+    #[cfg(windows)]
+    {
+        let ps = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(sh|bash|claude|codex|node|sleep|cat)\\.exe$' } \
+                  | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize -Wrap | Out-String -Width 300";
+        if let Ok(out) = std::process::Command::new("powershell").args(["-NoProfile", "-Command", ps]).output() {
+            eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+        }
     }
 }
 
