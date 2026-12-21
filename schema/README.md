@@ -64,8 +64,8 @@ most 16 MiB.
 Channel 0 carries JSON-RPC both ways. Calls on it run side by side.
 
 A client that is done sending half-closes its socket. The core then reads no
-more requests, answers the calls it already read (execs and uploads end with
-the input), sends the replies it queued and closes: within 5 s at most. A
+more requests, answers the calls it already read (its viewers, subscriptions,
+execs and uploads end with the input), sends the replies it queued and closes: within 5 s at most. A
 connection that errs, stops reading or is ended by the core closes at once.
 Windows named pipes cannot half-close: a core
 that lists `input-end` in its hello features (Windows cores) reads END

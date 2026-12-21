@@ -137,7 +137,7 @@ python3 -B scripts/build-remote.py --commit "$(git rev-parse HEAD)" --patchset <
 
 ### framed 连接的输入结束
 
-输入结束（Unix 半关，Windows 的 `END`）后，core 不再读新请求，等已读到的调用答完（机器执行与 put 这类流随输入结束），把排队的答复写完再关；整个收尾最多 5 秒。读出错、写端断开、core 结束连接时照旧立即拆除。
+输入结束（Unix 半关，Windows 的 `END`）后，core 不再读新请求，等已读到的调用答完（查看端与事件订阅在输入结束时即离开，机器执行与 put 随输入结束），把排队的答复写完再关；整个收尾最多 5 秒。读出错、写端断开、core 结束连接时照旧立即拆除。
 
 命名管道不能半关。Windows core 在 hello 的 `features` 里列出 `input-end`，读通道 0 的 `END` 帧（kind 7，空负载）并与半关同样处理；`nhc connect` 在 framed 输入于帧边界结束且 core 列出该特性时发 `END`，然后读到 core 关闭为止，否则照旧在答复收齐后断开。见 `schema/README.md`。
 
