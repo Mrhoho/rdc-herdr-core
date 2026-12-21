@@ -125,18 +125,20 @@ fn win32_char(base: char, shift: bool, ctrl: bool) -> char {
         ('/', '?'),
     ];
     let shifted = |c: char| SHIFTED.iter().find(|(k, _)| *k == c).map_or(c, |(_, s)| *s);
+    // Windows' US layout: what Ctrl alone gives, and Ctrl+Shift (6 and -);
+    // Ctrl+/ as measured.
     match (base, ctrl) {
         ('a'..='z', true) => (base as u8 & 0x1f) as char,
         ('a'..='z', false) if shift => base.to_ascii_uppercase(),
+        ('6', true) if shift => '\u{1e}',
+        ('-' | '/', true) if shift => '\u{1f}',
+        ('/', true) => '\u{1f}',
+        (_, true) if shift => '\0',
         ('\r', true) => '\n',
         ('\u{8}', true) => '\u{7f}',
-        ('\t', true) | (' ', true) => '\0',
-        ('[', true) => '\u{1b}',
+        ('[' | '\u{1b}', true) => '\u{1b}',
         ('\\', true) => '\u{1c}',
         (']', true) => '\u{1d}',
-        ('-' | '/', true) => '\u{1f}',
-        ('6', true) if shift => '\u{1e}',
-        ('\u{1b}', _) => base,
         (_, true) => '\0',
         (c, false) if shift && c.is_ascii_graphic() => shifted(c),
         (c, false) => c,

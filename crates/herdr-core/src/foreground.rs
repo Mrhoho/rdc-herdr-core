@@ -218,17 +218,21 @@ pub(crate) fn shell_root(root: &Foreground) -> bool {
 }
 
 fn unix_shell_root(root: &Foreground) -> bool {
+    let program =
+        if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
+    posix_shell_root(program.rsplit('/').next().unwrap_or(program), &root.argv)
+}
+
+/// A Unix shell by its name (`bash`, not a path) and arguments.
+fn posix_shell_root(name: &str, argv: &[String]) -> bool {
     // Command and script wrappers can share their foreground group with a live agent.
-    if root.argv.iter().skip(1).any(|arg| {
+    if argv.iter().skip(1).any(|arg| {
         (!arg.starts_with('-') && !arg.starts_with('+'))
             || matches!(arg.split('=').next(), Some("--command" | "--commands"))
             || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
     }) {
         return false;
     }
-    let program =
-        if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
-    let name = program.rsplit('/').next().unwrap_or(program);
     matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh")
 }
 
@@ -238,6 +242,7 @@ fn unix_shell_root(root: &Foreground) -> bool {
 /// `-EncodedCommand` (or a prefix of one) or a bare argument it runs that and
 /// ends. cmd with `/c` (or `/r`) runs a command and ends; `/k` stays. Anything
 /// not known is not a root: a wrong "root" could clear what a live program set.
+/// Unix shells ported to Windows (Git Bash's) keep their Unix rules.
 fn windows_shell_root(name: &str, argv: &[String]) -> bool {
     let program = if name.is_empty() { argv.first().map(String::as_str).unwrap_or_default() } else { name };
     let program = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
@@ -245,7 +250,7 @@ fn windows_shell_root(name: &str, argv: &[String]) -> bool {
     match program.strip_suffix(".exe").unwrap_or(&program) {
         "pwsh" | "powershell" => powershell_stays(args),
         "cmd" => cmd_stays(args),
-        _ => false,
+        other => posix_shell_root(other, argv),
     }
 }
 
@@ -506,6 +511,10 @@ mod tests {
             &["cmd.exe"],
             &["CMD.EXE", "/Q", "/K", "echo hi"],
             &["cmd", "/d", "/k"],
+            // Unix shells on Windows (Git Bash's) keep the Unix rules.
+            &["bash.exe"],
+            &[r"C:\Program Files\Git\usr\bin\bash.exe", "--login", "-i"],
+            &["sh"],
         ] {
             assert!(root(line), "{line:?}");
         }
@@ -534,7 +543,7 @@ mod tests {
             &["cmd", "/q", "/c", "x"],
             &["cmd", "/r", "x"],
             &["cmd", "x.bat"],
-            &["bash.exe"],
+            &["bash.exe", "-c", "claude"],
             &["node.exe"],
             &["claude.exe"],
         ] {
