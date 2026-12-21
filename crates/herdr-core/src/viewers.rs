@@ -512,8 +512,18 @@ impl Core {
 
     /// A viewer left (`channel` = None: the whole connection went away).
     pub fn detach(&self, conn: &Arc<Conn>, channel: Option<u32>) {
+        self.part(conn, channel, channel.is_none());
+    }
+
+    /// Its viewers and subscriptions leave as its input ends; the replies it
+    /// still has coming are kept (`detach` with None follows).
+    pub fn leave(&self, conn: &Arc<Conn>) {
+        self.part(conn, None, false);
+    }
+
+    fn part(&self, conn: &Arc<Conn>, channel: Option<u32>, closing: bool) {
         let mut st = self.lock();
-        if channel.is_none() {
+        if closing {
             conn.begin_close(&st);
         }
         self.unsubscribe(&mut st, conn, channel);
@@ -533,7 +543,7 @@ impl Core {
         for id in touched {
             self.apply_size(&mut st, id);
         }
-        if channel.is_none() {
+        if closing {
             conn.end_close(&st);
         }
     }

@@ -128,3 +128,42 @@ fn a_call_that_never_finishes_does_not_hold_the_connection_open() {
     assert!(started.elapsed() < Duration::from_secs(15), "closed after {:?}", started.elapsed());
     exits(child);
 }
+
+/// Its viewers leave when its input ends, not once its calls are done: a
+/// caller gone mid-wait does not keep sizing the terminal.
+#[test]
+fn its_viewers_leave_when_its_input_ends() {
+    let s = Session::new();
+    let t = run(&s, &["sleep", "100"]);
+    let size = |s: &Session| {
+        let record = get(s, &t);
+        (record["cols"].as_u64().unwrap(), record["rows"].as_u64().unwrap())
+    };
+    let before = size(&s);
+    let (child, mut stdin, mut stdout) = connect(&s);
+    let attach = json!({"jsonrpc": "2.0", "id": 2, "method": "terminal.attach",
+        "params": {"terminal": t, "cols": 101, "rows": 31}});
+    let mut all = HELLO.to_vec();
+    all.extend(herdr_core::wire::encode(0, herdr_core::wire::DATA, attach.to_string().as_bytes()));
+    stdin.write_all(&all).unwrap();
+    hello_reply(&mut stdout);
+    loop {
+        let (channel, _, payload) = frame(&mut stdout).unwrap();
+        if channel == 0 && reply_id(&payload) == 2 {
+            break;
+        }
+    }
+    assert_eq!(size(&s), (101, 31));
+    let wait = json!({"jsonrpc": "2.0", "id": 3, "method": "terminal.wait",
+        "params": {"terminal": t, "output": "never printed", "timeout": 120}});
+    stdin.write_all(&herdr_core::wire::encode(0, herdr_core::wire::DATA, wait.to_string().as_bytes())).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let ended = std::time::Instant::now();
+    drop(stdin);
+    while size(&s) != before {
+        assert!(ended.elapsed() < Duration::from_secs(2), "still sized by it after {:?}", ended.elapsed());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    while frame(&mut stdout).is_some() {}
+    exits(child);
+}

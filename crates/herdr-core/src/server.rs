@@ -352,7 +352,12 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     // that its replies passed `MAX_CONTROL`.
     let finish = async {
         let until = tokio::select! {
-            calls = read_frames(&core, &conn, &mut read) => answered(calls?).await,
+            calls = read_frames(&core, &conn, &mut read) => {
+                let calls = calls?;
+                // Its viewers and streams end with its input; only its calls are waited on.
+                core.leave(&conn);
+                answered(calls).await
+            }
             _ = &mut writer => return Ok(()),
         };
         // Its input ended and its calls are answered: their replies go out, then it closes.
