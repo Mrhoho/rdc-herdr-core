@@ -6,7 +6,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, STILL_ACTIVE};
 use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
 use windows_sys::Win32::System::Threading::*;
 
@@ -21,6 +21,27 @@ struct Proc {
 /// The pid in front of terminal `root`, whose job holds everything it started.
 pub(super) fn in_front(job: HANDLE, root: u32) -> u32 {
     newest_child(root, &unsafe { job_processes(job) }).unwrap_or(root)
+}
+
+/// A process's creation time (100 ns since 1601) while it runs: its pid with
+/// this names one process.
+pub fn process_started(pid: u32) -> Option<u64> {
+    unsafe {
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if raw.is_null() {
+            return None;
+        }
+        let _process = OwnedHandle::from_raw_handle(raw);
+        let [mut started, mut exited, mut kernel, mut user]: [FILETIME; 4] = zeroed();
+        let mut code = 0u32;
+        if GetProcessTimes(raw, &mut started, &mut exited, &mut kernel, &mut user) == 0
+            || GetExitCodeProcess(raw, &mut code) == 0
+            || code != STILL_ACTIVE as u32
+        {
+            return None;
+        }
+        Some((started.dwHighDateTime as u64) << 32 | started.dwLowDateTime as u64)
+    }
 }
 
 /// A known shell root's newest child, console hosts aside (Windows starts

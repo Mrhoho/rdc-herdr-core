@@ -49,9 +49,15 @@ const WALK_LIMIT: usize = 64;
 /// (a busy group, a build, must not be walked every round).
 pub const SETTLE_ROUNDS: u64 = 4;
 
-/// Basename, lowercased, without a runtime or script suffix.
+/// Basename, lowercased, without a runtime or script suffix. A path's
+/// separators are this system's (Windows: `\\` and `/`, mixed or doubled).
 fn normalized(value: &str) -> String {
-    let mut name = value.rsplit('/').next().unwrap_or(value).trim().to_lowercase();
+    basename(value, cfg!(windows))
+}
+
+fn basename(value: &str, windows: bool) -> String {
+    let last = if windows { value.rsplit(['\\', '/']).next() } else { value.rsplit('/').next() };
+    let mut name = last.unwrap_or(value).trim().to_lowercase();
     if let Some(suffix) = [".exe", ".cmd", ".js", ".mjs", ".cjs"].iter().find(|s| name.ends_with(*s)) {
         name.truncate(name.len() - suffix.len());
     }
@@ -112,7 +118,26 @@ pub fn by_argv(words: &[String]) -> Option<&'static str> {
     if !(matches!(runtime.as_str(), "node" | "bun" | "deno") || runtime.starts_with("python")) {
         return None;
     }
-    words.iter().skip(1).find(|w| !w.starts_with('-')).and_then(|w| by_name(w))
+    let script = words.iter().skip(1).find(|w| !w.starts_with('-'))?;
+    // Windows: npm's shims start the package's own script (`…\\node_modules\\
+    // @anthropic-ai\\claude-code\\cli.js`); elsewhere they start its bin link.
+    by_name(script).or_else(|| if cfg!(windows) { by_package(script) } else { None })
+}
+
+/// npm packages whose script names no agent, by the agent they are.
+const PACKAGES: &[(&str, &str)] = &[("@anthropic-ai/claude-code", "claude"), ("@openai/codex", "codex")];
+
+/// The agent whose npm package holds `script`: the package after its last
+/// `node_modules` folder, with Windows' separators (`\\` and `/`, mixed or doubled).
+fn by_package(script: &str) -> Option<&'static str> {
+    let parts: Vec<&str> = script.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    let at = parts.iter().rposition(|p| p.eq_ignore_ascii_case("node_modules"))?;
+    let name = match (parts.get(at + 1), parts.get(at + 2)) {
+        (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+        (Some(name), _) => name.to_string(),
+        _ => return None,
+    };
+    PACKAGES.iter().find(|(package, _)| package.eq_ignore_ascii_case(&name)).map(|(_, key)| *key)
 }
 
 /// An agent found in a terminal: its key and its process.
@@ -319,6 +344,47 @@ mod tests {
         assert_eq!(by_argv(&words(&["vim", "claude"])), None);
         assert_eq!(by_argv(&words(&["node"])), None);
         assert_eq!(by_argv(&[]), None);
+    }
+
+    #[test]
+    fn windows_paths_name_agents_by_their_last_part_and_their_package() {
+        // Unix keeps `\\` in a name: only Windows splits on it.
+        assert_eq!(basename(r"C:\Program Files\nodejs\node.exe", true), "node");
+        assert_eq!(basename(r"C:\x\npm/node_modules/@openai/codex/bin\codex.js", true), "codex");
+        assert_eq!(basename(r"C:\x\npm\\claude.cmd", true), "claude");
+        assert_eq!(basename(r"a\claude", false), r"a\claude");
+        assert_eq!(basename("/usr/local/bin/claude", false), "claude");
+        // The shapes 0b saw: cmd's shim doubles a separator, PowerShell's mixes them.
+        for script in [
+            r"C:\Users\u\AppData\Roaming\npm\\node_modules\@anthropic-ai\claude-code\cli.js",
+            r"C:\Users\u\AppData\Roaming\npm/node_modules/@anthropic-ai/claude-code/cli.js",
+            r"C:/x/node_modules/@Anthropic-AI/Claude-Code/cli.mjs",
+        ] {
+            assert_eq!(by_package(script), Some("claude"), "{script}");
+        }
+        assert_eq!(by_package(r"C:\x\node_modules\@openai\codex\bin\launcher.js"), Some("codex"));
+        // The last node_modules counts: a package inside another's.
+        assert_eq!(by_package(r"C:\x\node_modules\@openai\codex\node_modules\left-pad\i.js"), None);
+        for not in [r"C:\x\node_modules\nsbagent\cli.js", r"C:\x\claude-code\cli.js", r"C:\x\node_modules", ""] {
+            assert_eq!(by_package(not), None, "{not}");
+        }
+    }
+
+    /// What 0b saw npm's shims start, cmd's and PowerShell's.
+    #[test]
+    #[cfg(windows)]
+    fn on_windows_a_node_shim_names_the_agent_by_its_package() {
+        let npm = r"C:\Users\u\AppData\Roaming\npm";
+        let cmd = format!(r"{npm}\\node_modules\@anthropic-ai\claude-code\cli.js");
+        let pwsh = format!("{npm}/node_modules/@anthropic-ai/claude-code/cli.js");
+        assert_eq!(by_argv(&words(&["node", &cmd])), Some("claude"));
+        assert_eq!(by_argv(&words(&[r"C:\Program Files\nodejs\node.exe", &pwsh])), Some("claude"));
+        let fnm = r"C:\Users\u\AppData\Local\fnm_multishells\1234_5678\node.exe";
+        assert_eq!(by_argv(&words(&[fnm, "--no-warnings", &pwsh])), Some("claude"));
+        let codex = format!(r"{npm}\\node_modules\@openai\codex\bin\codex.js");
+        assert_eq!(by_argv(&words(&["node", &codex])), Some("codex"));
+        assert_eq!(by_argv(&words(&["node", r"C:\x\node_modules\nsbagent\cli.js"])), None);
+        assert_eq!(by_name(r"C:\Users\u\bin\claude.exe"), Some("claude"));
     }
 
     #[test]

@@ -211,7 +211,13 @@ fn leading_words(buf: &[u8], words: usize) -> Vec<String> {
     out
 }
 
-fn shell_root(root: &Foreground) -> bool {
+/// Whether `root` is an interactive shell waiting at its prompt for the
+/// person, not one running a command or script it was given.
+pub(crate) fn shell_root(root: &Foreground) -> bool {
+    if cfg!(windows) { windows_shell_root(&root.name, &root.argv) } else { unix_shell_root(root) }
+}
+
+fn unix_shell_root(root: &Foreground) -> bool {
     // Command and script wrappers can share their foreground group with a live agent.
     if root.argv.iter().skip(1).any(|arg| {
         (!arg.starts_with('-') && !arg.starts_with('+'))
@@ -224,6 +230,134 @@ fn shell_root(root: &Foreground) -> bool {
         if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
     let name = program.rsplit('/').next().unwrap_or(program);
     matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh")
+}
+
+/// Windows: PowerShell (7 and 5.1) and cmd, as their documentation reads.
+/// PowerShell with `-NoExit` stays at its prompt whatever it ran first (the
+/// core's own default shell runs a `-Command` so); with `-Command`, `-File`,
+/// `-EncodedCommand` (or a prefix of one) or a bare argument it runs that and
+/// ends. cmd with `/c` (or `/r`) runs a command and ends; `/k` stays. Anything
+/// not known is not a root: a wrong "root" could clear what a live program set.
+fn windows_shell_root(name: &str, argv: &[String]) -> bool {
+    let program = if name.is_empty() { argv.first().map(String::as_str).unwrap_or_default() } else { name };
+    let program = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
+    let args = argv.iter().skip(1).map(String::as_str);
+    match program.strip_suffix(".exe").unwrap_or(&program) {
+        "pwsh" | "powershell" => powershell_stays(args),
+        "cmd" => cmd_stays(args),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Param {
+    Switch,
+    NoExit,
+    /// Takes the next argument as its value.
+    Valued,
+    /// Runs something, then PowerShell ends (unless `-NoExit`).
+    Runs,
+}
+
+/// PowerShell's own parameters and their documented short forms.
+const POWERSHELL: &[(&str, Param)] = &[
+    ("nologo", Param::Switch),
+    ("noprofile", Param::Switch),
+    ("noninteractive", Param::Switch),
+    ("interactive", Param::Switch),
+    ("login", Param::Switch),
+    ("mta", Param::Switch),
+    ("sta", Param::Switch),
+    ("noprofileloadtime", Param::Switch),
+    ("noexit", Param::NoExit),
+    ("executionpolicy", Param::Valued),
+    ("workingdirectory", Param::Valued),
+    ("windowstyle", Param::Valued),
+    ("inputformat", Param::Valued),
+    ("outputformat", Param::Valued),
+    ("configurationname", Param::Valued),
+    ("settingsfile", Param::Valued),
+    ("custompipename", Param::Valued),
+    ("command", Param::Runs),
+    ("file", Param::Runs),
+    ("encodedcommand", Param::Runs),
+    ("commandwithargs", Param::Runs),
+];
+
+const POWERSHELL_SHORT: &[(&str, Param)] = &[
+    ("c", Param::Runs),
+    ("f", Param::Runs),
+    ("e", Param::Runs),
+    ("ec", Param::Runs),
+    ("cwa", Param::Runs),
+    ("l", Param::Switch),
+    ("ex", Param::Valued),
+    ("ep", Param::Valued),
+    ("wd", Param::Valued),
+    ("w", Param::Valued),
+    ("if", Param::Valued),
+    ("inp", Param::Valued),
+    ("o", Param::Valued),
+    ("of", Param::Valued),
+];
+
+/// A PowerShell parameter by its name, a short form, or a prefix only one
+/// kind of parameter has (`-NoE` is `-NoExit`, `-No` could be several).
+fn powershell_param(arg: &str) -> Option<Param> {
+    let name = arg.strip_prefix(['-', '/'])?;
+    let name = name.split(':').next().unwrap_or(name).to_ascii_lowercase();
+    if name.is_empty() {
+        return Some(Param::Runs); // `-`: commands from its input
+    }
+    if let Some((_, param)) = POWERSHELL_SHORT.iter().chain(POWERSHELL).find(|(n, _)| *n == name) {
+        return Some(*param);
+    }
+    let mut kinds = POWERSHELL.iter().filter(|(n, _)| n.starts_with(&name)).map(|(_, p)| *p);
+    let first = kinds.next()?;
+    kinds.all(|p| p == first).then_some(first)
+}
+
+fn powershell_stays<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    let (mut no_exit, mut runs) = (false, false);
+    while let Some(arg) = args.next() {
+        match powershell_param(arg) {
+            Some(Param::NoExit) => no_exit = true,
+            Some(Param::Switch) => {}
+            Some(Param::Valued) => {
+                if !arg.contains(':') {
+                    args.next();
+                }
+            }
+            // What follows is the command or the script's own arguments.
+            Some(Param::Runs) => {
+                runs = true;
+                break;
+            }
+            // A bare argument runs as a file (7) or a command (5.1); unknown: not a root.
+            None if !arg.starts_with(['-', '/']) => {
+                runs = true;
+                break;
+            }
+            None => return false,
+        }
+    }
+    no_exit || !runs
+}
+
+fn cmd_stays<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if lower.starts_with("/c") || lower.starts_with("/r") {
+            return false;
+        }
+        if lower.starts_with("/k") {
+            return true;
+        }
+        if !lower.starts_with('/') {
+            return false;
+        }
+    }
+    true
 }
 
 impl Core {
@@ -352,6 +486,59 @@ mod tests {
         assert_eq!(leading_words(cut, 8), ["node", "/x/bin/gemini"], "the words before a cut one");
         assert!(leading_words(&[1, 0], 8).is_empty());
         assert!(procargs_head(std::process::id() as i32, 8).first().is_some_and(|w| !w.is_empty()));
+    }
+
+    #[test]
+    fn windows_shells_are_roots_unless_given_something_to_run() {
+        let root = |line: &[&str]| windows_shell_root(line[0], &line.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        let hook = "$global:__hc_prompt = $function:prompt; function global:prompt { 1 }";
+        for line in [
+            &["pwsh.exe"][..],
+            &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"],
+            &["PwSh.EXE", "-NoLogo", "-ExecutionPolicy", "Bypass"],
+            &["pwsh", "-nologo", "-ep", "Bypass", "-NoProfile", "-WorkingDirectory", r"C:\x"],
+            &["pwsh", "-ExecutionPolicy:Bypass", "-Login"],
+            &["pwsh.exe", "-NoExit", "-Command", hook],
+            &["pwsh", "-noe", "-c", "Set-Location x"],
+            &["powershell.exe", "-NoProfile", "-NoExit", "-File", "x.ps1"],
+            &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"],
+            &["cmd.exe"],
+            &["CMD.EXE", "/Q", "/K", "echo hi"],
+            &["cmd", "/d", "/k"],
+        ] {
+            assert!(root(line), "{line:?}");
+        }
+        for line in [
+            &["pwsh", "-c", "Get-Date"][..],
+            &["pwsh", "-Command", "x"],
+            &["pwsh", "-command:x"],
+            &["pwsh", "-NoLogo", "-File", "agent.ps1"],
+            &["pwsh", "-f", "agent.ps1"],
+            // After -File, the rest is the script's own arguments.
+            &["pwsh", "-File", "x.ps1", "-NoExit"],
+            &["pwsh", "-EncodedCommand", "ZQBjAGgAbwA="],
+            &["pwsh", "-e", "ZQBjAGgAbwA="],
+            &["pwsh", "-ec", "ZQBjAGgAbwA="],
+            &["pwsh", "-comm", "x"],
+            &["pwsh", "-enc", "x"],
+            &["pwsh", "agent.ps1"],
+            &["pwsh", "-"],
+            &["powershell", "Get-Date"],
+            &["powershell.exe", "-NoProfile", "-Command", "x"],
+            // Not known, or not sure which parameter: not a root.
+            &["pwsh", "-No"],
+            &["pwsh", "-Unknown"],
+            &["cmd", "/c", "echo hi"],
+            &["cmd.exe", "/C", "x.bat"],
+            &["cmd", "/q", "/c", "x"],
+            &["cmd", "/r", "x"],
+            &["cmd", "x.bat"],
+            &["bash.exe"],
+            &["node.exe"],
+            &["claude.exe"],
+        ] {
+            assert!(!root(line), "{line:?}");
+        }
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Windows: processes through a ToolHelp snapshot. A pseudo console has no
 //! process groups: a walk's "group" is the program in front and everything
 //! it started. A kept walk holds while its agent runs with the same start
-//! time; a walk that found none is trusted for a few rounds.
+//! time; a walk that found none is trusted for a few rounds. Windows keeps a
+//! parent's pid in its children after the parent ends, and reuses pids: a
+//! "child" started before its parent is another process's, and not walked.
 
 use crate::agents::{Found, Proc, Procs, SETTLE_ROUNDS, Watch};
 use std::collections::HashMap;
@@ -10,7 +12,6 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-use windows_sys::Win32::System::Threading::*;
 
 /// One snapshot of (parent, pid, exe name), taken at most once a round.
 struct Snapshot {
@@ -25,6 +26,8 @@ pub struct AgentProcs {
     snapshot: Option<Snapshot>,
     /// Terminal → the agent its last walk found (pid, start), or none.
     kept: HashMap<u32, Option<(i32, u64)>>,
+    /// The walk under way: the start time of each process it read.
+    starts: HashMap<i32, u64>,
 }
 
 impl AgentProcs {
@@ -59,23 +62,7 @@ unsafe fn processes() -> Vec<(u32, u32, String)> {
 
 /// A process's creation time (100 ns since 1601), if it is still there to ask.
 fn started(pid: i32) -> Option<u64> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-        if h.is_null() {
-            return None;
-        }
-        let h = OwnedHandle::from_raw_handle(h as RawHandle);
-        let (mut created, mut exited, mut kernel, mut user) = (zeroed(), zeroed(), zeroed(), zeroed());
-        if GetProcessTimes(h.as_raw_handle() as HANDLE, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
-            return None;
-        }
-        let mut code = 0u32;
-        if GetExitCodeProcess(h.as_raw_handle() as HANDLE, &mut code) == 0 || code != STILL_ACTIVE as u32 {
-            return None;
-        }
-        let created: FILETIME = created;
-        Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
-    }
+    super::process_started(pid as u32)
 }
 
 impl Procs for AgentProcs {
@@ -85,7 +72,13 @@ impl Procs for AgentProcs {
             self.root = pid;
         }
         // Processes another user runs can't be opened for their times.
-        Some(Proc { pgid: self.root, mine: true, start: started(pid)? })
+        let start = started(pid)?;
+        let parent = self.snapshot().iter().find(|(_, p, _)| *p == pid as u32).map(|(pp, _, _)| *pp as i32);
+        if pid != self.root && parent.and_then(|pp| self.starts.get(&pp)).is_some_and(|before| start < *before) {
+            return None;
+        }
+        self.starts.insert(pid, start);
+        Some(Proc { pgid: self.root, mine: true, start })
     }
 
     fn names(&mut self, pid: i32) -> [String; 2] {
@@ -120,11 +113,13 @@ impl Watch for AgentProcs {
 
     fn walked(&mut self, id: u32, _group: i32, found: Option<&Found>) {
         self.root = 0;
+        self.starts.clear();
         self.kept.insert(id, found.map(|f| (f.pid, f.start)));
     }
 
     fn forget(&mut self, id: u32) {
         self.root = 0;
+        self.starts.clear();
         self.kept.remove(&id);
     }
 }
@@ -153,6 +148,72 @@ mod tests {
         child.wait().unwrap();
         detector.round(&[1]);
         assert_eq!(detector.ask(1, me, false), None, "its agent is gone: walk again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A ping that runs until killed, under another name when given one.
+    fn waiting(dir: &std::path::Path, name: &str) -> std::process::Child {
+        let ping = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap().join(r"System32\PING.EXE");
+        let exe = dir.join(name);
+        std::fs::copy(ping, &exe).unwrap();
+        std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).spawn().unwrap()
+    }
+
+    #[test]
+    fn a_child_older_than_its_parent_is_another_processs() {
+        // ToolHelp says `older`'s parent is `parent`, but `older` started first:
+        // the pid it names was reused. It is not walked.
+        let dir = std::env::temp_dir().join(format!("ns-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut older = waiting(&dir, "codex.exe");
+        std::thread::sleep(Duration::from_millis(100));
+        let mut parent = waiting(&dir, "host.exe");
+        let mut procs = AgentProcs::default();
+        let table = vec![(1, parent.id(), "host.exe".into()), (parent.id(), older.id(), "codex.exe".into())];
+        // Taken "later": not replaced by a real one while the walk runs.
+        let later = Instant::now() + Duration::from_secs(3600);
+        procs.snapshot = Some(Snapshot { at: later, procs: table });
+        assert_eq!(crate::agents::walk(&mut procs, 1, parent.id() as i32), None);
+        procs.walked(1, 0, None);
+        // Started after it, the same child is its.
+        let mut younger = waiting(&dir, "codex.exe");
+        let table = vec![(1, parent.id(), "host.exe".into()), (parent.id(), younger.id(), "codex.exe".into())];
+        procs.snapshot = Some(Snapshot { at: later, procs: table });
+        let found = crate::agents::walk(&mut procs, 1, parent.id() as i32).map(|f| (f.key, f.pid));
+        assert_eq!(found, Some(("codex", younger.id() as i32)));
+        for child in [&mut older, &mut parent, &mut younger] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_walk_reads_at_most_64_real_processes() {
+        // A chain of cmd.exe, each starting the next, an agent at its end:
+        // found under a short chain, not past the limit.
+        let dir = std::env::temp_dir().join(format!("ns-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ping = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap().join(r"System32\PING.EXE");
+        let agent = dir.join("claude.exe");
+        std::fs::copy(ping, &agent).unwrap();
+        for (depth, found) in [(8, true), (70, false)] {
+            use std::os::windows::process::CommandExt;
+            let line = format!("/c {}{} -n 60 127.0.0.1", "cmd /c ".repeat(depth - 1), agent.display());
+            let mut chain = std::process::Command::new("cmd").raw_arg(&line).spawn().unwrap();
+            let root = chain.id() as i32;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut detector = crate::agents::Detector::new(AgentProcs::default());
+            // The whole chain is up once its agent runs.
+            while unsafe { processes() }.iter().all(|(_, _, n)| !n.eq_ignore_ascii_case("claude.exe")) {
+                assert!(Instant::now() < deadline, "the chain did not start");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(detector.walk(1, root).is_some(), found, "{depth} deep");
+            let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &root.to_string()]).output();
+            chain.wait().unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

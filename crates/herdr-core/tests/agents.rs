@@ -265,3 +265,99 @@ fn on_windows_an_agent_a_shell_started_is_named_until_it_ends() {
     let fg = core.foreground(&t);
     assert!(fg["instance"].is_null() && fg["pid"].as_i64() != Some(agent), "{fg}");
 }
+
+/// A program on this machine's PATH (the core's cleared one lacks it).
+#[cfg(windows)]
+fn tool(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{name}.exe")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("{name}.exe is not on PATH"))
+}
+
+/// An npm global folder as npm writes it on Windows: a package under
+/// `node_modules`, and its cmd and pwsh shims (npm's own text, with this
+/// machine's node in place of a `node` the cleared PATH cannot find).
+/// `cli` is the package's script. The shims' paths mix `\`, `/` and `\\`.
+#[cfg(windows)]
+fn npm_package(core: &Core, package: &str, bin: &str, cli: &str) -> PathBuf {
+    let npm = core.root().join("npm");
+    let dir = npm.join("node_modules").join(package.replace('/', "\\"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cli.js"), cli).unwrap();
+    let node = tool("node");
+    let node = node.display();
+    let cmd = format!(
+        "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n\
+         SET \"_prog={node}\"\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \
+         \"%dp0%\\node_modules\\{}\\cli.js\" %*\r\n",
+        package.replace('/', "\\")
+    );
+    std::fs::write(npm.join(format!("{bin}.cmd")), cmd).unwrap();
+    let ps1 = format!(
+        "#!/usr/bin/env pwsh\n$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\n$ret=0\n\
+         & \"{node}\"  \"$basedir/node_modules/{package}/cli.js\" $args\n$ret=$LASTEXITCODE\nexit $ret\n"
+    );
+    std::fs::write(npm.join(format!("{bin}.ps1")), ps1).unwrap();
+    npm
+}
+
+/// Ends `pid` and what it started.
+#[cfg(windows)]
+fn kill_tree(pid: i64) {
+    let out = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Windows: npm installs an agent as a package node runs, behind a cmd and
+/// a pwsh shim. Started either way, node is in front, and its script's
+/// package names the agent; not once it ended.
+#[test]
+#[cfg(windows)]
+fn on_windows_an_agent_npm_installed_is_named_by_its_package_from_cmd_and_pwsh() {
+    let core = Core::new();
+    let npm = npm_package(&core, "@anthropic-ai/claude-code", "claude", "setInterval(() => {}, 1000);\n");
+    let shim = |ext: &str| npm.join(format!("claude.{ext}")).display().to_string();
+    let pwsh = tool("pwsh").display().to_string();
+    let starts = [
+        vec!["cmd".to_string(), "/c".into(), shim("cmd")],
+        [&pwsh, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]
+            .map(String::from)
+            .into_iter()
+            .chain([format!("& '{}'", shim("ps1"))])
+            .collect(),
+    ];
+    for line in starts {
+        let t = core.run(&line.iter().map(String::as_str).collect::<Vec<_>>());
+        wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
+        let fg = core.foreground(&t);
+        assert!(fg["name"].as_str().unwrap().eq_ignore_ascii_case("node.exe"), "{fg}");
+        let agent = instance_pid(&fg);
+        assert_ne!(agent, core.json(&["get", &t])["pid"].as_i64().unwrap(), "node, not the shell");
+        os::kill(agent);
+        wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
+    }
+}
+
+/// Windows: Codex's npm package is a node launcher that runs a native
+/// program. Node stays in front, and its script names the agent.
+#[test]
+#[cfg(windows)]
+fn on_windows_a_node_launcher_with_a_native_child_is_named_by_its_script() {
+    let core = Core::new();
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let native = core.root().join("codex-x86_64-pc-windows-msvc.exe");
+    std::fs::copy(Path::new(&system).join(r"System32\PING.EXE"), &native).unwrap();
+    let cli = format!(
+        "require('child_process').spawn({}, ['-n', '300', '127.0.0.1'], {{ stdio: 'inherit' }});\nsetInterval(() => {{}}, 1000);\n",
+        serde_json::to_string(native.to_str().unwrap()).unwrap()
+    );
+    let npm = npm_package(&core, "@openai/codex", "codex", &cli);
+    let t = core.run(&["cmd", "/c", npm.join("codex.cmd").to_str().unwrap()]);
+    wait_until("the agent named", || core.foreground(&t)["agent"] == "codex");
+    let fg = core.foreground(&t);
+    assert!(fg["name"].as_str().unwrap().eq_ignore_ascii_case("node.exe"), "{fg}");
+    kill_tree(fg["pid"].as_i64().unwrap());
+    wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
+}

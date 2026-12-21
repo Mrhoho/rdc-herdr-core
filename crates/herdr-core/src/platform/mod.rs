@@ -74,6 +74,13 @@ pub fn start_logout_linger() {
     systemd::start_logout_linger();
 }
 
+/// A running process's start time as the OS keeps it (with its pid, it
+/// names one process). Windows only: None elsewhere, where nothing asks.
+#[cfg(not(windows))]
+pub fn process_started(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// Whether foreground observations can distinguish a shell from its jobs.
 pub fn foreground_tracks_jobs() -> bool {
     cfg!(unix)
@@ -269,6 +276,8 @@ pub use windows_exec::*;
 mod windows_env;
 #[cfg(windows)]
 mod windows_foreground;
+#[cfg(windows)]
+pub use windows_foreground::process_started;
 // Upstream's ssh check; Nearshell's start rule takes its place.
 #[cfg(all(windows, not(feature = "nearshell")))]
 mod windows_session;
