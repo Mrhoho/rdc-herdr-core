@@ -439,7 +439,11 @@ fn h7_pipe_child() {
         "client" => v["client"] = client_probe(&pipe),
         "creator" | "squatter" => {
             let mode = std::env::var("H7_OWNER").unwrap_or_default();
-            let sddl = if role == "squatter" { "D:(A;;GA;;;WD)".to_string() } else { pipe_sddl(me, &mode) };
+            let sddl = if role == "squatter" {
+                std::env::var("H7_SQUAT_SDDL").unwrap_or_else(|_| "D:(A;;GA;;;WD)".to_string())
+            } else {
+                pipe_sddl(me, &mode)
+            };
             v["sddl_asked"] = json!(sddl);
             match make_pipe(&pipe, &sddl, true) {
                 Ok(h) => {
@@ -673,6 +677,39 @@ fn h7_pipe_security() {
             Err(e) => d["error"] = json!(e),
         }
         report["other_account_squat"] = d;
+
+        // D2. The other account names *our* SID as the pipe's owner.
+        let ours = token_facts(process_token())["user"].as_str().unwrap().to_string();
+        let forged = format!("O:{ours}D:(A;;GA;;;WD)");
+        let result2 = public.join("squat2.json");
+        let stop2 = public.join("squat2.stop");
+        let _ = std::fs::remove_file(&result2);
+        let _ = std::fs::remove_file(&stop2);
+        let pipe2 = pipe_name("h7f");
+        let mut env2 = env.clone();
+        env2.retain(|(k, _)| !["H7_RESULT", "H7_PIPE", "H7_STOP"].contains(&k.as_str()));
+        env2.extend([
+            ("H7_RESULT".into(), result2.display().to_string()),
+            ("H7_PIPE".into(), pipe2.clone()),
+            ("H7_STOP".into(), stop2.display().to_string()),
+            ("H7_SQUAT_SDDL".into(), forged),
+        ]);
+        let mut f = json!({});
+        match start_as_other(&user, &pw, &child_cmdline(&copy.display().to_string()), &env2) {
+            Ok(pi) => {
+                f["squatter"] = read_json(&result2, Duration::from_secs(30));
+                if f["squatter"]["created"] == json!(true) {
+                    f["elevated_client"] = client_probe(&pipe2);
+                    if let Some(r) = restricted {
+                        f["medium_impersonated_client"] = imp_value(impersonating(r, || client_probe(&pipe2)));
+                    }
+                }
+                std::fs::write(&stop2, "").unwrap();
+                f["squatter_exit"] = json!(format!("{:?}", finish(pi, Duration::from_secs(10))));
+            }
+            Err(e) => f["error"] = json!(e),
+        }
+        report["other_account_forges_our_sid"] = f;
 
         // E. The real core started by a standard (never elevated) account:
         // its pipe's owner and label, seen from here; a same-user medium
