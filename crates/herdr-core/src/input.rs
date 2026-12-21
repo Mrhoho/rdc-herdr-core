@@ -459,7 +459,7 @@ impl Core {
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
-                    Some(key) => crate::keys::encode(screen, key)?,
+                    Some(key) => crate::keys::encode(screen, t.win32_input, key)?,
                     None => b"\r".to_vec(),
                 };
                 let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
@@ -519,7 +519,7 @@ impl Core {
             let screen = st.screens.get(&id).expect("live terminal has a screen");
             let mut steps = Vec::new();
             for name in names {
-                let bytes = crate::keys::encode(screen, name)?;
+                let bytes = crate::keys::encode(screen, t.win32_input, name)?;
                 let mut key = Gate::default();
                 key.track(&bytes);
                 steps.push(if key.draft_ended { Step::EndDraft(bytes) } else { Step::Write(bytes) });
@@ -544,7 +544,7 @@ impl Core {
                 let default = if reported { "esc" } else { "ctrl+c" };
                 let key = t.stop.clone().unwrap_or_else(|| default.into());
                 let screen = st.screens.get(&id).expect("live terminal has a screen");
-                let bytes = crate::keys::encode(screen, &key)?;
+                let bytes = crate::keys::encode(screen, t.win32_input, &key)?;
                 Ok((key, vec![Step::Write(bytes)]))
             })
             .await?;
@@ -608,6 +608,23 @@ mod tests {
         assert!(gate.has_held());
         assert_eq!(gate.set_busy(false), b"automatictyped");
         assert!(!gate.has_held());
+    }
+
+    #[test]
+    fn keys_encoded_for_win32_input_end_a_draft_as_the_same_keys_typed() {
+        // What `keys` decides from the bytes it is about to type.
+        let screen = ghostty_vt::Terminal::new(80, 24, 1 << 20);
+        let ends = |key: &str| {
+            let mut g = Gate::default();
+            g.track(&crate::keys::encode(&screen, true, key).unwrap());
+            g.draft_ended
+        };
+        for key in ["enter", "ctrl+c", "ctrl+u"] {
+            assert!(ends(key), "{key}");
+        }
+        for key in ["shift+enter", "esc", "a", "alt+x", "up"] {
+            assert!(!ends(key), "{key}");
+        }
     }
 
     #[test]

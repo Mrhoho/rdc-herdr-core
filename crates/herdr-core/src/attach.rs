@@ -378,9 +378,9 @@ mod tests {
         // A full-screen agent turned on kitty keys (with release events) and app cursor keys.
         t.write(b"\x1b[?1049h\x1b[>11u\x1b[?1h");
         t.write(RESET);
-        assert_eq!(crate::keys::encode(&t, "down").unwrap(), b"\x1b[B");
+        assert_eq!(crate::keys::encode(&t, false, "down").unwrap(), b"\x1b[B");
         t.write(b"\x1b[?1049h"); // the next full-screen program, like the picker
-        assert_eq!(crate::keys::encode(&t, "down").unwrap(), b"\x1b[B");
+        assert_eq!(crate::keys::encode(&t, false, "down").unwrap(), b"\x1b[B");
     }
 
     #[test]
