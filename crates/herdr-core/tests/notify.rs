@@ -510,7 +510,7 @@ fn a_spinning_title_is_not_told_and_a_changing_one_at_most_once_a_second() {
     wait_until("the spinner done", || core.file("spun").exists());
     let spun = sub.notifies(channel, Instant::now() + Duration::from_millis(300));
     assert!(start.elapsed() > Duration::from_secs(2), "the spinner ran");
-    assert_eq!(spun.len(), 0, "a spinner frame is no change: {spun:?}");
+    assert_eq!(spun.len(), 0, "a spinner frame is no change: {spun:?} ({:?})", activity(&mut c));
     assert_eq!(activity(&mut c).unwrap()["title"], "Fixing build");
     core.touch("steps");
     let start = Instant::now();

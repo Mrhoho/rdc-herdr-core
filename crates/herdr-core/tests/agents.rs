@@ -99,6 +99,7 @@ impl Core {
     /// agents link to `/bin/sh` and wait with `-c 'read x'` (`WAITS`), never to
     /// `sleep`: a multicall coreutils (uutils, Ubuntu 26.04's) refuses to run
     /// under a name it does not know.
+    #[cfg_attr(windows, allow(dead_code))]
     fn named(&self, name: &str, to: &str) -> String {
         os::named(&self.root().join("bin"), name, to)
     }
@@ -136,7 +137,7 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 fn explain() {
     #[cfg(windows)]
     {
-        let ps = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(sh|bash|claude|codex|node|sleep|cat)\\.exe$' } \
+        let ps = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(sh|bash|claude|codex|node|sleep|cat|cmd|ping)\\.exe$' } \
                   | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize -Wrap | Out-String -Width 300";
         if let Ok(out) = std::process::Command::new("powershell").args(["-NoProfile", "-Command", ps]).output() {
             eprintln!("{}", String::from_utf8_lossy(&out.stdout));
@@ -243,8 +244,18 @@ fn an_exec_into_another_agent_renames_it_and_a_prompt_has_none() {
 #[cfg(windows)]
 fn on_windows_an_agent_a_shell_started_is_named_until_it_ends() {
     let core = Core::new();
-    let claude = core.named("claude", "/bin/sh").replace('/', "\\");
-    let t = core.run(&["cmd", "/c", &format!("{claude} -c \"read x\" & ping -n 300 127.0.0.1 >NUL")]);
+    // A program Windows names claude.exe: a copy of ping (no quoting for cmd).
+    let bin = core.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude.exe");
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::fs::copy(Path::new(&system).join(r"System32\PING.EXE"), &claude).unwrap();
+    let wait = ["-n", "300", "127.0.0.1"];
+    let mut line = vec!["cmd", "/c", claude.to_str().unwrap()];
+    line.extend(wait);
+    line.extend(["&", "ping"]);
+    line.extend(wait);
+    let t = core.run(&line);
     wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
     let shell = core.json(&["get", &t])["pid"].as_i64().unwrap();
     let agent = instance_pid(&core.foreground(&t));
