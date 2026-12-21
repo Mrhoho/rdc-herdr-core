@@ -555,3 +555,74 @@ fn land_from(w: &World, bin: &Path, n: u32, context: &str) -> Output {
     cmd.args(["--json", "install", "--from", exe.to_str().unwrap(), "--expect", &expect(&build_info(bin))]);
     cmd.output().unwrap()
 }
+
+// --- Deciding only: install --plan ------------------------------------------
+
+/// `<installed nhc.exe> --json install --plan --expect <build>`, run from `context`.
+fn plan_from(w: &World, expected: &Value, context: &str) -> Value {
+    let mut cmd = w.command(&w.installed());
+    cmd.env("NEARSHELL_TEST_START_CONTEXT", context);
+    value(cmd.args(["--json", "install", "--plan", "--expect", &expect(expected)]).output().unwrap())
+}
+
+/// A plan's two decisions: `[files, files_refusal, running, running_refusal]`, `-` for null.
+fn decided(plan: &Value) -> [String; 4] {
+    ["files", "files_refusal", "running", "running_refusal"].map(|k| plan[k].as_str().unwrap_or("-").to_string())
+}
+
+/// Every file under the root with its bytes, sorted: what a plan leaves as it was.
+fn root_files(w: &World) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(&entry.path(), out);
+            } else if kind.is_file() {
+                out.push((entry.path().display().to_string(), std::fs::read(entry.path()).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&w.root, &mut out);
+    out.sort();
+    out
+}
+
+/// No core answers there (`server status` starts none on Windows).
+fn no_core(w: &World) -> bool {
+    w.cli_as(&w.installed(), &["server", "status"]).status.code() != Some(0)
+}
+
+#[test]
+fn a_plan_from_where_a_core_may_not_start_reports_and_starts_none() {
+    let w = World::empty(Path::new(NHC));
+    let here = build_info(Path::new(NHC));
+    value(land(&w, Path::new(NHC), 1));
+    // ssh, no core: nothing to do, and none starts (it never tries).
+    let before = root_files(&w);
+    let p = plan_from(&w, &here, SSH);
+    assert_eq!(decided(&p), ["same", "-", "none", "-"]);
+    assert_eq!((&p["installed"], &p["holders"], &p["terminals"]), (&here, &json!(null), &json!(null)));
+    assert_eq!(root_files(&w), before, "the plan wrote");
+    assert!(no_core(&w), "the plan started a core");
+    // Its ConPTY gone: an install of this very build would put it back.
+    std::fs::remove_file(w.root.join(r"bin\conpty\conpty.dll")).unwrap();
+    let p = plan_from(&w, &here, SSH);
+    assert_eq!(decided(&p), ["replace", "-", "none", "-"]);
+    assert_eq!(p["installed"], here);
+    assert!(no_core(&w), "the plan started a core");
+    value(land(&w, Path::new(NHC), 2));
+    // A core started from the desktop, a terminal on it: reported with its
+    // holder from ssh, left as it was.
+    let t = installed(&w, &["run", "--bg", PING[0], PING[1], PING[2], PING[3]]);
+    let address = t["address"].as_str().unwrap().to_string();
+    let status = installed(&w, &["server", "status"]);
+    let p = plan_from(&w, &here, SSH);
+    assert_eq!(decided(&p), ["same", "-", "same", "-"]);
+    assert_eq!((&p["core"], &p["terminals"]), (&here, &json!(1)));
+    assert_eq!(p["holders"], status["holders"]);
+    assert!(p["holders"][0]["pid"].as_u64().is_some_and(|pid| pid > 0), "{p}");
+    assert_eq!(installed(&w, &["server", "status"])["pid"], status["pid"]);
+    assert_eq!(installed(&w, &["get", &address])["state"], "live");
+    installed(&w, &["server", "stop"]);
+}

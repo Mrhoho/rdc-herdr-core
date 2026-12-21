@@ -4,6 +4,8 @@
 //! release or another build of the same one, the running core restarted onto
 //! it and checked. A first install, an update and a broken copy there all take
 //! this path; upstream's `update --from` is refused in this build.
+//! `nhc install --plan --expect <build>` only says what such an install
+//! would do here, by the same rules, and changes nothing.
 
 use crate::api::BuildInfo;
 use crate::paths::Paths;
@@ -74,6 +76,88 @@ fn replaces(candidate: &BuildInfo, installed: Option<&BuildInfo>) -> Result<bool
         Ordering::Equal if (&there.commit, &there.patchset) == (&candidate.commit, &candidate.patchset) => Ok(false),
         Ordering::Equal => Err(Refusal::BuildConflict),
     }
+}
+
+/// What an install of the candidate does with the installed file: replace
+/// it (true) or keep it (false: the same build, its ConPTY in place).
+fn files_step(
+    candidate: &BuildInfo,
+    installed: Option<&BuildInfo>,
+    conpty_ready: impl FnOnce() -> bool,
+) -> Result<bool, Refusal> {
+    // The same build again replaces only what it needs beside it, if broken.
+    Ok(replaces(candidate, installed)? || !conpty_ready())
+}
+
+/// What an install of the candidate does with the running core (None: no
+/// core; Some(None): one whose build it cannot read): restart it onto the
+/// candidate (true) or leave it (false).
+fn running_step(candidate: &BuildInfo, running: Option<Option<&BuildInfo>>) -> Result<bool, Refusal> {
+    match running {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        // A newer one stays even when its file is gone.
+        Some(Some(core)) => replaces(candidate, Some(core)).map(|_| core != candidate),
+    }
+}
+
+/// An install's decision for one place, as `--plan` prints it: the word,
+/// and the refusal's code when the word is `refused`.
+type Decision = (&'static str, Option<&'static str>);
+
+/// What an install of the candidate would do with the installed file and
+/// with the running core, each decided on its own.
+fn planned(
+    candidate: &BuildInfo,
+    installed: Option<&BuildInfo>,
+    conpty_ready: impl FnOnce() -> bool,
+    running: Option<Option<&BuildInfo>>,
+) -> (Decision, Decision) {
+    let decision = |step: Result<bool, Refusal>, yes, no| match step {
+        Ok(true) => (yes, None),
+        Ok(false) => (no, None),
+        Err(r) => ("refused", Some(r.state())),
+    };
+    let files = decision(files_step(candidate, installed, conpty_ready), "replace", "same");
+    let running = match running {
+        None => ("none", None),
+        core => decision(running_step(candidate, core), "restart", "same"),
+    };
+    (files, running)
+}
+
+/// `nhc install --plan --expect <build>`: what an install of that build
+/// would do here, by [`land_staged`]'s rules, read from the installed file
+/// and the running core (asked, never started). Nothing is locked, written,
+/// swept or started; the candidate need not be here.
+pub fn plan(paths: &Paths, expect: &str) -> Result<Value, RpcError> {
+    let candidate =
+        parse_expect(expect).ok_or_else(|| RpcError::invalid_params("the --expect value is not a build identity"))?;
+    let dest = installed(&paths.root().join("bin"));
+    let was = build_of(&dest);
+    let status = crate::client::existing(paths)?
+        .map(|stream| crate::client::call(&stream, "server.status", json!({})))
+        .transpose()?;
+    let core = status.as_ref().map(|s| serde_json::from_value::<BuildInfo>(s["build"].clone()).ok());
+    // ConPTY checked against this build's own pins: the installed file's
+    // when it runs the plan. Another build's pins can only say replace.
+    let ((files, files_refusal), (running, running_refusal)) = planned(
+        &candidate,
+        was.as_ref(),
+        || crate::platform::conpty_ready(&dest).is_ok(),
+        core.as_ref().map(Option::as_ref),
+    );
+    Ok(json!({
+        "expect": candidate,
+        "files": files,
+        "files_refusal": files_refusal,
+        "installed": was,
+        "running": running,
+        "running_refusal": running_refusal,
+        "core": core.flatten(),
+        "holders": status.as_ref().map(|s| s["holders"].clone()),
+        "terminals": status.as_ref().map(|s| s["live"].clone()),
+    }))
 }
 
 /// A build in a few words: `0123456789ab p2` (commit and patchset).
@@ -205,21 +289,16 @@ fn land_staged(paths: &Paths, staged: &Path, bin: &Path, expect: &str) -> Result
         .map(|stream| crate::client::call(&stream, "server.status", json!({})))
         .transpose()?
         .map(|status| serde_json::from_value::<BuildInfo>(status["build"].clone()).ok());
-    if let Some(Some(core)) = &running {
-        replaces(&candidate, Some(core)).map_err(|r| refused(r, core, &candidate))?;
-    }
+    let restart = running_step(&candidate, running.as_ref().map(Option::as_ref))
+        .map_err(|r| refused(r, running.as_ref().and_then(Option::as_ref).unwrap(), &candidate))?;
     let dest = installed(bin);
     let was = build_of(&dest);
-    // The same build again replaces only what it needs beside it, if broken.
-    let replaced = replaces(&candidate, was.as_ref()).map_err(|r| refused(r, was.as_ref().unwrap(), &candidate))?
-        || crate::platform::conpty_ready(&dest).is_err();
+    let replaced = files_step(&candidate, was.as_ref(), || crate::platform::conpty_ready(&dest).is_ok())
+        .map_err(|r| refused(r, was.as_ref().unwrap(), &candidate))?;
     if replaced {
         put(staged, bin, &dest).map_err(|e| failed(format!("cannot put it at {}: {e}", dest.display())))?;
     }
-    let (restarted, handover) = match running {
-        Some(core) if core.as_ref() != Some(&candidate) => restart_onto(paths, &dest, &candidate)?,
-        _ => (false, None),
-    };
+    let (restarted, handover) = if restart { restart_onto(paths, &dest, &candidate)? } else { (false, None) };
     drop(lock);
     Ok(Landed { build: candidate, was, replaced, restarted, handover: handover.map(String::from) })
 }
@@ -343,6 +422,55 @@ mod tests {
         assert_eq!(e.message, "the remote core here is built as dev:com.e:remote, not dev:com.e:remote:scratch-test");
         let e = refused(Refusal::MachineNewer, &build(6, "c6", config), &candidate);
         assert_eq!((e.kind.as_str(), e.hint.as_str()), ("machine_newer", "install a core of that release or newer"));
+    }
+
+    /// `--plan`: the installed file and the running core, each by the
+    /// install's own rules, for a candidate that is the same, newer, older or
+    /// another build than what is here.
+    #[test]
+    fn a_plan_decides_the_file_and_the_core_each_by_the_install_rules() {
+        let config = "dev:com.e:remote";
+        let (old, cur, new) = (build(4, "c4", config), build(5, "c5", config), build(6, "c6", config));
+        let (fork, other) = (build(5, "c9", config), build(5, "c5", "dev:com.e:other"));
+        let (replace, same, restart, none) = (("replace", None), ("same", None), ("restart", None), ("none", None));
+        let (newer, conflict) = (("refused", Some("machine_newer")), ("refused", Some("build_conflict")));
+        // What the file there would get: nothing or a broken copy, an older
+        // release, the candidate itself, its ConPTY gone, or a refusal.
+        let file = [
+            (None, true, replace),
+            (Some(&old), true, replace),
+            (Some(&cur), true, same),
+            (Some(&cur), false, replace),
+            (Some(&new), true, newer),
+            (Some(&fork), true, conflict),
+            (Some(&other), true, conflict),
+        ];
+        // What the core there would get: none, one whose build is unreadable, ...
+        let core = [
+            (None, none),
+            (Some(None), restart),
+            (Some(Some(&old)), restart),
+            (Some(Some(&cur)), same),
+            (Some(Some(&new)), newer),
+            (Some(Some(&fork)), conflict),
+            (Some(Some(&other)), conflict),
+        ];
+        // Every pairing: neither place changes the other's decision.
+        for (installed, conpty, want_files) in file {
+            for (running, want_running) in core {
+                let got = planned(&cur, installed, || conpty, running);
+                assert_eq!(got, (want_files, want_running), "{installed:?} conpty {conpty} / {running:?}");
+            }
+        }
+        // ConPTY is only looked at when the file would otherwise stay.
+        let looked = std::cell::Cell::new(false);
+        planned(&cur, Some(&old), || looked.replace(true), None);
+        planned(&cur, Some(&new), || looked.replace(true), None);
+        assert!(!looked.get());
+        // The same rules seen from another candidate: an older one is refused
+        // by both places, a newer one replaces and restarts.
+        assert_eq!(planned(&old, Some(&cur), || true, Some(Some(&cur))), (newer, newer));
+        assert_eq!(planned(&new, Some(&cur), || true, Some(Some(&cur))), (replace, restart));
     }
 
     #[test]

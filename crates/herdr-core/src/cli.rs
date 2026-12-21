@@ -174,15 +174,20 @@ enum Cmd {
         watch: bool,
     },
     /// Puts this copy of the remote core in place: the installer runs it on
-    /// the copy it wrote (`--from`, under `<root>/bin`).
+    /// the copy it wrote (`--from`, under `<root>/bin`). With `--plan`, only
+    /// says what installing the build `--expect` names would do here.
     #[cfg(all(feature = "nearshell", not(feature = "managed")))]
     #[command(hide = true)]
     Install {
-        #[arg(long)]
-        from: std::path::PathBuf,
+        #[arg(long, required_unless_present = "plan")]
+        from: Option<std::path::PathBuf>,
         /// The build the installer wrote, as hex of its build-info JSON.
         #[arg(long)]
         expect: String,
+        /// Decide only: compare the build `--expect` names with the installed
+        /// file and the running core; start, write and lock nothing.
+        #[arg(long, conflicts_with = "from")]
+        plan: bool,
     },
     #[command(hide = true)]
     Serve {
@@ -572,8 +577,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             return Ok(None);
         }
         #[cfg(all(feature = "nearshell", not(feature = "managed")))]
-        Cmd::Install { from, expect } => {
-            let json = crate::landing::land(&paths, &from, &expect)?;
+        Cmd::Install { from, expect, plan } => {
+            let json = match from {
+                Some(from) if !plan => crate::landing::land(&paths, &from, &expect)?,
+                _ => crate::landing::plan(&paths, &expect)?,
+            };
             Out { human: json.to_string(), json }
         }
         Cmd::Hold { socket } => {
