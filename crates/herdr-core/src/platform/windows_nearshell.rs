@@ -502,7 +502,7 @@ fn parse_context(text: &str) -> Option<StartContext> {
 fn not_here() -> crate::rpc::RpcError {
     crate::rpc::RpcError::new(
         "core_unavailable",
-        "this Windows computer's core starts only from its desktop sign-in, in a normal (not administrator) window or by Nearshell's service: not over ssh, from a service or task, or from an administrator window",
+        "this Windows computer's core starts only from its desktop sign-in, in a normal (not administrator) window or by Nearshell's service: not over ssh, from a service, from a task outside the desktop sign-in, or from an administrator window",
         format!(
             "run {} in a normal window on the desktop, or wait for this computer's Nearshell service to start the core",
             crate::branding::COMMAND
