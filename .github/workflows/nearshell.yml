@@ -491,8 +491,7 @@ jobs:
           try {
             Register-ScheduledTask -TaskName nearshell-ci-s4u -Action $action -Principal $principal -ErrorAction Stop | Out-Null
           } catch {
-            "::warning::cannot register an S4U task here ($_): the batch-logon refusal is covered by unit tests only"
-            exit 0
+            throw "cannot register an S4U task here: $_"
           }
           Start-ScheduledTask -TaskName nearshell-ci-s4u
           $end = (Get-Date).AddSeconds(120)
