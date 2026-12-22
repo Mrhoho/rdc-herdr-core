@@ -493,20 +493,20 @@ impl Core {
     /// so they run off this event loop, which also writes every client's
     /// output. Gives the detector back (a new one if a walk panicked).
     #[cfg(feature = "nearshell")]
-    async fn name_agents(
+    pub(crate) async fn name_agents(
         &self,
         agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
         samples: &mut [(u32, Front, Option<Foreground>)],
     ) -> Option<crate::agents::Detector<crate::platform::AgentProcs>> {
         let mut agents = agents.unwrap_or_else(|| crate::agents::Detector::new(crate::platform::AgentProcs::default()));
-        samples.iter().for_each(|(id, front, _)| agents.members(*id, front.members));
+        let programs: Vec<Option<u32>> = {
+            let st = self.lock();
+            samples.iter().for_each(|(id, f, _)| agents.members(*id, f.members, st.last_output.get(id).copied()));
+            samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
+        };
         agents.round(&samples.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
         let mut found = Vec::with_capacity(samples.len());
         let mut walks = Vec::new();
-        let programs: Vec<Option<u32>> = {
-            let st = self.lock();
-            samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
-        };
         for (i, ((id, front, now), program)) in samples.iter().zip(programs).enumerate() {
             let at_shell = at_prompt(front, now.as_ref(), program);
             let group = if now.is_some() { front.pgid } else { -1 };

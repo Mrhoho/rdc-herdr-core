@@ -596,15 +596,18 @@ machine, so a sample takes one at most, shared by its terminals, and idle
 terminals ask for one rarely. With each sample the holder sends a number
 standing for the processes in the terminal's job (`members`) and whether its
 first program is alone there. A shell alone is at its prompt and is not
-walked. Elsewhere a walk that found no agent is done again within four
-samples once `members` changed. While it stays the same only a program that
-left the job can be new, and the walk is done again after as long as the job
-has been unchanged, at most 32 samples (16 s), on the same samples in every
-terminal. A holder of an older core does not send `members`: its terminals
-are walked every fourth sample, all on the same one. What a sample reads of
-processes it already knows is kept: the holder opens only those new in a
-job, the core only a program new in front, and both keep them open while
-they stay (their pids are then not reused).
+walked, so what it started outside its job (an elevated program in a window of
+its own) no longer counts as running in the terminal. Elsewhere a walk that
+found no agent is done again within four samples (2 s) once `members` changed
+or the terminal printed something. While neither happens only a silent program
+that left the job can be new, and the walk is done again after as long as the
+job has been unchanged, at most 32 samples (16 s), on the same samples in
+every terminal. A holder of an older core does not send `members`, and one
+that could not read all of a job's processes says so: these terminals are
+walked every fourth sample, all on the same one. What a sample reads of
+processes it already knows is kept: the holder opens only those new in a job,
+the core only a program new in front, and both keep them open while they stay
+(their pids are then not reused).
 
 On every platform a sample asks all holders at once, and all have one second
 together to answer: a stuck holder delays a sample by that second, however many

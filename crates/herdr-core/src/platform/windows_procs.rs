@@ -11,7 +11,9 @@
 //! `SETTLE_ROUNDS` once the terminal's job gained or lost a process, or when
 //! that is not known. While its job stays the same only a program that left
 //! the job (`CREATE_BREAKAWAY_FROM_JOB`, an administrator's) can be new: the
-//! walk is then done again ever more rarely, up to `QUIET_ROUNDS` apart.
+//! walk is then done again ever more rarely, up to `QUIET_ROUNDS` apart, but
+//! within `SETTLE_ROUNDS` once the terminal printed something: a program that
+//! draws is not idle, and an agent draws as it starts.
 //! These walks fall on the same rounds in every terminal, and share the
 //! snapshot. A shell alone in its job is not walked at all (`at_prompt`).
 
@@ -19,6 +21,7 @@ use crate::agents::{Found, Proc, Procs, SETTLE_ROUNDS, Watch};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 
@@ -31,6 +34,9 @@ struct Members {
     now: Option<u64>,
     /// The round it last changed.
     changed: u64,
+    /// When the terminal last printed, and the round that told it.
+    output: Option<Instant>,
+    printed: u64,
     seen: u64,
 }
 
@@ -62,7 +68,7 @@ impl AgentProcs {
     /// Whether terminal `id`'s walk of round `walked`, which found none, is due again.
     fn due(&self, id: u32, walked: u64) -> bool {
         let every = match self.members.get(&id) {
-            Some(m) if m.now.is_some() && m.changed <= walked => {
+            Some(m) if m.now.is_some() && m.printed <= walked => {
                 let quiet = (self.round - m.changed).clamp(SETTLE_ROUNDS, QUIET_ROUNDS);
                 1 << quiet.ilog2() // rounded down to a power of two
             }
@@ -136,11 +142,14 @@ impl Procs for AgentProcs {
 }
 
 impl Watch for AgentProcs {
-    fn members(&mut self, id: u32, now: Option<u64>) {
+    fn members(&mut self, id: u32, now: Option<u64>, output: Option<Instant>) {
         let round = self.round + 1; // told before the round
-        let m = self.members.entry(id).or_insert(Members { now, changed: round, seen: round });
+        let m = self.members.entry(id).or_insert(Members { now, changed: round, output, printed: 0, seen: round });
         if m.now != now {
             (m.now, m.changed) = (now, round);
+        }
+        if m.output != output {
+            (m.output, m.printed) = (output, round);
         }
         m.seen = round;
     }
@@ -176,24 +185,32 @@ impl Watch for AgentProcs {
 mod tests {
     use super::*;
     use crate::agents::Detector;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Rounds over `terms` (all with the program `front` in front), each
-    /// terminal's holder saying what `members` gives for (terminal, round).
+    /// terminal's holder saying what `members` gives for (terminal, round),
+    /// and the terminal printing in each round `prints` names.
     /// Returns the rounds that took a snapshot, and how many each terminal walked.
     fn rounds(
         terms: u32,
         rounds: u64,
         front: i32,
         members: impl Fn(u32, u64) -> Option<u64>,
+        prints: impl Fn(u32, u64) -> bool,
     ) -> (Vec<u64>, HashMap<u32, Vec<u64>>) {
         let mut d = Detector::new(AgentProcs::default());
         let (mut taken, mut walked) = (Vec::new(), HashMap::<u32, Vec<u64>>::new());
         let ids: Vec<u32> = (1..=terms).collect();
+        let (start, mut output) = (Instant::now(), HashMap::new());
         for round in 1..=rounds {
             // Terminal n starts at round n: their first walks do not coincide.
             let live = &ids[..ids.len().min(round as usize)];
-            live.iter().for_each(|&id| d.members(id, members(id, round)));
+            for &id in live {
+                if prints(id, round) {
+                    output.insert(id, start + Duration::from_millis(500 * round));
+                }
+                d.members(id, members(id, round), output.get(&id).copied());
+            }
             d.round(live);
             let before = d.watch().snapshots;
             for &id in live {
@@ -209,6 +226,10 @@ mod tests {
             }
         }
         (taken, walked)
+    }
+
+    fn silent(_: u32, _: u64) -> bool {
+        false
     }
 
     /// A program that is no agent and starts nothing, to have in front.
@@ -235,8 +256,8 @@ mod tests {
         let idle = Idle::new("share");
         let quiet = |id: u32, _| Some(id as u64);
         // Ten minutes of rounds.
-        let (one, _) = rounds(1, 1200, idle.pid(), quiet);
-        let (many, walked) = rounds(12, 1200, idle.pid(), quiet);
+        let (one, _) = rounds(1, 1200, idle.pid(), quiet, silent);
+        let (many, walked) = rounds(12, 1200, idle.pid(), quiet, silent);
         // Past the start, one each QUIET_ROUNDS, and the same ones for all.
         let settled = |taken: &[u64]| taken.iter().copied().filter(|r| *r > 100).collect::<Vec<_>>();
         let expected: Vec<u64> = (101..=1200u64).filter(|r| r.is_multiple_of(QUIET_ROUNDS)).collect();
@@ -253,7 +274,7 @@ mod tests {
         // Quiet for long, then a process joins terminal 1's job at `at`:
         // walked within SETTLE_ROUNDS, terminal 2 is not.
         for at in (700..700 + QUIET_ROUNDS).step_by(5) {
-            let (_, walked) = rounds(2, 740, idle.pid(), |id, round| Some((id == 1 && round >= at) as u64));
+            let (_, walked) = rounds(2, 740, idle.pid(), |id, round| Some((id == 1 && round >= at) as u64), silent);
             let next = walked[&1].iter().find(|r| **r >= at).unwrap();
             assert!(next - at < SETTLE_ROUNDS, "changed at {at}, walked at {next}");
             assert!(walked[&2].iter().all(|r| *r < 100 || r.is_multiple_of(QUIET_ROUNDS)), "{walked:?}");
@@ -264,7 +285,7 @@ mod tests {
     fn a_job_that_is_not_known_or_keeps_changing_is_walked_as_before_by_shared_snapshots() {
         let idle = Idle::new("unknown");
         for members in [|_: u32, _: u64| None, |_: u32, round: u64| Some(round)] {
-            let (taken, walked) = rounds(6, 400, idle.pid(), members);
+            let (taken, walked) = rounds(6, 400, idle.pid(), members, silent);
             for walks in walked.values() {
                 assert!(walks.windows(2).all(|w| w[1] - w[0] <= SETTLE_ROUNDS), "{walks:?}");
             }
@@ -275,11 +296,39 @@ mod tests {
     #[test]
     fn a_program_that_left_the_job_waits_no_longer_than_the_job_was_quiet() {
         let idle = Idle::new("left");
-        let (_, walked) = rounds(1, 400, idle.pid(), |_, _| Some(1));
+        let (_, walked) = rounds(1, 400, idle.pid(), |_, _| Some(1), silent);
         for w in walked[&1].windows(2) {
             // Started right after walk w[0], in a job unchanged since round 1.
             assert!(w[1] - w[0] <= (w[1] - 1).clamp(SETTLE_ROUNDS, QUIET_ROUNDS), "{w:?}");
         }
+    }
+
+    #[test]
+    fn output_is_walked_as_soon_as_a_change_in_the_job() {
+        let idle = Idle::new("output");
+        // The job never changes: an agent that left it is told by its drawing.
+        for at in (700..700 + QUIET_ROUNDS).step_by(5) {
+            let (_, walked) = rounds(2, 740, idle.pid(), |_, _| Some(1), |id, round| id == 1 && round == at);
+            let next = walked[&1].iter().find(|r| **r >= at).unwrap();
+            assert!(next - at < SETTLE_ROUNDS, "printed at {at}, walked at {next}");
+            assert!(walked[&2].iter().all(|r| *r < 100 || r.is_multiple_of(QUIET_ROUNDS)), "{walked:?}");
+        }
+    }
+
+    #[test]
+    fn output_adds_one_walk_and_a_steady_one_no_more_than_a_changing_job() {
+        let idle = Idle::new("steady");
+        let settled = |every: u64, terms: u32| {
+            let prints = |id: u32, round: u64| (round + id as u64).is_multiple_of(every);
+            let (taken, _) = rounds(terms, 1300, idle.pid(), |_, _| Some(1), prints);
+            taken.into_iter().filter(|r| *r > 100).count() as u64
+        };
+        // Ten minutes of rounds. Once a minute: one more snapshot each time.
+        let quiet = 1200 / QUIET_ROUNDS;
+        assert!(settled(120, 1) <= quiet + 1 + 1200 / 120);
+        // Every round, in one terminal or many: one each SETTLE_ROUNDS.
+        assert_eq!(settled(1, 1), 1200 / SETTLE_ROUNDS);
+        assert_eq!(settled(1, 6), 1200 / SETTLE_ROUNDS);
     }
 
     #[test]
