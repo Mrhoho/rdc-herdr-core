@@ -41,7 +41,8 @@ fn start(w: &World, bin: &Path, n: u32, expected: &Value) -> Child {
     let from = staged.to_str().unwrap();
     let mut cmd = w.command(&staged);
     cmd.args(["--json", "install", "--from", from, "--expect", &expect(expected)]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    remote::unbusy(|| cmd.spawn())
 }
 
 fn land(w: &World, bin: &Path) -> Output {
@@ -134,11 +135,7 @@ fn a_copy_puts_itself_in_place_once_and_only_as_the_build_it_is() {
     // Only this very binary, in the bin folder, under a temp name.
     let elsewhere = w.dir.join(format!("{prefix}7"));
     std::fs::copy(NHC, &elsewhere).unwrap();
-    let out = w
-        .command(&elsewhere)
-        .args(["--json", "install", "--from", elsewhere.to_str().unwrap(), "--expect", &expect(&here)])
-        .output()
-        .unwrap();
+    let out = w.cli_as(&elsewhere, &["install", "--from", elsewhere.to_str().unwrap(), "--expect", &expect(&here)]);
     assert_eq!(error(out)["kind"], "invalid_params");
     // Upstream's way to swap a binary is no way around the install.
     for args in [&["update", "--from", "/bin/true"][..], &["update", "--from", "/bin/true", "--force"]] {
