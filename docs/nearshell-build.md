@@ -285,17 +285,17 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 | `items.json` 内容损坏、不合规则或是个目录 | 另存为 `items.json.bad`（再次损坏时取代上一份），不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；`layout.json` 里正在关闭的不列出；分割、名字与顺序丢失（`layout_rebuilt`） |
 | 没有 `items.json`，`layout.json` 内容损坏或不合规则 | 同样由标签重建；`layout.json` 留在原处 |
 | `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭；多出的若是已有项里程序起的子终端，由对账并回父终端所在的项（`layout_merged`） |
-| 文件在，但系统暂时不给读（权限、IO、句柄用尽等），或坏文件无法另存 | 不当作损坏：每 100 ms 重试，共 5 次；仍不行就照常启动，见下（`layout_unread`）。`items.json` 可读而只有 `layout.json` 读不出时直接用前者，合并留到下次启动 |
+| 文件在，但系统暂时不给读（权限、IO、句柄用尽等），或坏文件无法另存 | 不当作损坏：每 100 ms 重试，共 5 次；仍不行 core 照常启动，见下（`layout_unread`）。`items.json` 可读而只有 `layout.json` 读不出时直接用前者，合并留到下次启动 |
 
-暂时读不出期间，列表由标签临时重建，只在内存里，两个文件都不写。`layout.get`、接管、输入、`nhc run` 与接入照常；改列表的请求（`layout.apply`、`create`、`close`）一律返回 `layout_unavailable` 且什么也不改，因为改在临时列表上的内容读到文件后就会丢。core 每 2 秒再读一次，读到就换成文件里的列表（`layout_read_again`）、发 `layout` 事件；某一项的终端此前都归同一个设备时，该项沿用这个归属，否则归本机。期间新起的终端留在后台或并入父终端。
+暂时读不出期间没有布局：`layout.get`、`apply`、`create`、`close`、`takeover` 一律返回 `layout_unavailable`，什么也不改、不启动，两个文件都不写，也不发 `layout` 事件。不给临时列表，是因为其中的项 id 与真列表不同，客户端会据此丢掉自己按 id 记下的内容（固定、最近、归属）；客户端收到这个码应保留原来的列表，等 `layout` 事件或自己重试。终端不受影响：`terminal.list`、`run`、`send`、`attach`（`nhc ls`、`run`、`attach`）照常按地址使用，此时不属于任何一项，谁都可以输入。core 每 2 秒再读一次，读到后布局恢复（`layout_read_again`）、版本加一并发 `layout` 事件，归属同 core 刚启动时一样全归本机；期间新起的终端留在后台或并入父终端。
 
 | 方法 | 作用 | 错误 |
 |---|---|---|
-| `layout.get {items: true}` | `{version, items, background, owners}`：`background` 是本机没有 pane 显示、也不在关闭中的活终端 | `client_outdated` |
+| `layout.get {items: true}` | `{version, items, background, owners}`：`background` 是本机没有 pane 显示、也不在关闭中的活终端 | `layout_unavailable`、`client_outdated` |
 | `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的项及其 `generation`（排序改用 `order` 比较）；新建、分割与拆出若结果已在就当作已完成 | `conflict`、`invalid_params`、`capacity`、`not_owner`、`layout_unavailable`、`client_outdated` |
 | `layout.create {edit, run}` | 在本机起一个终端并显示在新的一项或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留在后台，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 与 `layout.apply` 相同，另有 `invalid_params`（`run.on` 指向别的机器）、`spawn_failed` |
 | `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`layout_unavailable`、`client_outdated` |
-| `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`client_outdated` |
+| `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`layout_unavailable`、`client_outdated` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
 | `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied` |
 
@@ -328,7 +328,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 - `close <终端>`：结束该项全部 pane 的程序，人用时先问并写明有几个 pane；带读到的 `generation`，问完之后变了就重读再问。
 - `show <终端> [--name N]`：把后台终端放进列表末尾，名字默认取它自己的名字；已在列表里则什么也不做。
 - `pane out <pane> [--name N]`：把多个 pane 之一拆成自己的一项，紧跟在原项后面。
-- `nhc ls` 的 LIST 列与 JSON 的 `item`（`{id, name}`）说明每个活终端在哪一项；后台的写 `background`、JSON 为 `null`；core 较旧、正在关闭或刚启动而读不到时没有这个字段。
+- `nhc ls` 的 LIST 列与 JSON 的 `item`（`{id, name}`）说明每个活终端在哪一项；后台的写 `background`、JSON 为 `null`；core 较旧、暂时读不出列表，或终端正在关闭、刚启动时没有这个字段。
 - 旧 core（没有列表，经 `-m` 才会遇到）：以上命令返回 `core_outdated` 并提示怎样更新那台机器，什么也不改、不启动；`ls`、`attach` 等照常。
 
 ## core 不管理机器

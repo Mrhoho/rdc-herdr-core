@@ -432,8 +432,10 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     }
     let l = match list(call) {
         Ok(l) => l,
-        // An older core, whose list this cannot read: attaching works all the same.
-        Err(e) if matches!(e.kind.as_str(), "unknown_method" | "core_outdated") => return Ok(()),
+        // An older core, or one that has no list to give now: attaching works all the same.
+        Err(e) if matches!(e.kind.as_str(), "unknown_method" | "core_outdated" | "layout_unavailable") => {
+            return Ok(());
+        }
         // Not reached: attaching would only try the same again.
         Err(e) => return Err(e),
     };

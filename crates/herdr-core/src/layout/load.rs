@@ -4,7 +4,8 @@
 //! put back finds its layout as it left it.
 //!
 //! A file that cannot be read just now is not a damaged one: nothing is
-//! written until it can be (`Loaded::unread`).
+//! written until it can be, and no other list is made up meanwhile: clients
+//! would take its items for the real ones, and forget what they keep of those.
 use super::convert::OldLayout;
 use super::model::*;
 use super::reconcile::{only_here, prune};
@@ -37,14 +38,6 @@ pub struct Live {
     pub helper: bool,
 }
 
-/// The layout, and whether that is only what the live terminals say because
-/// a file could not be read: nothing may be written then.
-#[derive(Debug, PartialEq)]
-pub struct Loaded {
-    pub layout: Layout,
-    pub unread: bool,
-}
-
 enum Found<T> {
     Missing,
     /// It is there, but the system does not give it (now).
@@ -61,12 +54,13 @@ struct Old {
 }
 
 /// `app`: the app's layout document and its version, for cores so old that
-/// the app kept the layout. `live`: oldest first.
-pub fn load(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> Loaded {
+/// the app kept the layout. `live`: oldest first. None: a file cannot be
+/// read just now, and `attempt` is to be called again later.
+pub fn load(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> Option<Layout> {
     let mut tries = 1;
     let why = loop {
         match attempt(state, core_id, app, live) {
-            Ok(layout) => return Loaded { layout, unread: false },
+            Ok(layout) => return Some(layout),
             Err(_) if tries < TRIES => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(WAIT));
@@ -75,7 +69,7 @@ pub fn load(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> L
         }
     };
     log(format_args!("layout_unread error={why:?}"));
-    Loaded { layout: rebuilt(live, None, Vec::new(), "unread"), unread: true }
+    None
 }
 
 /// As `load`, once; an error where a file cannot be read just now, with

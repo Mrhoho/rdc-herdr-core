@@ -21,8 +21,8 @@ impl Dir {
     }
     /// A start, no app document, `live` running.
     fn start(&self, live: &[Live]) -> Layout {
-        let Loaded { layout, unread } = load(&self.0, "c", (&Value::Null, 0), live);
-        assert_eq!((layout.doc.validate(), unread), (Ok(()), false));
+        let layout = load(&self.0, "c", (&Value::Null, 0), live).expect("a list");
+        assert_eq!(layout.doc.validate(), Ok(()));
         layout
     }
 }
@@ -114,14 +114,14 @@ fn a_layout_that_still_followed_the_app_takes_its_document_a_last_time() {
     for (core, version, shown) in [("c", 3, "t4"), ("c", 2, "t1"), ("other", 3, "t1")] {
         let d = Dir::new();
         d.write(OLD_FILE, &following);
-        let got = load(&d.0, "c", (&app(core), version), &[]).layout;
+        let got = load(&d.0, "c", (&app(core), version), &[]).unwrap();
         assert_eq!(addresses(&got)[0], shown, "{core} {version}");
         // Then it is this core's: a later document changes nothing.
-        assert_eq!(load(&d.0, "c", (&app("c"), 9), &[]).layout, got);
+        assert_eq!(load(&d.0, "c", (&app("c"), 9), &[]).unwrap(), got);
     }
     // A core that never had a layout file.
     let d = Dir::new();
-    let got = load(&d.0, "c", (&app("c"), 1), &[]).layout;
+    let got = load(&d.0, "c", (&app("c"), 1), &[]).unwrap();
     assert_eq!((addresses(&got), got.closing.clone()), (vec!["t4"], vec![terminal(5), terminal(6)]));
 }
 
@@ -222,9 +222,9 @@ fn a_converted_list_over_the_edit_bound_is_kept_whole() {
         })
         .collect();
     d.write(OLD_FILE, &json!({"version": 1, "owned": true, "spaces": [{"id": uuid(999), "name": "s", "tabs": tabs}]}));
-    let got = load(&d.0, &core, (&Value::Null, 0), &[]).layout;
+    let got = load(&d.0, &core, (&Value::Null, 0), &[]).unwrap();
     assert_eq!((got.doc.items.len(), Layout::fits(&got.doc)), (256, Err(Error::Capacity)));
-    assert_eq!(load(&d.0, &core, (&Value::Null, 0), &[]).layout, got);
+    assert_eq!(load(&d.0, &core, (&Value::Null, 0), &[]).unwrap(), got);
 }
 
 #[test]
@@ -273,9 +273,7 @@ fn a_file_that_cannot_be_read_just_now_is_neither_replaced_nor_given_up() {
         let (path, away) = (d.0.join(name), d.0.join("away"));
         std::fs::rename(&path, &away).unwrap();
         std::os::unix::fs::symlink(&path, &path).unwrap();
-        let stand_in = load(&d.0, "c", (&Value::Null, 0), &[labelled(1, None), labelled(2, None)]);
-        assert!(stand_in.unread, "{name}");
-        assert_eq!(addresses(&stand_in.layout), ["t1", "t2"]);
+        assert_eq!(load(&d.0, "c", (&Value::Null, 0), &[labelled(1, None)]), None, "{name}");
         assert!(!d.has(BAD_FILE) && std::fs::read_link(&path).is_ok() && (name == FILE || !d.has(FILE)), "{name}");
         // Readable before the last try: as if nothing had been.
         let back = std::thread::spawn({

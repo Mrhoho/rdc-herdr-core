@@ -1,6 +1,6 @@
 use super::*;
 use crate::layout::edit::{Conflict, Edit, Operation};
-use crate::layout::load::{self, FILE, Live, Loaded};
+use crate::layout::load::{self, FILE, Live};
 use crate::layout::model::{Background, Document, Error, Identity};
 use crate::layout::owners::Owners;
 use crate::layout::store::Layout;
@@ -19,7 +19,7 @@ pub(crate) fn load(
     core_id: &str,
     docs: &BTreeMap<String, DocGetResult>,
     reg: &crate::terminals::Registry,
-) -> Loaded {
+) -> Option<Layout> {
     let app = docs.get(APP_DOCUMENT).cloned().unwrap_or_default();
     load::load(state, core_id, (&app.value, app.version), &live(core_id, reg))
 }
@@ -40,37 +40,28 @@ fn live(core_id: &str, reg: &crate::terminals::Registry) -> Vec<Live> {
     live
 }
 
-/// Reads a layout file that could not be read before, and takes it: its
-/// items, and for each the owner its terminals had until now (if they had
-/// one and the same).
-fn read_again(core: &Core) {
+/// Reads a layout file that could not be read before, and takes it. Whether
+/// the layout is there.
+fn read_again(core: &Core) -> bool {
     let mut st = core.lock();
-    let st = &mut *st;
     if !st.layout_unread {
-        return;
+        return true;
     }
     let app = st.docs.get(APP_DOCUMENT).cloned().unwrap_or_default();
     let live = live(&core.info.id, &st.reg);
-    let Ok(mut next) = load::attempt(&core.paths.state, &core.info.id, (&app.value, app.version), &live) else {
-        return;
+    let Ok(layout) = load::attempt(&core.paths.state, &core.info.id, (&app.value, app.version), &live) else {
+        return false;
     };
-    let _ = writeln!(io::stderr(), "core: layout_read_again items={}", next.doc.items.len());
-    let from = |item: &crate::layout::model::Item| {
-        let before = item.root.identities().into_iter().filter_map(|t| st.layout.doc.item_of(&t.core_id, &t.address));
-        let before: Vec<&str> = before.collect();
-        let same = before.windows(2).all(|w| st.owners.owner(w[0]) == st.owners.owner(w[1]));
-        before.first().filter(|_| same).map(|id| id.to_string())
-    };
-    let owners = next.doc.items.iter().map(|i| (i.id.clone(), from(i))).collect();
-    st.owners.carry_over(owners);
+    let _ = writeln!(io::stderr(), "core: layout_read_again items={}", layout.doc.items.len());
     st.layout_unread = false;
-    next.version = next.version.max(st.layout.version);
-    st.layout = next;
-    owners_changed(core, st);
+    st.layout = layout;
+    // A new version tells clients, and items now say who may type.
+    owners_changed(core, &mut st);
+    true
 }
 
-/// Changes to the list wait until its file was read: made to the stand-in,
-/// they would be lost when it is.
+/// Until its file was read there is no layout to show or change. An answer
+/// made up from the terminals would name other items than the real one.
 fn check_read(st: &State) -> Result<(), RpcError> {
     if !st.layout_unread {
         return Ok(());
@@ -78,7 +69,7 @@ fn check_read(st: &State) -> Result<(), RpcError> {
     Err(RpcError::new(
         "layout_unavailable",
         "the list of terminals cannot be read from disk right now; nothing was changed",
-        "programs run on; the core reads it again every few seconds: retry",
+        format!("the core reads it again every few seconds: retry. Until then: `{CLI_NAME} ls`, `{CLI_NAME} attach`"),
     ))
 }
 
@@ -155,10 +146,7 @@ fn resize_for_owners(core: &Core, st: &mut State) {
 
 /// Writes `next` and makes it the layout, as it is (no new version).
 fn write(core: &Core, st: &mut State, next: Layout) -> Result<(), RpcError> {
-    if st.layout_unread {
-        st.layout = next;
-        return Ok(());
-    }
+    check_read(st)?;
     let bytes = serde_json::to_vec(&next).expect("layout serializes");
     write_atomic(&core.paths.state.join(FILE), &bytes)
         .map_err(|e| RpcError::internal(format!("cannot save the layout: {}", e.kind())))?;
@@ -186,6 +174,7 @@ fn result(core: &Core, st: &State) -> LayoutResult {
 pub(super) async fn layout_get(core: Ctx<'_>, _: LayoutGetParams) -> Result<LayoutResult, RpcError> {
     let caller = core.declared().map(|d| d.device.clone());
     let st = core.lock();
+    check_read(&st)?;
     Ok(LayoutResult { caller, ..result(core, &st) })
 }
 
@@ -456,9 +445,10 @@ pub(crate) fn start_upkeep(core: &Arc<Core>) {
     tokio::spawn(async move {
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
-            read_again(&core);
-            follow_terminals(&core);
-            background_changed(&core);
+            if read_again(&core) {
+                follow_terminals(&core);
+                background_changed(&core);
+            }
             if !core.lock().layout.closing.is_empty() && !closing.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let (core, closing) = (core.clone(), closing.clone());
                 tokio::spawn(async move {
@@ -674,6 +664,7 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
     crate::layout::model::fix_id(&mut item).map_err(|_| RpcError::invalid_params("item is a UUID"))?;
     let device = call.declared().map(|d| d.device.clone());
     let mut st = call.lock();
+    check_read(&st)?;
     if st.layout.doc.item(&item).is_none() {
         return Err(RpcError::new("not_found", "no such terminal in the list", "read layout.get"));
     }

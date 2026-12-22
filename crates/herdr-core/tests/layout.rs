@@ -594,10 +594,12 @@ fn state(s: &Core) -> PathBuf {
     find(&root).expect("the core saved its terminals")
 }
 
-fn soon(what: &str, f: impl FnMut() -> Option<()>) {
-    let mut f = f;
+fn soon<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f().is_none() {
+    loop {
+        if let Some(done) = f() {
+            return done;
+        }
         assert!(std::time::Instant::now() < deadline, "{what}");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -774,9 +776,9 @@ fn an_older_layout_and_a_damaged_one_keep_every_program() {
     assert!(state.join("items.json.bad").exists());
 }
 
-/// Its list is on disk but cannot be read for a while: a stand-in shows every
-/// terminal, no change is taken that would be lost, and then the list is back
-/// as it was, with who had what.
+/// Its list is on disk but cannot be read for a while: clients are told so
+/// and never get another list, terminals are reached by address, and then the
+/// list is back as it was, with what started meanwhile.
 #[cfg(unix)]
 #[test]
 fn a_list_that_cannot_be_read_for_a_while_is_waited_for() {
@@ -784,7 +786,7 @@ fn a_list_that_cannot_be_read_for_a_while_is_waited_for() {
     let mut c = Conn::new(&s);
     let sleep = json!({"argv": ["sleep", "100"]});
     let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
-    c.call(1, "layout.create", json!({"edit": edit, "run": sleep}));
+    c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["cat"]}}));
     let split = json!({"operation": {"split": {"item": ITEM, "pane": PANE, "newPane": SPLIT, "axis": "vertical", "branch": BRANCH}},
         "expected": [{"id": ITEM, "generation": 1}]});
     let made = c.call(2, "layout.create", json!({"edit": split, "run": sleep}))["result"].clone();
@@ -795,34 +797,75 @@ fn a_list_that_cannot_be_read_for_a_while_is_waited_for() {
     s.restart();
 
     let mut phone = Framed::new(&s.socket(), Some(DEVICE));
-    let shown = phone.call("layout.get", list())["result"].clone();
-    let items = shown["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2, "{shown}");
-    let (first, second) = (items[0]["id"].clone(), items[1]["id"].clone());
-    let edit = json!({"operation": {"renameItem": {"item": first, "name": "x"}}, "expected": [{"id": first, "generation": 1}]});
+    let mut events = Conn::new(&s);
+    events.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
+    let rename = |generation: u64| {
+        json!({"edits": [{"operation": {"renameItem": {"item": ITEM, "name": "x"}},
+        "expected": [{"id": ITEM, "generation": generation}]}]})
+    };
     let new = json!({"operation": {"newItem": {"item": ITEM2, "name": "", "pane": PANE3}}});
-    for (method, params) in [
-        ("layout.apply", json!({"edits": [edit]})),
-        ("layout.create", json!({"edit": new, "run": sleep})),
-        ("layout.close", json!({"items": [first]})),
-    ] {
-        assert_eq!(phone.call(method, params)["error"]["data"]["kind"], "layout_unavailable", "{method}");
-    }
-    // Typing goes on: who may is not on disk.
-    for item in [first, second] {
-        assert!(phone.call("layout.takeover", json!({"item": item}))["result"].is_object());
-    }
+    let refused = |phone: &mut Framed| {
+        for (method, params) in [
+            ("layout.get", list()),
+            ("layout.apply", rename(2)),
+            ("layout.create", json!({"edit": new, "run": sleep})),
+            ("layout.close", json!({"items": [ITEM]})),
+            ("layout.takeover", json!({"item": ITEM})),
+        ] {
+            assert_eq!(phone.call(method, params)["error"]["data"]["kind"], "layout_unavailable", "{method}");
+        }
+    };
+    refused(&mut phone);
+    // By address everything works, for a device too.
+    let listed = s.cli(&["ls"])["terminals"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert!(listed.as_array().unwrap().iter().all(|t| t.get("item").is_none()), "{listed}");
+    phone.call("terminal.send", json!({"terminal": "t1", "text": "still-here"}));
+    soon("it still answers", || {
+        let read = phone.call("terminal.read", json!({"terminal": "t1"}));
+        read["result"]["text"].as_str().unwrap().contains("still-here").then_some(())
+    });
+    let loose = phone.call("terminal.run", json!({"argv": ["sleep", "100"], "no_parent": true}));
+    assert_eq!(loose["result"]["address"], "t3");
+    phone.call("terminal.run", json!({"argv": ["sleep", "100"], "parent": "t1"}));
+    // Read again and again (every 2 s), it stays as it is.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    refused(&mut phone);
     assert!(std::fs::read_link(&file).is_ok(), "nothing was written over it");
     assert_eq!(std::fs::read(&away).unwrap(), saved);
 
     std::fs::rename(&away, &file).unwrap();
-    soon("the list as it was", || (phone.call("layout.get", list())["result"]["items"] == made["items"]).then_some(()));
-    let back = phone.call("layout.get", list())["result"].clone();
-    assert_eq!(back["owners"], json!({ITEM: DEVICE}));
-    assert!(back["version"].as_u64() > shown["version"].as_u64(), "clients hear of it");
-    let edit =
-        json!({"operation": {"renameItem": {"item": ITEM, "name": "x"}}, "expected": [{"id": ITEM, "generation": 2}]});
-    assert_eq!(phone.call("layout.apply", json!({"edits": [edit]}))["result"]["items"][0]["name"], "x");
+    // The first that subscribers hear is a version newer than the file's.
+    let event = events.event(|_| true)["params"].clone();
+    assert_eq!(event["type"], "layout", "{event}");
+    assert!(event["data"]["version"].as_u64() > made["version"].as_u64(), "{event}");
+    let back = soon("the list with the helper in it", || {
+        let l = phone.call("layout.get", list())["result"].clone();
+        (l["items"][0]["generation"] == 3).then_some(l)
+    });
+    let root = &back["items"][0]["root"];
+    assert_eq!((back["items"].as_array().unwrap().len(), &back["items"][0]["id"]), (1, &json!(ITEM)));
+    assert!([root, &root["children"][0]].contains(&&made["items"][0]["root"]), "{root}");
+    assert_eq!(root["children"].as_array().unwrap().last().unwrap()["terminal"]["address"], "t4");
+    let background = back["background"].as_array().unwrap();
+    assert_eq!((background.len(), &background[0]["address"]), (1, &json!("t3")));
+    assert_eq!(back["owners"], json!({}));
+    let renamed = phone.call("layout.apply", rename(3))["result"].clone();
+    assert_eq!(renamed["items"][0]["name"], "x");
+
+    // Where no terminal changes meanwhile, subscribers hear of it as soon.
+    std::fs::rename(&file, &away).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    s.restart();
+    let (mut c, mut events) = (Conn::new(&s), Conn::new(&s));
+    events.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
+    assert_eq!(c.call(2, "layout.get", list())["error"]["data"]["kind"], "layout_unavailable");
+    std::fs::rename(&away, &file).unwrap();
+    let since = std::time::Instant::now();
+    let event = events.event(|_| true)["params"].clone();
+    assert!(since.elapsed().as_secs() < 15, "it was read again on its own");
+    assert!(event["data"]["version"].as_u64() > renamed["version"].as_u64(), "{event}");
+    assert_eq!(c.call(3, "layout.get", list())["result"]["items"], renamed["items"]);
 }
 
 /// A list may be over the size edits are held to (an older one converted):

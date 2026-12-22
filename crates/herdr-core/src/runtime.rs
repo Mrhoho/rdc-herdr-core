@@ -59,8 +59,8 @@ pub struct State {
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     #[cfg(feature = "nearshell")]
     pub layout: crate::layout::store::Layout,
-    /// Its file could not be read: `layout` is what the terminals say, and
-    /// nothing is written until the file is read.
+    /// Its file could not be read yet: `layout` is empty, and is neither
+    /// given to clients nor written.
     #[cfg(feature = "nearshell")]
     pub layout_unread: bool,
     /// New panes whose terminal is starting, by pane id.
@@ -232,9 +232,9 @@ impl Core {
                 machines,
                 peers,
                 #[cfg(feature = "nearshell")]
-                layout: layout.layout,
+                layout_unread: layout.is_none(),
                 #[cfg(feature = "nearshell")]
-                layout_unread: layout.unread,
+                layout: layout.unwrap_or_default(),
                 ..Default::default()
             }),
             changed: Notify::new(),
