@@ -12,7 +12,8 @@
 //! that is not known. While its job stays the same only a program that left
 //! the job (`CREATE_BREAKAWAY_FROM_JOB`, an administrator's) can be new: the
 //! walk is then done again ever more rarely, up to `QUIET_ROUNDS` apart.
-//! These walks fall on the same rounds in every terminal, and share the snapshot.
+//! These walks fall on the same rounds in every terminal, and share the
+//! snapshot. A shell alone in its job is not walked at all (`at_prompt`).
 
 use crate::agents::{Found, Proc, Procs, SETTLE_ROUNDS, Watch};
 use std::collections::HashMap;

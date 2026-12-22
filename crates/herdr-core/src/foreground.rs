@@ -3,6 +3,8 @@
 //! draw programs themselves. A Nearshell build also names the coding agent
 //! running in the foreground group (`crate::agents`).
 
+#[cfg(feature = "nearshell")]
+use crate::holder_proto::Foreground as Front;
 use crate::input::front_answer;
 use crate::runtime::Core;
 use schemars::JsonSchema;
@@ -130,7 +132,9 @@ impl Open {
         let at: usize = value(read, self.peb + offset_of!(PEB, ProcessParameters))?;
         let params: RTL_USER_PROCESS_PARAMETERS = value(read, at)?;
         // CurrentDirectory.DosPath: right after the standard handles, in what the SDK calls Reserved2.
-        let dir: UNICODE_STRING = value(read, at + 0x38)?;
+        const DIR: usize = 0x38;
+        const { assert!(DIR + size_of::<UNICODE_STRING>() <= size_of::<RTL_USER_PROCESS_PARAMETERS>()) };
+        let dir: UNICODE_STRING = unsafe { (&raw const params).byte_add(DIR).cast::<UNICODE_STRING>().read() };
         let said = [text(params.ImagePathName)?, text(params.CommandLine)?, text(dir)?];
         if let Some((last, about)) = &self.last
             && *last == said
@@ -450,6 +454,15 @@ fn cmd_stays<'a>(args: impl Iterator<Item = &'a str>) -> bool {
     true
 }
 
+/// Whether nothing but the terminal's own shell runs, so there is no agent to
+/// look for. Where the front cannot tell a shell from its jobs (Windows), only
+/// when its holder found the shell alone.
+#[cfg(feature = "nearshell")]
+fn at_prompt(front: &Front, now: Option<&Foreground>, program: Option<u32>) -> bool {
+    (crate::platform::foreground_tracks_jobs() || front.alone)
+        && now.is_some_and(|n| Some(n.pid as u32) == program && shell_root(n))
+}
+
 impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
@@ -468,11 +481,7 @@ impl Core {
             for (id, answer) in asked {
                 let front = front_answer(answer).await;
                 let pgid = front.pgid;
-                #[cfg(feature = "nearshell")]
-                if let Some(agents) = &mut agents {
-                    agents.members(id, front.members);
-                }
-                samples.push((id, pgid, (pgid > 0).then(|| fronts.about(pgid)).flatten()));
+                samples.push((id, front, (pgid > 0).then(|| fronts.about(pgid)).flatten()));
             }
             fronts.sampled();
             #[cfg(feature = "nearshell")]
@@ -493,9 +502,10 @@ impl Core {
     async fn name_agents(
         &self,
         agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
-        samples: &mut [(u32, i32, Option<Foreground>)],
+        samples: &mut [(u32, Front, Option<Foreground>)],
     ) -> Option<crate::agents::Detector<crate::platform::AgentProcs>> {
         let mut agents = agents.unwrap_or_else(|| crate::agents::Detector::new(crate::platform::AgentProcs::default()));
+        samples.iter().for_each(|(id, front, _)| agents.members(*id, front.members));
         agents.round(&samples.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
         let mut found = Vec::with_capacity(samples.len());
         let mut walks = Vec::new();
@@ -503,10 +513,9 @@ impl Core {
             let st = self.lock();
             samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
         };
-        for (i, ((id, pgid, now), program)) in samples.iter().zip(programs).enumerate() {
-            let at_shell = crate::platform::foreground_tracks_jobs()
-                && now.as_ref().is_some_and(|n| Some(n.pid as u32) == program && shell_root(n));
-            let group = if now.is_some() { *pgid } else { -1 };
+        for (i, ((id, front, now), program)) in samples.iter().zip(programs).enumerate() {
+            let at_shell = at_prompt(front, now.as_ref(), program);
+            let group = if now.is_some() { front.pgid } else { -1 };
             match agents.ask(*id, group, at_shell) {
                 Some(known) => found.push(known),
                 None => {
@@ -679,6 +688,24 @@ mod tests {
         ] {
             assert!(!root(line), "{line:?}");
         }
+    }
+
+    #[cfg(feature = "nearshell")]
+    #[test]
+    fn a_shell_is_at_its_prompt_when_nothing_else_can_run() {
+        let front = |alone| Front { alone, ..Front::front(7) };
+        let at = |alone, name: &str, arg: &str, program| {
+            let now = Foreground::new(7, name.into(), vec![name.into(), arg.into()], "/".into());
+            at_prompt(&front(alone), Some(&now), Some(program))
+        };
+        let (shell, flag) = if cfg!(windows) { ("cmd.exe", "/d") } else { ("sh", "-i") };
+        assert!(at(true, shell, flag, 7));
+        // Windows: a program may run behind a shell in front, unless it is alone.
+        assert_eq!(at(false, shell, flag, 7), !cfg!(windows));
+        assert!(!at(true, shell, flag, 8), "not the terminal's own shell");
+        assert!(!at(true, "node", "x.js", 7), "not a shell");
+        assert!(!at(true, shell, if cfg!(windows) { "/c" } else { "-c" }, 7), "given something to run");
+        assert!(!at_prompt(&front(true), None, Some(7)));
     }
 
     #[test]
