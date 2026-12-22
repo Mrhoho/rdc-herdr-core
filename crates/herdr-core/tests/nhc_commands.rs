@@ -1,0 +1,317 @@
+//! What a person's `nhc` does at a terminal: `open`, bare `nhc`'s "new" and
+//! a typed `run` show in a Space, `server stop` asks, and `attach` says when
+//! another device has the Space. Scripts and `--json` are as they were.
+#![cfg(all(unix, feature = "nearshell"))]
+
+#[path = "common/guardian.rs"]
+#[allow(dead_code)]
+mod guardian;
+#[path = "common/pair.rs"]
+mod pair;
+
+use pair::*;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Child, Command};
+use std::time::Duration;
+
+/// `cmd` at a terminal, and what it has shown so far.
+struct Person {
+    pty: Pty,
+    child: Child,
+    seen: Vec<u8>,
+}
+
+impl Person {
+    fn runs(mut cmd: Command) -> Person {
+        let pty = Pty::new(100, 30);
+        let child = cmd.stdin(pty.tty()).stdout(pty.tty()).stderr(pty.tty()).spawn().unwrap();
+        Person { pty, child, seen: Vec::new() }
+    }
+
+    fn sees(&mut self, want: &str) -> &mut Person {
+        self.pty.until(&mut self.seen, want);
+        self
+    }
+
+    fn types(&mut self, text: &str) -> &mut Person {
+        self.pty.master.write_all(text.as_bytes()).unwrap();
+        self
+    }
+
+    /// Reads on until the command ends: its exit code and all it showed.
+    fn ends(mut self) -> (i32, String) {
+        let status = eventually("the command to end", || {
+            self.pty.drain(&mut self.seen);
+            self.child.try_wait().unwrap()
+        });
+        self.pty.drain(&mut self.seen);
+        (status.code().unwrap_or(-1), String::from_utf8_lossy(&self.seen).into_owned())
+    }
+}
+
+fn person(core: &Core, args: &[&str]) -> Person {
+    let mut cmd = core.cmd();
+    cmd.args(args);
+    Person::runs(cmd)
+}
+
+/// Each Space's name and the terminals in it, tab by tab.
+fn spaces(layout: &Value) -> Vec<(String, Vec<Vec<String>>)> {
+    fn leaves(n: &Value, out: &mut Vec<String>) {
+        match n["terminal"]["address"].as_str() {
+            Some(t) => out.push(t.into()),
+            None => n["children"].as_array().into_iter().flatten().for_each(|c| leaves(c, out)),
+        }
+    }
+    let tabs = |s: &Value| {
+        let tabs = s["tabs"].as_array().unwrap().iter();
+        tabs.map(|t| {
+            let mut out = Vec::new();
+            leaves(&t["root"], &mut out);
+            out
+        })
+        .collect()
+    };
+    layout["spaces"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap().into(), tabs(s))).collect()
+}
+
+fn layout(core: &Core) -> Value {
+    core.json(&["space", "ls"])
+}
+
+fn unplaced(core: &Core) -> usize {
+    layout(core)["unplaced"].as_array().unwrap().len()
+}
+
+fn terminals(core: &Core) -> usize {
+    core.json(&["ls", "--all"])["terminals"].as_array().unwrap().len()
+}
+
+/// A folder of the core's to run in: its name is the Space's.
+fn folder(core: &Core) -> std::path::PathBuf {
+    let dir = core.root.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
+    let s = Core::new("");
+    let mut p = person(&s, &["open", "--name", "web", "sh"]);
+    p.types("echo open-$((40+2))\r").sees("open-42");
+    assert_eq!(spaces(&layout(&s)), [("web".to_string(), vec![vec!["t1".to_string()]])]);
+    assert!(s.json(&["get", "t1"])["parent"].is_null());
+
+    // What is run inside it is its child and joins its tab, not a new Space.
+    p.types(&format!("{NHC} run --bg sleep 300\r")).sees("t2 started");
+    eventually("the child in its tab", || {
+        (spaces(&layout(&s)) == [("web".to_string(), vec![vec!["t1".to_string(), "t2".to_string()]])]).then_some(())
+    });
+    assert_eq!(s.json(&["get", "t2"])["parent"], "t1");
+    p.types("\x1c").sees("[detached from t1]");
+    assert_eq!(p.ends().0, 0);
+    assert_eq!(s.json(&["get", "t1"])["state"], "live");
+
+    // A program that cannot start leaves nothing behind.
+    let before = (terminals(&s), spaces(&layout(&s)));
+    let (code, text) = person(&s, &["open", "/no/such/program"]).ends();
+    assert!(code != 0 && text.contains("error:"), "{code}: {text}");
+    // With no terminal to attach, nothing is started at all.
+    for args in [&["open", "sleep", "300"][..], &["--json", "open", "sleep", "300"]] {
+        let (e, code) = error(s.run(args));
+        assert_eq!((e["kind"].as_str(), code), (Some("usage"), 2), "{e}");
+        assert!(e["hint"].as_str().unwrap().contains("nhc space new"), "{e}");
+    }
+    assert_eq!((terminals(&s), spaces(&layout(&s))), before);
+}
+
+#[test]
+fn new_in_the_picker_shows_the_shell_in_a_new_space() {
+    let s = Core::new("");
+    let mut cmd = s.cmd();
+    cmd.env("SHELL", "/bin/sh").env("PWD", folder(&s)).current_dir(folder(&s));
+    let mut p = Person::runs(cmd);
+    p.sees("new").types("\r");
+    // The Space first: keys typed while the picker closes would be lost.
+    eventually("the Space", || {
+        (spaces(&layout(&s)) == [("project".to_string(), vec![vec!["t1".to_string()]])]).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    p.types("echo new-$((40+2))\r").sees("new-42").types("\x1c").sees("[detached from t1]");
+    assert_eq!(p.ends().0, 0);
+}
+
+#[test]
+fn a_run_typed_at_a_terminal_shows_in_a_new_space_and_a_scripts_does_not() {
+    let s = Core::new("");
+    // A script's, whatever it waits for: as upstream, and the same JSON.
+    let started = s.json(&["run", "--bg", "sleep", "300"]);
+    assert_eq!(started["address"], "t1");
+    assert!(started.get("unplaced").is_none(), "{started}");
+    let out = s.run(&["run", "echo", "piped"]);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "piped\n");
+    // A person's `--json`, `--rm`, or child of another: as upstream too.
+    for args in [
+        &["--json", "run", "--bg", "sleep", "300"][..],
+        &["run", "--bg", "--rm", "sleep", "300"],
+        &["run", "--bg", "--parent", "t1", "sleep", "300"],
+    ] {
+        let (code, text) = person(&s, args).ends();
+        assert_eq!(code, 0, "{text}");
+    }
+    assert_eq!((spaces(&layout(&s)).len(), unplaced(&s)), (0, 4));
+
+    // A person's: in a Space named after the folder.
+    let dir = folder(&s);
+    let (code, text) = person(&s, &["run", "--bg", "--cwd", dir.to_str().unwrap(), "sleep", "300"]).ends();
+    assert!(code == 0 && text.contains("started") && !text.contains("no Space"), "{text}");
+    eventually("its Space", || (spaces(&layout(&s)).first()?.0 == "project").then_some(()));
+    // One that is waited for: there while it runs, gone once it has ended.
+    let mut p = person(&s, &["run", "echo run-$((40+2)); read x; exit 3"]);
+    eventually("the second Space", || (spaces(&layout(&s)).len() == 2).then_some(()));
+    let running = spaces(&layout(&s))[1].1[0][0].clone();
+    s.json(&["keys", &running, "enter"]);
+    p.sees("run-42");
+    let (code, text) = p.ends();
+    assert!(code == 3 && text.contains("(exit 3)"), "{code}: {text}");
+    eventually("the Space gone", || (spaces(&layout(&s)).len() == 1).then_some(()));
+    assert_eq!(unplaced(&s), 4);
+}
+
+/// Until the app hands the layout over, the core may not make Spaces: a
+/// person's terminal runs all the same and says so.
+#[test]
+fn without_a_layout_to_change_a_run_says_it_is_in_no_space() {
+    let s = Core::new("");
+    let stream = herdr_core::platform::connect(&s.root.join("run/c.sock")).unwrap();
+    let call = |method: &str, params: Value| herdr_core::client::call(&stream, method, params).unwrap();
+    let id = call("server.status", json!({}))["core"]["id"].clone();
+    let app = json!({"schemaVersion": 1, "coreID": id, "spaces": [], "operations": []});
+    call("doc.set", json!({"name": "nearshell.layout", "value": app, "version": 0}));
+
+    let (code, text) = person(&s, &["run", "--bg", "sleep", "300"]).ends();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("t1 started") && text.contains("t1 runs, but no Space shows it (following)"), "{text}");
+    let (code, text) = person(&s, &["open", "sleep", "300"]).ends();
+    assert!(code != 0 && text.contains("follows the app's layout"), "{code}: {text}");
+    assert_eq!((terminals(&s), unplaced(&s)), (1, 1), "open left nothing");
+    let mut cmd = s.cmd();
+    cmd.env("SHELL", "/bin/sh");
+    let mut p = Person::runs(cmd);
+    p.sees("new").types("\r").sees("(following)");
+    std::thread::sleep(Duration::from_millis(700));
+    p.types("\x1c").sees("[detached from t2]");
+    assert_eq!(p.ends().0, 0);
+}
+
+#[test]
+fn stopping_the_core_asks_a_person_and_no_one_else() {
+    let s = Core::new("");
+    s.json(&["run", "--bg", "sleep", "300"]);
+    for (answer, code) in [("n\r", 130), ("\r", 130), ("\x04", 130)] {
+        let mut p = person(&s, &["server", "stop"]);
+        p.sees("1 live terminal").sees("[y/N]").types(answer);
+        assert_eq!(p.ends().0, code, "{answer:?}");
+    }
+    assert_eq!(s.json(&["get", "t1"])["state"], "live");
+    // Restarting keeps the programs: no question.
+    assert_eq!(person(&s, &["server", "status"]).ends().0, 0);
+    let mut p = person(&s, &["server", "stop"]);
+    p.sees("[y/N]").types("y\r");
+    let (code, text) = p.ends();
+    assert!(code == 0 && text.contains("core stopped"), "{code}: {text}");
+    assert!(herdr_core::platform::connect(&s.root.join("run/c.sock")).is_err());
+
+    // No question for a script, nor for `--json` at a terminal.
+    for at_terminal in [false, true] {
+        let s = Core::new("");
+        s.json(&["run", "--bg", "sleep", "300"]);
+        if at_terminal {
+            let (code, text) = person(&s, &["--json", "server", "stop"]).ends();
+            assert!(code == 0 && text.contains("\"stopped\":true") && !text.contains("y/N"), "{text}");
+        } else {
+            let out = s.run(&["server", "stop"]);
+            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(value(out)["stopped"], true);
+        }
+    }
+}
+
+/// A device that took a Space over has its typing: a person attaching to it
+/// is told, and asked whether to take it.
+#[test]
+fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
+    let w = World::new();
+    // Made by the device on box: the device's, which `attach` knows.
+    let mut p = person(&w.mac, &["-m", "box", "open", "--name", "work", "sh"]);
+    p.types("echo made-$((40+2))\r").sees("made-42").types("\x1c").sees("[detached from box/t1]");
+    assert_eq!(p.ends().0, 0);
+    let owners = || layout(&w.boxed)["owners"].as_object().unwrap().len();
+    assert_eq!(owners(), 1);
+    let mut p = person(&w.mac, &["-m", "box", "attach", "t1"]);
+    p.types("echo again-$((40+2))\r").sees("again-42").types("\x1c").sees("[detached");
+    let (_, text) = p.ends();
+    assert!(!text.contains("[y/N]"), "{text}");
+
+    // Box's own user: told who has it. No: watching, and it stays the device's.
+    let mut p = person(&w.boxed, &["attach", "t1"]);
+    p.sees("Device d0d0d0d0").sees("\"work\"").sees("[y/N]").types("\r").sees("again-42");
+    p.types("echo lost-$((40+2))\r");
+    std::thread::sleep(Duration::from_millis(500));
+    p.types("\x1c").sees("[detached from t1]");
+    let (_, text) = p.ends();
+    assert!(!text.contains("lost-42"), "{text}");
+    assert_eq!(owners(), 1);
+    // Only watching: no question.
+    let mut p = person(&w.boxed, &["attach", "--observe", "t1"]);
+    p.sees("again-42").types("\x1c").sees("[detached from t1]");
+    assert!(!p.ends().1.contains("[y/N]"));
+    // Yes: box's user types into it from now on.
+    let mut p = person(&w.boxed, &["attach", "t1"]);
+    p.sees("[y/N]").types("y\r");
+    eventually("box's user has it", || (owners() == 0).then_some(()));
+    std::thread::sleep(Duration::from_millis(700));
+    p.types("echo mine-$((40+2))\r").sees("mine-42").types("\x1c").sees("[detached from t1]");
+    p.ends();
+
+    // And the device is told in turn.
+    let mut p = person(&w.mac, &["-m", "box", "attach", "t1"]);
+    p.sees("That machine's user has the Space").sees("[y/N]").types("y\r");
+    eventually("the device has it again", || (owners() == 1).then_some(()));
+    std::thread::sleep(Duration::from_millis(700));
+    p.types("\x1c").sees("[detached from box/t1]");
+    p.ends();
+}
+
+/// The core is started outside the desktop login: what a person starts from
+/// it gets that login's display and session bus, and nothing else of theirs.
+#[cfg(all(target_os = "linux", not(feature = "managed")))]
+#[test]
+fn a_program_a_person_starts_gets_their_desktop_session() {
+    let s = Core::new("");
+    let env_of = |args: &[&str], ssh: bool| {
+        let file = s.root.join(format!("env-{}", herdr_core::platform::random_hex()));
+        let mut cmd = s.cmd();
+        cmd.env("DISPLAY", "elsewhere:7").env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/x/bus").env("API_TOKEN", "x");
+        if ssh {
+            cmd.env("SSH_CONNECTION", "100.1.1.1 1 100.2.2.2 22");
+        }
+        cmd.args(args).arg(format!("env > {0}.part; mv {0}.part {0}; sleep 300", file.display()));
+        let mut p = Person::runs(cmd);
+        let text = eventually("its environment", || {
+            p.pty.drain(&mut p.seen);
+            std::fs::read_to_string(&file).ok()
+        });
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+        assert!(!text.contains("API_TOKEN"), "{text}");
+        text.lines().filter(|l| l.starts_with("DISPLAY=") || l.starts_with("DBUS_")).count()
+    };
+    assert_eq!(env_of(&["open"], false), 2);
+    assert_eq!(env_of(&["run", "--bg"], false), 2);
+    assert_eq!(env_of(&["open"], true), 0, "an ssh login's is not a desktop's");
+    assert_eq!(env_of(&["run", "--bg", "--rm"], false), 0, "not in a Space: as before");
+    let logs = s.root.join("state/herdr-core/default/core.log");
+    assert!(!std::fs::read_to_string(logs).unwrap_or_default().contains("elsewhere:7"));
+}

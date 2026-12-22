@@ -552,6 +552,17 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
     env
 }
 
+/// What this process's desktop login decides for programs (`SESSION`), as a
+/// person's command passes it along with a program it starts. None from an ssh
+/// login, and none on macOS and Windows, where the core runs in the login.
+#[cfg(feature = "nearshell")]
+pub fn session_env() -> std::collections::BTreeMap<String, String> {
+    #[cfg(target_os = "linux")]
+    return systemd::session_of(utf8_vars().collect());
+    #[cfg(not(target_os = "linux"))]
+    Default::default()
+}
+
 /// Milliseconds on a clock that keeps counting while the computer sleeps:
 /// a device away from a Space it took over is away while the Mac sleeps too.
 #[cfg(all(feature = "nearshell", unix))]

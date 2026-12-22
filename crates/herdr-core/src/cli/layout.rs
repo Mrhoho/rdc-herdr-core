@@ -146,7 +146,7 @@ pub(super) struct NewPane {
 }
 
 impl NewPane {
-    fn params(self) -> Value {
+    pub(super) fn params(self) -> Value {
         let cwd = if self.on.is_none() && on_this_machine() { from_here(self.cwd) } else { self.cwd };
         let mut run = json!({"cwd": cwd, "on": self.on});
         match shell_line(&self.argv) {
@@ -361,11 +361,164 @@ fn apply(call: Call, make: impl Fn(&Value) -> Result<Value, RpcError>) -> Result
 
 /// Starts the new pane's terminal and shows it.
 fn created(call: Call, edit: Value, run: NewPane, pane: &str) -> Result<Out, RpcError> {
-    let l = call("layout.create", json!({"edit": edit, "run": run.params()}))?;
+    let l = create(call, edit, run.params(), pane)?;
     let names = Names::read(call)?;
     let (_, p) = find_pane(&l, &names, pane)?;
     let human = format!("{} started in pane {}", names.address(&p["terminal"]), short_id(&p["id"]));
     Ok(Out { json: l, human })
+}
+
+/// Starts `run` for `pane` and shows it. When it was started but could not be
+/// shown, it is ended again: nothing is left running that no Space shows.
+fn create(call: Call, edit: Value, run: Value, pane: &str) -> Result<Value, RpcError> {
+    let e = match call("layout.create", json!({"edit": edit, "run": run})) {
+        Ok(l) => return Ok(l),
+        Err(e) => e,
+    };
+    let look = json!({"all": true, "labels": {crate::api::layout::PANE_LABEL: pane}});
+    // The core itself is gone: asking it more would only start another.
+    let left = if e.kind == "unavailable" { None } else { call("terminal.list", look).ok() };
+    let Some(left) = left else {
+        let hint = format!("it may have been started all the same: see `{CLI_NAME} ls`");
+        return Err(RpcError { hint: if e.hint.is_empty() { hint } else { format!("{}; {hint}", e.hint) }, ..e });
+    };
+    let left = left["terminals"].as_array().cloned().unwrap_or_default();
+    for t in &left {
+        let named = json!({"terminal": t["address"]});
+        let ended = call("terminal.kill", named.clone()).and_then(|_| call("terminal.rm", named.clone()));
+        if ended.is_err_and(|e| e.kind != "not_found") {
+            let t = for_people(t.clone())["address"].as_str().unwrap_or("?").to_string();
+            let hint = format!("{t} was started and is in no Space: {CLI_NAME} attach {t}, or {CLI_NAME} kill {t}");
+            return Err(RpcError { hint, ..e });
+        }
+    }
+    let hint = if left.is_empty() { e.hint } else { "what was started for it is ended again: retry".into() };
+    Err(RpcError { hint, ..e })
+}
+
+/// A new Space with one terminal running `run`; that terminal's address.
+fn new_space(name: Option<String>, mut run: Value, call: Call) -> Result<String, RpcError> {
+    if on_this_machine() {
+        run["env"] = json!(session_env());
+    }
+    let pane = new_uuid();
+    let edit = json!({"operation": {"newSpace": {"space": new_uuid(), "name": name.unwrap_or_default(),
+        "tab": new_uuid(), "tabName": "", "pane": pane}}});
+    let l = create(call, edit, run, &pane)?;
+    let mut panes = Vec::new();
+    spaces(&l).flat_map(tabs).for_each(|t| leaves(&t["root"], &mut panes));
+    let shown = panes.iter().find(|p| p["id"] == pane.as_str()).and_then(|p| p["terminal"]["address"].as_str());
+    shown.map(String::from).ok_or_else(|| RpcError::internal("the new Space does not show its terminal"))
+}
+
+/// `open [program]`: a new Space running it, and this terminal put on it.
+pub(super) fn open(paths: &Paths, name: Option<String>, run: NewPane, json: bool, call: Call) -> Result<(), RpcError> {
+    if !interactive(json) {
+        return Err(RpcError::new(
+            "usage",
+            "open needs a terminal to attach",
+            format!("`{CLI_NAME} space new` starts a program in a new Space without attaching"),
+        ));
+    }
+    let address = new_space(name, run.params(), call)?;
+    let message = crate::attach::run(paths, &address, false, 0).map_err(|e| {
+        let e = client::explain_closed(paths, e);
+        if e.kind == "finished" {
+            return e;
+        }
+        let t = for_people(json!({"address": address}))["address"].as_str().unwrap_or("?").to_string();
+        RpcError { hint: format!("{t} is in its new Space all the same: {CLI_NAME} attach {t}"), ..e }
+    })?;
+    eprintln!("{message}");
+    Ok(())
+}
+
+/// Bare `nhc`'s "new": in a new Space too, or as before where the app still
+/// keeps the layout.
+pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
+    match new_space(None, run.clone(), call) {
+        Err(e) if e.kind == "following" => {
+            let r = call("terminal.run", run)?;
+            say_unplaced(&json!({"address": for_people(r.clone())["address"], "unplaced": e.kind}));
+            Ok(r["address"].as_str().unwrap_or_default().to_string())
+        }
+        r => r,
+    }
+}
+
+/// `run` typed by a person outside any terminal of ours: it shows in a new
+/// Space while it runs. Inside one it is that terminal's child and joins its
+/// tab; `--rm` is for a command nobody means to look at again.
+pub(super) fn place_run(p: &mut RunParams, json: bool) {
+    p.new_space = interactive(json) && !p.rm && p.parent.is_none() && (p.no_parent || client::terminal_id().is_none());
+    // A kept terminal outlives the login these belong to.
+    if p.new_space && !p.keep && on_this_machine() {
+        p.env = session_env();
+    }
+}
+
+/// Says when a run's terminal is in no Space though it was to be.
+pub(super) fn say_unplaced(r: &Value) {
+    if let Some(why) = r["unplaced"].as_str() {
+        let t = r["address"].as_str().unwrap_or("?");
+        eprintln!("[{CLI_NAME}] {t} runs, but no Space shows it ({why}): {CLI_NAME} attach {t}");
+    }
+}
+
+/// This desktop login's display, session bus and SSH agent, for a program a
+/// person starts from it. The core is often started before or outside the
+/// login and has none. Not from an ssh login, and not from inside a terminal
+/// of ours, whose own may be from an earlier login.
+fn session_env() -> std::collections::BTreeMap<String, String> {
+    if std::env::var_os("HC_TERMINAL_ID").is_some() {
+        return Default::default();
+    }
+    crate::platform::session_env()
+}
+
+/// Before a person's `attach`: when someone else has the terminal's Space,
+/// what they type would go nowhere. Says who has it and offers to take it.
+pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError> {
+    let l = match call("layout.get", json!({})) {
+        Ok(l) => l,
+        Err(e) if e.kind == "unknown_method" => return Ok(()), // a core older than Spaces
+        // Not reached: attaching would only try the same again.
+        Err(e) => return Err(e),
+    };
+    // An older core on another machine does not say which device we are there.
+    if (on_this_machine() && l["owners"].as_object().is_none_or(|o| o.is_empty()))
+        || (!on_this_machine() && l["caller"].is_null())
+    {
+        return Ok(());
+    }
+    let t = call("terminal.get", json!({"terminal": terminal}))?;
+    let Some((space, who)) = held(&l, &t["address"]) else { return Ok(()) };
+    let name = space["name"].as_str().unwrap_or_default();
+    eprintln!("{who} has the Space \"{name}\": you can watch, but what you type goes nowhere.");
+    if surface::confirmed("Take it over? They can no longer type into it.")? {
+        call("layout.takeover", json!({"space": space["id"]}))?;
+    }
+    Ok(())
+}
+
+/// The Space showing the terminal at `address`, and who has it, if that is
+/// not the one asking.
+fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, String)> {
+    let shows = |s: &&Value| {
+        let mut panes = Vec::new();
+        tabs(s).for_each(|t| leaves(&t["root"], &mut panes));
+        panes.iter().any(|p| p["terminal"]["address"] == *address)
+    };
+    let space = spaces(l).find(shows)?;
+    let owner = &l["owners"][space["id"].as_str().unwrap_or_default()];
+    if *owner == l["caller"] {
+        return None;
+    }
+    let who = match owner.as_str() {
+        Some(device) => format!("Device {}\u{2026}", device.get(..8).unwrap_or(device)),
+        None => "That machine's user".into(),
+    };
+    Some((space, who))
 }
 
 fn done(l: Value, what: &str) -> Result<Out, RpcError> {
@@ -520,5 +673,54 @@ mod tests {
         assert_eq!(find_pane(&l, &names, "c111").unwrap().1["id"], "C1111111-0000");
         assert!(find_space(&l, "a00").is_err());
         assert_eq!(find_space(&l, "work").unwrap()["id"], "A0000000-0000");
+    }
+
+    #[test]
+    fn a_space_is_held_by_whoever_is_not_asking() {
+        let l = |owner: Value, caller: Value| {
+            json!({"caller": caller, "owners": {"S1": owner}, "spaces": [{"id": "S1", "name": "work",
+                "tabs": [{"root": {"terminal": {"address": "t3"}}}]}]})
+        };
+        let who = |l: Value, t: &str| held(&l, &json!(t)).map(|(_, who)| who);
+        let (phone, mac) = (json!("0123456789"), json!("abcdef"));
+        // This machine's user: theirs unless a device took it.
+        assert_eq!(who(l(Value::Null, Value::Null), "t3"), None);
+        assert_eq!(who(l(phone.clone(), Value::Null), "t3").unwrap(), "Device 01234567\u{2026}");
+        assert_eq!(who(l(phone.clone(), Value::Null), "t4"), None, "in no Space: anyone's");
+        // A device: only what it took.
+        assert_eq!(who(l(mac.clone(), mac.clone()), "t3"), None);
+        assert_eq!(who(l(Value::Null, mac.clone()), "t3").unwrap(), "That machine's user");
+        assert_eq!(who(l(phone, mac), "t3").unwrap(), "Device 01234567\u{2026}");
+    }
+
+    /// A core that starts the terminal but cannot show it.
+    #[test]
+    fn a_terminal_no_space_could_show_is_ended_or_named() {
+        use std::cell::RefCell;
+        let tried = |kind: &'static str, killable: bool| {
+            let calls = RefCell::new(Vec::new());
+            let call = |method: &str, p: Value| {
+                calls.borrow_mut().push(method.to_string());
+                match method {
+                    "layout.create" => Err(RpcError::new(kind, "m", "h")),
+                    "terminal.list" => {
+                        assert_eq!(p["labels"], json!({"nearshell.pane": "P"}));
+                        Ok(json!({"terminals": [{"address": "t5"}]}))
+                    }
+                    _ if killable => Ok(json!({})),
+                    _ => Err(RpcError::new("internal", "", "")),
+                }
+            };
+            let e = create(&call, json!({}), json!({}), "P").unwrap_err();
+            assert_eq!(e.kind, kind);
+            (e.hint, calls.into_inner())
+        };
+        let (hint, calls) = tried("conflict", true);
+        assert!(hint.contains("ended again"), "{hint}");
+        assert_eq!(calls, ["layout.create", "terminal.list", "terminal.kill", "terminal.rm"]);
+        assert!(tried("conflict", false).0.contains("nhc kill t5"));
+        let (hint, calls) = tried("unavailable", true);
+        assert!(hint.contains("nhc ls"), "{hint}");
+        assert_eq!(calls, ["layout.create"], "a core that is gone is not started again");
     }
 }

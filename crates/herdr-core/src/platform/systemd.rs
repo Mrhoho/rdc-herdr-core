@@ -239,6 +239,21 @@ pub(super) fn service_env(mut env: BTreeMap<String, String>) -> BTreeMap<String,
     env
 }
 
+/// The login session's part of a caller's environment: `SESSION` alone,
+/// without what no longer answers. Empty for an ssh login.
+#[cfg(feature = "nearshell")]
+pub(super) fn session_of(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if super::SSH_LOGIN.iter().any(|k| env.contains_key(*k)) {
+        return BTreeMap::new();
+    }
+    super::drop_unreachable_displays(&mut env);
+    env.retain(|k, v| SESSION.contains(&k.as_str()) && !v.is_empty());
+    if env.get("SSH_AUTH_SOCK").is_some_and(|s| std::os::unix::net::UnixStream::connect(s).is_err()) {
+        env.remove("SSH_AUTH_SOCK");
+    }
+    env
+}
+
 /// systemd-run's arguments for one hc service, without environment values.
 /// OOMPolicy: a program killed for memory must not stop the whole service.
 /// No ManagedOOMPreference: systemd rewrites its cgroup xattr on every property
@@ -724,6 +739,26 @@ mod tests {
         assert_eq!(ssh.keys().collect::<Vec<_>>(), ["HC_SESSION", "PATH"]);
         let desktop = super::service_env(map(&[("DISPLAY", ":0"), ("PATH", "/usr/bin")]));
         assert!(desktop.contains_key("DISPLAY"), "a desktop that doesn't tell systemd keeps its display");
+    }
+
+    #[cfg(feature = "nearshell")]
+    #[test]
+    fn a_person_passes_on_their_login_session_and_nothing_else() {
+        let desktop = map(&[
+            ("DISPLAY", "elsewhere:3"), // not a local socket: taken as it is
+            ("XAUTHORITY", "/home/u/.Xauthority"),
+            ("WAYLAND_DISPLAY", "/no-such-hc-test-compositor"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus"),
+            ("SSH_AUTH_SOCK", "/no-such-hc-test-agent"),
+            ("XDG_SESSION_TYPE", ""),
+            ("PATH", "/home/u/bin"),
+            ("API_TOKEN", "secret"),
+        ]);
+        let passed = super::session_of(desktop.clone());
+        assert_eq!(passed.keys().collect::<Vec<_>>(), ["DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "XAUTHORITY"]);
+        let mut ssh = desktop;
+        ssh.insert("SSH_CONNECTION".into(), "100.1.1.1 1 100.2.2.2 22".into());
+        assert!(super::session_of(ssh).is_empty(), "an ssh login's never becomes a program's");
     }
 
     #[test]

@@ -25,6 +25,8 @@ mod output;
 mod route;
 mod run;
 mod server;
+#[cfg(feature = "nearshell")]
+mod surface;
 mod update;
 use file::*;
 #[cfg(not(feature = "nearshell"))]
@@ -133,6 +135,15 @@ enum Cmd {
         /// The Space: its name or the start of its id.
         space: String,
     },
+    /// Start a program (default: the shell) in a new Space and attach to it.
+    #[cfg(feature = "nearshell")]
+    Open {
+        /// The Space's name (default: named after its first terminal's folder).
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        run: layout::NewPane,
+    },
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
     /// Templates you can run by name (~/.config/herdr-core/templates).
@@ -207,17 +218,28 @@ enum Cmd {
     },
 }
 
+#[cfg(not(feature = "nearshell"))]
 const HELP: &str = include_str!("help.txt");
+#[cfg(feature = "nearshell")]
+const HELP: &str = include_str!("help_nhc.txt");
 const SKILL: &str = include_str!("SKILL.md");
 
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {
-    use clap::CommandFactory;
-    Cli::command()
+    command()
         .get_subcommands()
         .filter(|c| !c.is_hide_set() && c.get_name() != "help")
         .map(|c| c.get_name().to_string())
         .collect()
+}
+
+/// The command line as this build names and offers it.
+fn command() -> clap::Command {
+    use clap::CommandFactory;
+    let cmd = branded_command(Cli::command());
+    #[cfg(feature = "nearshell")]
+    let cmd = surface::offered(cmd);
+    cmd
 }
 
 // Clap derives help from doc comments; brand that authored text before parsing.
@@ -268,8 +290,8 @@ pub fn main() -> i32 {
     }
     // Before parsing we can only guess (for how to print a parse error).
     let piped = !std::io::stdout().is_terminal();
-    use clap::{CommandFactory, FromArgMatches};
-    let cli = match branded_command(Cli::command())
+    use clap::FromArgMatches;
+    let cli = match command()
         .try_get_matches_from(std::env::args_os().take(1).chain(args.iter().cloned()))
         .and_then(|m| Cli::from_arg_matches(&m))
     {
@@ -506,17 +528,26 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
         let argv: Vec<String> = std::env::var("SHELL").into_iter().filter(|s| !s.is_empty()).collect();
         // On another machine: its own shell, in its home.
         let run = if on_this_machine() { json!({"argv": argv, "cwd": here()}) } else { json!({}) };
-        let r = call(paths, "terminal.run", run)?;
-        r["address"].as_str().unwrap_or_default().to_string()
+        new_shell(paths, run)?
     } else if let Some(machine) = chosen.strip_prefix('+') {
         // No program: its own shell, whatever that is there.
         let r = call(paths, "terminal.run", json!({"on": machine}))?;
         r["address"].as_str().unwrap_or_default().to_string()
     } else {
+        #[cfg(feature = "nearshell")]
+        layout::offer_takeover(&chosen, &|method, params| call(paths, method, params))?;
         chosen
     };
     eprintln!("{}", crate::attach::run(paths, &address, false, 0).map_err(|e| client::explain_closed(paths, e))?);
     Ok(None)
+}
+
+/// The shell a person picked with "new"; Nearshell shows it in a new Space.
+fn new_shell(paths: &Paths, run: Value) -> Result<String, RpcError> {
+    #[cfg(feature = "nearshell")]
+    return layout::new_shell(run, &|method, params| call(paths, method, params));
+    #[cfg(not(feature = "nearshell"))]
+    Ok(call(paths, "terminal.run", run)?["address"].as_str().unwrap_or_default().to_string())
 }
 
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
@@ -548,6 +579,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let Some(cmd) = cmd else {
         return bare(&paths, json);
     };
+    // Stopping ends every terminal: a person is asked, a script is not.
+    #[cfg(feature = "nearshell")]
+    if matches!(cmd, Cmd::Server { action: ServerCmd::Stop }) && interactive(json) {
+        surface::confirm_stop(&paths)?;
+    }
     #[cfg(feature = "managed")]
     if let Some(out) = managed::command(&paths, &cmd)? {
         return Ok(Some(out));
@@ -589,7 +625,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             return Ok(None);
         }
         Cmd::Attach(p) => {
-            let message = crate::attach::run(&paths, &pick(p.terminal)?, p.observe, p.history)
+            let terminal = pick(p.terminal)?;
+            #[cfg(feature = "nearshell")]
+            if interactive(json) && !p.observe {
+                layout::offer_takeover(&terminal, &raw)?;
+            }
+            let message = crate::attach::run(&paths, &terminal, p.observe, p.history)
                 .map_err(|e| client::explain_closed(&paths, e))?;
             eprintln!("{message}");
             return Ok(None);
@@ -639,7 +680,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             p.wait = !p.bg;
             p.die_with_parent = !p.outlive_parent; // what an older core reads
+            #[cfg(feature = "nearshell")]
+            layout::place_run(&mut p, json);
             let r = call("terminal.run", to(&p))?;
+            #[cfg(feature = "nearshell")]
+            layout::say_unplaced(&r);
             if p.wait && !asked {
                 return ran(&r);
             }
@@ -888,6 +933,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Pane { action } => layout::pane(action, &raw)?,
         #[cfg(feature = "nearshell")]
         Cmd::Takeover { space } => layout::takeover(space, &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Open { name, run } => {
+            layout::open(&paths, name, run, json, &raw)?;
+            return Ok(None);
+        }
         Cmd::File { action } => match file(action, asked, call)? {
             Some(out) => out,
             None => return Ok(None),
@@ -1254,6 +1304,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
     #[cfg(feature = "nearshell")]
     ("space ls", "layout.get"),
+    #[cfg(feature = "nearshell")]
+    ("open", "layout.create"),
     #[cfg(feature = "nearshell")]
     ("space new", "layout.create"),
     #[cfg(feature = "nearshell")]

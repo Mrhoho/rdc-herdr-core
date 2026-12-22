@@ -31,16 +31,6 @@ pub fn text(source: &str) -> String {
     out.push_str(&source[end..]);
     out.replace("~/.config/herdr-core", CONFIG_DIR)
         .replace("Tests need their own `HC_SESSION` and scratch XDG paths.", TESTS)
-        .replace("latest release, at least X, or a build", "use Nearshell to update its bundled core")
-        // Machines are Nearshell's node service's: no `machine` command here.
-        .replace(
-            "  machine add|ls|login|update|rename|rm   other machines, over ssh or a command\n                              (--via 'fly ssh console -a x --pty=false -C')\n",
-            "",
-        )
-        .replace(
-            "Options: --json (default when piped",
-            "-m <machine>: run it on that machine's core (box/t7 and --on box too); exit 4: no such machine, 5: the connection ended, 1: not reachable (the error's kind says why).\nOptions: --json (default when piped",
-        )
 }
 
 /// Where this build's config lives, for prose (the root is the account's, not HOME's).
@@ -88,7 +78,7 @@ pub fn upstream_distribution() -> Result<(), crate::rpc::RpcError> {
         return Err(crate::rpc::RpcError::new(
             "managed_distribution",
             "this build is distributed with Nearshell",
-            "update it through Nearshell",
+            "update it through Nearshell: its app on a Mac, `nearshell-node update` on Linux",
         ));
     }
     Ok(())

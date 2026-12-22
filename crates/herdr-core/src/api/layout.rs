@@ -121,12 +121,14 @@ fn result(core: &Core, st: &State) -> LayoutResult {
         spaces: st.layout.doc.spaces.clone(),
         unplaced: unplaced(core, st).into_iter().map(|u| u.identity).collect(),
         owners: st.owners.list(),
+        caller: None,
     }
 }
 
 pub(super) async fn layout_get(core: Ctx<'_>, _: Empty) -> Result<LayoutResult, RpcError> {
+    let caller = core.declared().map(|d| d.device.clone());
     let st = core.lock();
-    Ok(result(core, &st))
+    Ok(LayoutResult { caller, ..result(core, &st) })
 }
 
 /// Layout calls change the layout here only once it no longer follows an
@@ -243,10 +245,11 @@ fn done(doc: &Document, edit: &Edit) -> bool {
 }
 
 /// The label that ties a terminal to the pane it was started for.
-const PANE_LABEL: &str = "nearshell.pane";
+pub(crate) const PANE_LABEL: &str = "nearshell.pane";
 
 pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Result<LayoutResult, RpcError> {
     let LayoutCreateParams { mut edit, mut run } = p;
+    run.new_space = false;
     edit.fix_ids().map_err(|_| RpcError::invalid_params("ids are UUIDs"))?;
     let Some((pane, _)) = edit.created() else {
         return Err(RpcError::invalid_params("create takes a newSpace, newTab or split edit"));
@@ -261,15 +264,7 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
         }
         editable(&st)?;
         // Where it goes must still be there before anything starts.
-        let probe = Identity { core_id: target.clone(), address: "t1".into(), created_ms: u64::MAX };
-        let mut trial = edit.clone();
-        *trial.created().expect("a creation").1 = probe.clone();
-        let mut doc = st.layout.doc.clone();
-        match trial.apply(&mut doc, &mut vec![Unplaced { identity: probe, effect: None }]) {
-            Ok(Ok(())) => Layout::fits(&doc).map_err(|e| refusal(0, e))?,
-            Ok(Err(Conflict)) => return Err(conflict("the edit does not match the layout now")),
-            Err(e) => return Err(refusal(0, e)),
-        }
+        possible(core, &st, &edit)?;
         let found = labelled(&st, &target, &pane)?;
         // A retry after its pane was closed: its terminal is ending.
         if closed(&st, &target, &pane) {
@@ -295,6 +290,61 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
             Identity { core_id: target, address: t.address, created_ms: t.created_ms }
         }
     };
+    show(core, edit, identity)
+}
+
+/// Whether `edit`, a creation, fits the layout now, whatever terminal it shows.
+fn possible(core: &Core, st: &State, edit: &Edit) -> Result<(), RpcError> {
+    let probe = Identity { core_id: core.info.id.clone(), address: "t1".into(), created_ms: u64::MAX };
+    let mut trial = edit.clone();
+    *trial.created().expect("a creation").1 = probe.clone();
+    let mut doc = st.layout.doc.clone();
+    match trial.apply(&mut doc, &mut vec![Unplaced { identity: probe, effect: None }]) {
+        Ok(Ok(())) => Layout::fits(&doc).map_err(|e| refusal(0, e)),
+        Ok(Err(Conflict)) => Err(conflict("the edit does not match the layout now")),
+        Err(e) => Err(refusal(0, e)),
+    }
+}
+
+/// `terminal.run` with `new_space`: the edit that will show its terminal in
+/// a Space of its own, named after its folder. The run gets the new pane's
+/// label, so what it starts joins its tab.
+pub(super) fn plan_space(core: Ctx<'_>, run: &mut RunParams) -> Result<Edit, RpcError> {
+    let pane = new_uuid();
+    let edit = Edit {
+        operation: Operation::NewSpace {
+            space: new_uuid(),
+            name: String::new(),
+            tab: new_uuid(),
+            tab_name: String::new(),
+            pane: pane.clone(),
+            identity: Identity::default(),
+        },
+        expected: Vec::new(),
+        insert_after_tab: None,
+        move_before: None,
+        automatic_space_name: None,
+        zoom_new_pane: None,
+    };
+    let st = core.lock();
+    editable(&st)?;
+    possible(core, &st, &edit)?;
+    run.labels.push(Label(PANE_LABEL.into(), pane));
+    Ok(edit)
+}
+
+/// Shows the terminal a run started as `plan_space` planned, unless it has
+/// ended already.
+pub(super) fn show_started(core: Ctx<'_>, edit: Edit, t: &Terminal) -> Result<(), RpcError> {
+    if !core.lock().reg.terminals.get(&t.id()).is_some_and(|t| t.is_live()) {
+        return Ok(());
+    }
+    let identity = Identity { core_id: core.info.id.clone(), address: t.address.clone(), created_ms: t.created_ms };
+    show(core, edit, identity).map(|_| ())
+}
+
+/// Applies `edit`, a creation, with the terminal started for it.
+fn show(core: Ctx<'_>, mut edit: Edit, identity: Identity) -> Result<LayoutResult, RpcError> {
     let mut st = core.lock();
     *edit.created().expect("a creation").1 = identity.clone();
     // Closed or taken by another pane meanwhile: it is not this pane's to show.
