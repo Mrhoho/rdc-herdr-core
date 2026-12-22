@@ -137,9 +137,18 @@ fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
     for args in [&["open", "sleep", "300"][..], &["--json", "open", "sleep", "300"]] {
         let (e, code) = error(s.run(args));
         assert_eq!((e["kind"].as_str(), code), (Some("usage"), 2), "{e}");
-        assert!(e["hint"].as_str().unwrap().contains("nhc space new"), "{e}");
+        assert!(e["hint"].as_str().unwrap().contains("nhc open --bg"), "{e}");
     }
     assert_eq!((terminals(&s), spaces(&layout(&s))), before);
+
+    // --bg needs none: a script gets its record, a person its address.
+    let bg = s.json(&["open", "--bg", "--name", "logs", "sleep", "300"]);
+    assert_eq!((bg["state"].as_str(), bg["parent"].is_null()), (Some("live"), true), "{bg}");
+    let address = bg["address"].as_str().unwrap().to_string();
+    assert_eq!(spaces(&layout(&s))[1], ("logs".to_string(), vec![vec![address]]));
+    let (code, text) = person(&s, &["open", "--bg", "sleep", "300"]).ends();
+    assert!(code == 0 && text.trim_end().ends_with(" started"), "{code}: {text}");
+    assert_eq!(spaces(&layout(&s)).len(), 3);
 }
 
 #[test]
@@ -263,7 +272,7 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
 
     // Box's own user: told who has it. No: watching, and it stays the device's.
     let mut p = person(&w.boxed, &["attach", "t1"]);
-    p.sees("Device d0d0d0d0").sees("\"work\"").sees("[y/N]").types("\r").sees("again-42");
+    p.sees("Device d0d0d0d0").sees("t1 \"work\"").sees("[y/N]").types("\r").sees("again-42");
     p.types("echo lost-$((40+2))\r");
     std::thread::sleep(Duration::from_millis(500));
     p.types("\x1c").sees("[detached from t1]");
@@ -284,7 +293,7 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
 
     // And the device is told in turn.
     let mut p = person(&w.mac, &["-m", "box", "attach", "t1"]);
-    p.sees("That machine's user has the Space").sees("[y/N]").types("y\r");
+    p.sees("That machine's user has box/t1 \"work\"").sees("[y/N]").types("y\r");
     eventually("the device has it again", || (owners() == 1).then_some(()));
     std::thread::sleep(Duration::from_millis(700));
     p.types("\x1c").sees("[detached from box/t1]");
@@ -308,7 +317,7 @@ fn a_question_after_the_list_ends_by_ctrl_c_or_a_kill() {
             p.sees("t1").types(down);
             std::thread::sleep(Duration::from_millis(200));
             // The name without its control character.
-            p.types("\r").sees("the Space \"work\"").sees("[y/N]");
+            p.types("\r").sees("has t1 \"work\"").sees("[y/N]");
             if how.is_empty() {
                 // SAFETY: a signal to the test's own child.
                 unsafe { libc::kill(p.child.id() as i32, signal) };

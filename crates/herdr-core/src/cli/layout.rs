@@ -83,7 +83,7 @@ pub(super) enum PaneCmd {
         /// Below it rather than beside it.
         #[arg(long)]
         down: bool,
-        /// Show the new pane alone in its tab.
+        /// Show the new pane alone in its terminal.
         #[arg(long)]
         zoom: bool,
         #[command(flatten)]
@@ -94,18 +94,18 @@ pub(super) enum PaneCmd {
         /// The pane: its terminal's address, its name, or the start of its id.
         pane: String,
     },
-    /// Swap two panes of a tab.
+    /// Swap two panes of a terminal.
     Swap {
         /// The pane: its terminal's address, its name, or the start of its id.
         pane: String,
         /// The other pane.
         other: String,
     },
-    /// Show a pane alone in its tab (--off: show the whole tab again).
+    /// Show a pane alone in its terminal (--off: show all its panes again).
     Zoom {
         /// The pane: its terminal's address, its name, or the start of its id.
         pane: String,
-        /// Show the whole tab again.
+        /// Show all panes again.
         #[arg(long)]
         off: bool,
     },
@@ -115,7 +115,7 @@ pub(super) enum PaneCmd {
         pane: String,
         name: Option<String>,
     },
-    /// Move a pane beside another (below with --down), in any tab.
+    /// Move a pane beside another (below with --down), in any terminal.
     Mv {
         /// The pane: its terminal's address, its name, or the start of its id.
         pane: String,
@@ -290,7 +290,9 @@ pub(super) fn pane(action: PaneCmd, call: Call) -> Result<Out, RpcError> {
                 let (t, first) = find_pane(l, &names, &pane)?;
                 let (t2, second) = find_pane(l, &names, &other)?;
                 if t["id"] != t2["id"] {
-                    return Err(RpcError::invalid_params("swap takes two panes of one tab; move one with `pane mv`"));
+                    return Err(RpcError::invalid_params(
+                        "swap takes two panes of one terminal; move one with `pane mv`",
+                    ));
                 }
                 Ok(json!({"operation": {"swap": {"tab": t["id"], "first": first["id"], "second": second["id"]}},
                     "expected": expected(&[t])}))
@@ -330,10 +332,11 @@ pub(super) fn pane(action: PaneCmd, call: Call) -> Result<Out, RpcError> {
     }
 }
 
-/// `takeover <space>`: from now on only this machine's user types into it.
-pub(super) fn takeover(space: String, call: Call) -> Result<Out, RpcError> {
+/// `takeover <terminal>`: from now on only this machine's user types into it
+/// (with `-m`, only this device).
+pub(super) fn takeover(terminal: String, call: Call) -> Result<Out, RpcError> {
     let l = call("layout.get", json!({}))?;
-    let s = find_space(&l, &space)?;
+    let s = find_terminal(&l, &Names::read(call)?, &terminal)?;
     done(call("layout.takeover", json!({"space": s["id"]}))?, "taken over")
 }
 
@@ -369,7 +372,7 @@ fn created(call: Call, edit: Value, run: NewPane, pane: &str) -> Result<Out, Rpc
 }
 
 /// Starts `run` for `pane` and shows it. When it was started but could not be
-/// shown, it is ended again: nothing is left running that no Space shows.
+/// shown, it is ended again: nothing is left running that no device shows.
 fn create(call: Call, edit: Value, run: Value, pane: &str) -> Result<Value, RpcError> {
     let e = match call("layout.create", json!({"edit": edit, "run": run})) {
         Ok(l) => return Ok(l),
@@ -388,7 +391,8 @@ fn create(call: Call, edit: Value, run: Value, pane: &str) -> Result<Value, RpcE
         let ended = call("terminal.kill", named.clone()).and_then(|_| call("terminal.rm", named.clone()));
         if ended.is_err_and(|e| e.kind != "not_found") {
             let t = for_people(t.clone())["address"].as_str().unwrap_or("?").to_string();
-            let hint = format!("{t} was started and is in no Space: {CLI_NAME} attach {t}, or {CLI_NAME} kill {t}");
+            let hint =
+                format!("{t} was started, but no device shows it: {CLI_NAME} attach {t}, or {CLI_NAME} kill {t}");
             return Err(RpcError { hint, ..e });
         }
     }
@@ -396,9 +400,11 @@ fn create(call: Call, edit: Value, run: Value, pane: &str) -> Result<Value, RpcE
     Err(RpcError { hint, ..e })
 }
 
-/// A new Space with one terminal running `run`; that terminal's address.
-fn new_space(name: Option<String>, mut run: Value, call: Call) -> Result<String, RpcError> {
-    if on_this_machine() {
+/// A new terminal in the list every device shows, running `run`: its address.
+/// (The layout keeps it as a Space with one tab.) `person`: started by hand,
+/// so it gets their login session.
+fn new_terminal(name: Option<String>, mut run: Value, person: bool, call: Call) -> Result<String, RpcError> {
+    if person && on_this_machine() {
         run["env"] = json!(session_env());
     }
     let pane = new_uuid();
@@ -408,39 +414,48 @@ fn new_space(name: Option<String>, mut run: Value, call: Call) -> Result<String,
     let mut panes = Vec::new();
     spaces(&l).flat_map(tabs).for_each(|t| leaves(&t["root"], &mut panes));
     let shown = panes.iter().find(|p| p["id"] == pane.as_str()).and_then(|p| p["terminal"]["address"].as_str());
-    shown.map(String::from).ok_or_else(|| RpcError::internal("the new Space does not show its terminal"))
+    shown.map(String::from).ok_or_else(|| RpcError::internal("the layout does not show the new terminal"))
 }
 
-/// `open [program]`: a new Space running it, and this terminal put on it.
+/// `open [program]`: a new terminal running it, and this one put on it.
 pub(super) fn open(paths: &Paths, name: Option<String>, run: NewPane, json: bool, call: Call) -> Result<(), RpcError> {
     if !interactive(json) {
         return Err(RpcError::new(
             "usage",
             "open needs a terminal to attach",
-            format!("`{CLI_NAME} space new` starts a program in a new Space without attaching"),
+            format!("`{CLI_NAME} open --bg` starts it without attaching and prints its address"),
         ));
     }
-    let address = new_space(name, run.params(), call)?;
+    let address = new_terminal(name, run.params(), true, call)?;
     let message = crate::attach::run(paths, &address, false, 0).map_err(|e| {
         let e = client::explain_closed(paths, e);
         if e.kind == "finished" {
             return e;
         }
         let t = for_people(json!({"address": address}))["address"].as_str().unwrap_or("?").to_string();
-        RpcError { hint: format!("{t} is in its new Space all the same: {CLI_NAME} attach {t}"), ..e }
+        RpcError { hint: format!("{t} was started all the same: {CLI_NAME} attach {t}"), ..e }
     })?;
     eprintln!("{message}");
     Ok(())
 }
 
-/// Bare `nhc`'s "new": in a new Space too, or as before where the app still
+/// `open --bg`: the same terminal, not attached; the record `run --bg` gives.
+pub(super) fn open_bg(name: Option<String>, run: NewPane, json: bool, call: Call) -> Result<Out, RpcError> {
+    let address = new_terminal(name, run.params(), interactive(json), call)?;
+    // Whatever reading it back says (it may have ended), it was started.
+    let r = call("terminal.get", json!({"terminal": address})).unwrap_or_else(|_| json!({"address": address}));
+    let human = format!("{} started", for_people(r.clone())["address"].as_str().unwrap_or("?"));
+    Ok(Out { json: r, human })
+}
+
+/// Bare `nhc`'s "new": as `open` does, or as before where the app still
 /// keeps the layout or it has no room.
 pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
-    match new_space(None, run.clone(), call) {
+    match new_terminal(None, run.clone(), true, call) {
         Err(e) if matches!(e.kind.as_str(), "following" | "capacity") => {
             let r = call("terminal.run", run)?;
             let t = for_people(r.clone())["address"].as_str().unwrap_or("?").to_string();
-            eprintln!("[{CLI_NAME}] {t} runs, but no Space shows it ({}): {CLI_NAME} attach {t}", e.kind);
+            eprintln!("[{CLI_NAME}] {t} runs, but your devices do not show it ({}): {CLI_NAME} attach {t}", e.kind);
             Ok(r["address"].as_str().unwrap_or_default().to_string())
         }
         r => r,
@@ -458,7 +473,7 @@ fn session_env() -> std::collections::BTreeMap<String, String> {
     crate::platform::session_env()
 }
 
-/// Before a person's `attach`: when someone else has the terminal's Space,
+/// Before a person's `attach`: when someone else has the terminal,
 /// what they type would go nowhere. Says who has it and offers to take it.
 pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError> {
     if !surface::can_ask() {
@@ -477,24 +492,31 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
         return Ok(());
     }
     let t = call("terminal.get", json!({"terminal": terminal}))?;
-    let Some((space, who)) = held(&l, &t["address"]) else { return Ok(()) };
-    let name = shown(&space["name"]);
-    eprintln!("{who} has the Space \"{name}\": you can watch, but what you type goes nowhere.");
-    if surface::confirmed("Take it over? They can no longer type into it.")? {
+    let Some((space, tab, who)) = held(&l, &t["address"]) else { return Ok(()) };
+    let address = for_people(t.clone())["address"].as_str().unwrap_or("?").to_string();
+    let name = [tab, space].into_iter().map(|n| shown(&n["name"])).find(|n| !n.is_empty());
+    let name = name.map(|n| format!(" \"{n}\"")).unwrap_or_default();
+    eprintln!("{who} has {address}{name}: you can watch, but what you type goes nowhere.");
+    // They are taken by the Space, which older apps give several tabs.
+    let with = match tabs(space).count() {
+        0 | 1 => String::new(),
+        n => format!(" It comes with {} more in its group.", n - 1),
+    };
+    if surface::confirmed(&format!("Take it over? They can no longer type into it.{with}"))? {
         call("layout.takeover", json!({"space": space["id"]}))?;
     }
     Ok(())
 }
 
-/// The Space showing the terminal at `address`, and who has it, if that is
-/// not the one asking.
-fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, String)> {
-    let shows = |s: &&Value| {
+/// The Space and tab showing the terminal at `address`, and who has it, if
+/// that is not the one asking.
+fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, &'a Value, String)> {
+    let shows = |t: &Value| {
         let mut panes = Vec::new();
-        tabs(s).for_each(|t| leaves(&t["root"], &mut panes));
+        leaves(&t["root"], &mut panes);
         panes.iter().any(|p| p["terminal"]["address"] == *address)
     };
-    let space = spaces(l).find(shows)?;
+    let (space, tab) = spaces(l).find_map(|s| tabs(s).find(|t| shows(t)).map(|t| (s, t)))?;
     let owner = &l["owners"][space["id"].as_str().unwrap_or_default()];
     if *owner == l["caller"] {
         return None;
@@ -503,7 +525,7 @@ fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, String)> {
         Some(_) => format!("Device {}\u{2026}", short_id(owner)),
         None => "That machine's user".into(),
     };
-    Some((space, who))
+    Some((space, tab, who))
 }
 
 fn done(l: Value, what: &str) -> Result<Out, RpcError> {
@@ -544,13 +566,14 @@ fn names_it(item: &Value, name_key: &str, given: &str) -> bool {
 
 /// The one match, or why there is none.
 fn one<'a, T>(found: Vec<(&'a Value, T)>, what: &str, given: &str) -> Result<(&'a Value, T), RpcError> {
+    let see = if matches!(what, "Space" | "tab") { "space ls" } else { "ls" };
     match found.len() {
         1 => Ok(found.into_iter().next().unwrap()),
-        0 => Err(RpcError::new("not_found", format!("no {what} is {given}"), format!("see `{CLI_NAME} space ls`"))),
+        0 => Err(RpcError::new("not_found", format!("no {what} is {given}"), format!("see `{CLI_NAME} {see}`"))),
         _ => Err(RpcError::new(
             "ambiguous",
             format!("{given} names several {what}s"),
-            "give more of the id (see `space ls`)",
+            format!("give its address, or more of the id (see `{CLI_NAME} {see}`)"),
         )),
     }
 }
@@ -558,6 +581,32 @@ fn one<'a, T>(found: Vec<(&'a Value, T)>, what: &str, given: &str) -> Result<(&'
 fn find_space<'a>(l: &'a Value, given: &str) -> Result<&'a Value, RpcError> {
     let found = spaces(l).filter(|s| names_it(s, "name", given)).map(|s| (s, ())).collect();
     one(found, "Space", given).map(|(s, ())| s)
+}
+
+/// The Space of a terminal in the list: by the address of one of its panes,
+/// by its name (its tab's, or its Space's), or by the start of an id.
+fn find_terminal<'a>(l: &'a Value, names: &Names, given: &str) -> Result<&'a Value, RpcError> {
+    let address = shown_pane(given);
+    let is = |s: &&Value| {
+        names_it(s, "name", given)
+            || tabs(s).any(|t| {
+                let mut panes = Vec::new();
+                leaves(&t["root"], &mut panes);
+                names_it(t, "name", given)
+                    || panes
+                        .iter()
+                        .any(|p| names_it(p, "displayName", given) || names.address(&p["terminal"]) == address)
+            })
+    };
+    one(spaces(l).filter(is).map(|s| (s, ())).collect(), "terminal", given).map(|(s, ())| s)
+}
+
+/// A given pane address as people see it (on another machine, `box/t7`).
+fn shown_pane(given: &str) -> String {
+    #[cfg(all(unix, feature = "nearshell"))]
+    return crate::machine_link::shown_address(given);
+    #[cfg(not(all(unix, feature = "nearshell")))]
+    given.to_string()
 }
 
 /// A tab and its Space.
@@ -568,11 +617,7 @@ fn find_tab<'a>(l: &'a Value, given: &str) -> Result<(&'a Value, &'a Value), Rpc
 
 /// A pane that shows a terminal, and its tab.
 fn find_pane<'a>(l: &'a Value, names: &Names, given: &str) -> Result<(&'a Value, &'a Value), RpcError> {
-    // Addresses on another machine read as people see them (`box/t7`).
-    #[cfg(all(unix, feature = "nearshell"))]
-    let address = crate::machine_link::shown_address(given);
-    #[cfg(not(all(unix, feature = "nearshell")))]
-    let address = given.to_string();
+    let address = shown_pane(given);
     let mut found = Vec::new();
     for t in spaces(l).flat_map(tabs) {
         let mut panes = Vec::new();
@@ -670,6 +715,11 @@ mod tests {
         assert_eq!(find_pane(&l, &names, "c111").unwrap().1["id"], "C1111111-0000");
         assert!(find_space(&l, "a00").is_err());
         assert_eq!(find_space(&l, "work").unwrap()["id"], "A0000000-0000");
+        // A terminal of the list by any of its panes, or by name.
+        for given in ["t1", "t4", "logs", "work", "d000", "A0000000"] {
+            assert_eq!(find_terminal(&l, &names, given).unwrap()["id"], "A0000000-0000", "{given}");
+        }
+        assert_eq!(find_terminal(&l, &names, "t9").unwrap_err().kind, "not_found");
     }
 
     #[test]
@@ -678,7 +728,7 @@ mod tests {
             json!({"caller": caller, "owners": {"S1": owner}, "spaces": [{"id": "S1", "name": "work",
                 "tabs": [{"root": {"terminal": {"address": "t3"}}}]}]})
         };
-        let who = |l: Value, t: &str| held(&l, &json!(t)).map(|(_, who)| who);
+        let who = |l: Value, t: &str| held(&l, &json!(t)).map(|(.., who)| who);
         let (phone, mac) = (json!("0123456789"), json!("abcdef"));
         // This machine's user: theirs unless a device took it.
         assert_eq!(who(l(Value::Null, Value::Null), "t3"), None);

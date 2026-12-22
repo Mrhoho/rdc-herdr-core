@@ -128,19 +128,23 @@ enum Cmd {
         #[command(subcommand)]
         action: layout::PaneCmd,
     },
-    /// Take a Space back from the device that has it: only this machine's
+    /// Take a terminal back from the device that has it: only this machine's
     /// user types into it then.
     #[cfg(feature = "nearshell")]
     Takeover {
-        /// The Space: its name or the start of its id.
-        space: String,
+        /// The terminal: an address in it, its name, or the start of its id.
+        terminal: String,
     },
-    /// Start a program (default: the shell) in a new Space and attach to it.
+    /// Start a program (default: the shell) in a new terminal your devices
+    /// show too, and attach to it.
     #[cfg(feature = "nearshell")]
     Open {
-        /// The Space's name (default: named after its first terminal's folder).
+        /// The terminal's name (default: its folder's).
         #[arg(long)]
         name: Option<String>,
+        /// Don't attach: start it and print its address. Works in scripts.
+        #[arg(long)]
+        bg: bool,
         #[command(flatten)]
         run: layout::NewPane,
     },
@@ -349,10 +353,10 @@ fn elsewhere(err: RpcError) -> RpcError {
     if let Some(m) = crate::machine_link::name()
         && err.kind == "not_owner"
     {
-        // Someone has that Space there (its user, or another device): taking
+        // Someone has that terminal there (its user, or another device): taking
         // it takes their input away, so it is the user's call, not a retry.
         let hint = format!(
-            "someone there has that Space (its user or another device): tell the user; only if they ask, {CLI_NAME} -m {m} space take <space> (it takes input away from whoever has it)"
+            "someone there has that terminal (its user or another device): tell the user; only if they ask, {CLI_NAME} -m {m} takeover <terminal> (it takes input away from whoever has it)"
         );
         return RpcError { hint, ..err };
     }
@@ -542,7 +546,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
     Ok(None)
 }
 
-/// The shell a person picked with "new"; Nearshell shows it in a new Space.
+/// The shell a person picked with "new"; Nearshell's devices show it too.
 fn new_shell(paths: &Paths, run: Value) -> Result<String, RpcError> {
     #[cfg(feature = "nearshell")]
     return layout::new_shell(run, &|method, params| call(paths, method, params));
@@ -928,9 +932,11 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         #[cfg(feature = "nearshell")]
         Cmd::Pane { action } => layout::pane(action, &raw)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Takeover { space } => layout::takeover(space, &raw)?,
+        Cmd::Takeover { terminal } => layout::takeover(terminal, &raw)?,
         #[cfg(feature = "nearshell")]
-        Cmd::Open { name, run } => {
+        Cmd::Open { name, bg: true, run } => layout::open_bg(name, run, json, &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Open { name, bg: false, run } => {
             layout::open(&paths, name, run, json, &raw)?;
             return Ok(None);
         }

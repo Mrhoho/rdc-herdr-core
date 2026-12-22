@@ -346,7 +346,7 @@ fn here(core: &Core, on: Option<&str>) -> Result<(), RpcError> {
     match on.filter(|on| *on != core.info.id && *on != core.info.name) {
         None => Ok(()),
         Some(_) => Err(RpcError::invalid_params("a layout shows this core's terminals only")
-            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> space new"))),
+            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> open"))),
     }
 }
 
@@ -651,7 +651,7 @@ pub(crate) fn may_type_here(core: &Core, st: &State, device: Option<&str>, id: u
 }
 
 fn not_owner() -> RpcError {
-    RpcError::new("not_owner", "another device has this terminal's Space", "take the Space over first")
+    RpcError::new("not_owner", "another device has this terminal", "take it over first")
 }
 
 /// Typing calls from a device need its Space (a call from this machine's

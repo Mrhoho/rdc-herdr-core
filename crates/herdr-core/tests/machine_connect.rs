@@ -163,8 +163,8 @@ fn a_space_that_is_not_this_devices_takes_typing_only_once_taken() {
     let t = "t1";
     let (e, _) = error(w.mac.cmd().args(["--json", "-m", "box", "send", t, "x"]).output().unwrap());
     assert_eq!(e["kind"], "not_owner");
-    assert!(e["hint"].as_str().unwrap().contains("-m box space take"), "{e}");
-    let taken = w.mac.json(&["-m", "box", "space", "take", "theirs"]);
+    assert!(e["hint"].as_str().unwrap().contains("-m box takeover"), "{e}");
+    let taken = w.mac.json(&["takeover", "box/t1"]);
     assert_eq!(taken["owners"].as_object().unwrap().values().next().unwrap(), DEVICE);
     w.mac.json(&["-m", "box", "send", t, "now mine"]);
     // Here there is nothing to take.

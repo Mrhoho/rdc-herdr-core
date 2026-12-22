@@ -1,14 +1,15 @@
 nhc - run programs and coding agents in terminals that stay alive
 
 Usage: nhc <command> [options]
-       nhc              pick a terminal and attach (new on top: a shell in a new Space)
+       nhc              pick a terminal and attach (new on top: a new terminal)
 
 Terminals
-  open [program]              start it (default: your shell) in a new Space and attach
-                              (--name N: the Space's name)
-                              To use it, and see it on your phone: open.
+  open [program]              start it (default: your shell) in a new terminal and
+                              attach; your phone and other devices show it too
+                              (--name N; --bg: don't attach, print its address)
   run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait)
-                              To have it finish and get its result: run (no Space).
+                              To use it, here and on your phone: open. To have it
+                              finish and get its result: run
   ls                          list live terminals (--all: finished too)
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)
@@ -18,14 +19,9 @@ Terminals
   label <t> k=v...            set labels
   keep <t> [--off]            replace lost programs with a shell (also run --keep)
                               signal death recovers too; streams end on loss, reattach
-
-Spaces: what Nearshell's apps show
-  space ls|new|rename|rm|mv|take
-                              Spaces and which device has which
-  tab ls|new|rename|rm        tabs of a Space
   pane split|rm|swap|zoom|rename|mv
-                              panes of a tab: each shows a terminal
-  takeover <space>            take a Space back from the device that has it
+                              panes in one terminal of the devices' list
+  takeover <t>                type into it here again when another device has it
 
 Talk to programs
   send <t> <text>             paste text and press enter
@@ -64,8 +60,8 @@ draft_wait = 60: seconds a draft holds sends and notes after your last key;
 Nearshell updates nhc itself; there is no nhc update.
 
 Examples
-  nhc open                                 a shell in a new Space, seen on your devices
-  nhc open --name web npm run dev          a program in a Space called web
+  nhc open                                 a shell in a new terminal, on your devices too
+  nhc open --name web npm run dev          a program in a terminal called web
   nhc run --bg claude                      Claude Code in a new terminal
   nhc attach t3                            take it over
   nhc run reviewer "review src/x.rs"       a template with a task
