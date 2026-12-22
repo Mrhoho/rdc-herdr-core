@@ -578,21 +578,27 @@ impl Core {
 
     /// The process group in the foreground of terminal `id`, or -1.
     pub(crate) async fn foreground(&self, id: u32) -> i32 {
-        self.in_front(id).await.pgid
+        front_answer(self.ask_front(id)).await.pgid
     }
 
-    /// What its holder says is in front of terminal `id`.
-    pub(crate) async fn in_front(&self, id: u32) -> proto::Foreground {
-        let none = proto::Foreground::front(-1);
+    /// Asks terminal `id`'s holder what is in front (`front_answer`).
+    pub(crate) fn ask_front(&self, id: u32) -> FrontAnswer {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut st = self.lock();
-            st.foreground.entry(id).or_default().push(tx);
-            let Some(link) = st.link(id) else { return none };
-            link.send(&proto::frame(proto::FOREGROUND, id, &[]));
-        }
-        tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(none)
+        let mut st = self.lock();
+        st.foreground.entry(id).or_default().push(tx);
+        st.link(id)?.send(&proto::frame(proto::FOREGROUND, id, &[]));
+        Some(rx)
     }
+}
+
+/// A holder's answer to come; None: no holder to ask.
+pub(crate) type FrontAnswer = Option<tokio::sync::oneshot::Receiver<proto::Foreground>>;
+
+/// What the holder said is in front: none if it does not answer.
+pub(crate) async fn front_answer(asked: FrontAnswer) -> proto::Foreground {
+    let none = proto::Foreground::front(-1);
+    let Some(rx) = asked else { return none };
+    tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(none)
 }
 
 #[cfg(test)]

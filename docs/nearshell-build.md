@@ -595,7 +595,10 @@ within four samples once it changed. While it stays the same only a program
 that left the job can be new, and the walk is done again after as long as the
 job has been unchanged, at most 32 samples (16 s), on the same samples in
 every terminal. A holder of an older core does not send it: its terminals are
-walked every fourth sample, all on the same one. These rules
+walked every fourth sample, all on the same one. What a sample reads of
+processes it already knows is kept: the holder opens only those new in a
+job, the core only a program new in front, and both keep them open while they
+stay (their pids are then not reused). These rules
 follow programs written to behave like npm's shims and launchers on
 Windows CI (`tests/agents.rs`); they are not checked against real Claude
 Code or Codex.
