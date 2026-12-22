@@ -79,9 +79,11 @@ fn slots(cmd: &mut Cmd) -> Vec<Slot<'_>> {
         Cmd::Read(p) => vec![Address(&mut p.terminal)],
         Cmd::Put(p) => vec![Address(&mut p.terminal)],
         Cmd::Events(p) => vec![MaybeAddress(&mut p.terminal)],
+        Cmd::Open { run, .. } => vec![On(&mut run.on)],
         Cmd::Space { action } => layout::space_slots(action),
         Cmd::Tab { action } => layout::tab_slots(action),
         Cmd::Pane { action } => layout::pane_slots(action),
+        Cmd::Takeover { terminal } => vec![Pane(terminal)],
         _ => Vec::new(),
     }
 }

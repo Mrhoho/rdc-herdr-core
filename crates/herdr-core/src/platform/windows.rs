@@ -1056,6 +1056,12 @@ pub mod console {
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
     }
 
+    /// Undoes `catch_termination`, for reading a line: Ctrl+C ends us again.
+    #[cfg(feature = "nearshell")]
+    pub fn release_termination() {
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 0) };
+    }
+
     pub fn terminated() -> bool {
         TERMINATED.load(std::sync::atomic::Ordering::SeqCst)
     }

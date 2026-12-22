@@ -318,7 +318,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 ### CLI
 
-`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <space>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。
+`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <终端>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。`space` 与 `tab` 对人隐藏，照常可用；`takeover <终端>` 先按 pane 的终端地址找，再按名字（`nhc ls` 的 NAME，或布局里 pane、tab、Space 的名字）与 id 前缀找；几个终端都对得上时报 `ambiguous` 并列出地址，不在布局里的终端报 `not_found` 并说明本来就没人占用。接管以 Space 为单位，输出写明地址与一起接管的个数。空名字一律报 `usage`。给人的说法见[命令面](#命令面)。
 
 ## core 不管理机器
 
@@ -339,10 +339,45 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 - `nhc -m <机器> <命令>`（长选项 --machine，可写在命令前后；`run`/`exec` 尾部程序自己的 `-m` 不受影响）在那台机器的 core 上执行命令；`run --on <机器>`、`space new|tab new|pane split --on <机器>`、`exec`/`file --on <机器>` 与 `-m` 同义。未带 `-m` 时，地址的机器前缀（`box/t7`，前缀须合机器名规则或是 core id；pane 参数只有 `<机器>/<终端 id>` 才算，pane 名字里的 `/` 不算）若不是本机 core 的 id 或名字（读自状态目录 `core.json`），也按同一路径发往那台机器，前缀去掉。
 - 一条命令只在一台机器上执行：`-m` 与另一台机器的前缀，或两台机器的前缀，或本机前缀与机器前缀同时出现，返回 `cross_machine`。本机自己的命令（`server` 除 `status`、`update`、`machine`、`connect`、`serve`、`hold`、`build-info`）带 `-m` 返回 `usage`。
 - 经 `-m` 时不取当前终端（`HC_TERMINAL_ID`）作默认：需要终端的命令没给地址返回 `address_required`；本机目录不随 `run`、`exec`、`file`、`new`/`split` 发送；`nhc -m box` 不带命令时在那台机器上起它的 shell。
-- 每条命令启动一个连接命令进程，命令结束时关闭它的 stdin 并回收（2 秒后强制结束）。非交互命令在连接上先发 `layout.presence {foreground: false}`（见归属：不会把设备拉回前台），`attach` 另起一条前台连接。
+- 每条命令启动一个连接命令进程，命令结束时关闭它的 stdin 并回收（2 秒后强制结束）。非交互命令在连接上先发 `layout.presence {foreground: false}`（见归属：不会把设备拉回前台），`attach` 另起一条前台连接（接入前先在后台连接上查 Space 由谁占用，见[命令面](#命令面)；连不上时直接报错，不再拨第二次）。
 - 输出：人读输出里那台机器的地址带前缀（`box/t7`），可直接用于下一条命令；`--json`（含 `events --json` 的快照与每一行）保持那台 core 的原样输出并加 `"machine": "<机器>"`。CLI 内部前后两次调用之间一律用原样地址，前缀只加在打印出来的内容上。
 - 错误：连接命令以非零退出时，stderr 最后一行若是 `{"error":{kind,message,hint}}` 就作为本命令的错误；否则为 `unreachable`，消息 `could not reach <机器> (exit N)`，提示为其 stderr 最后一行。退出码按 kind 映射（不透传连接命令的退出码）：`machine_unknown` 4，命令进行中连接断开（`unavailable`）5，其余到不了的原因 1。连接中途断开为 `unavailable`（`the connection to <机器> ended`），attach 显示 `[connection lost: …; it keeps box/t7 running there: …]` 并恢复终端。不会报告“core 重启”。
-- 设备不是 Space 的归属方时，`send`、`keys`、`interrupt` 返回 `not_owner`，提示那个 Space 正由别人（那台机器的用户或另一台设备）使用：告诉用户，只在用户要求时 `nhc -m <机器> space take <space>`（接管会立即拿走对方的输入权；SKILL.md 同样要求 Agent 不自行接管）；`nhc -m <机器> space take <space>` 调用 `layout.takeover`，此后由这台设备输入。不带 `-m` 时 `space take` 返回 `only_devices`（本机用 `nhc takeover`）。
+- 设备不是 Space 的归属方时，`send`、`keys`、`interrupt` 返回 `not_owner`，提示那个 Space 正由别人（那台机器的用户或另一台设备）使用：告诉用户，只在用户要求时 `nhc -m <机器> takeover <终端>`（接管会立即拿走对方的输入权；SKILL.md 同样要求 Agent 不自行接管）；它调用 `layout.takeover`（隐藏的 `space take` 同样），此后由这台设备输入。不带 `-m` 时 `space take` 返回 `only_devices`（本机用 `nhc takeover`）。
+
+## 命令面
+
+状态：已实现（2026-12-22），由 `src/cli/surface.rs`、`src/cli/layout.rs`、`src/platform/systemd.rs` 的单元测试与 `tests/nhc_commands.rs` 验证。
+
+`nhc` 与上游 `hc` 是同一套代码；只有 Nearshell 构建按 `src/cli/surface.rs` 的 `SURFACE` 表决定给人看哪些命令，默认构建的命令、帮助与行为同上游。每条命令必须在表里且只有一行，合并上游带来的新命令或新子命令没有归类时单元测试失败（给已有命令加选项不会提醒）。总帮助是单独的 `src/help_nhc.txt`，测试核对它与表一致，并记着上游 `src/help.txt` 的摘要：合并后摘要变了就失败，先人工比对两份、搬过适用的改动，再更新摘要。
+
+| 类 | 命令 | 行为 |
+|---|---|---|
+| `Kept` | `run` `ls` `get` `attach` `read` `kill` `rm` `label` `keep` `send` `keys` `interrupt` `wait` `put` `exec` `file` `templates` `server start\|status\|restart` | 同上游（`attach` 的归属提示见下） |
+| `Added` | `open` `pane` `takeover` | Nearshell 自己的 |
+| `Hidden` | `space` `tab` `connect` `serve` `hold` `install` `build-info` `schema` `events` | 供程序调用或过渡期使用，照常工作，只是不在帮助里 |
+| `Refused` | `update`、`machine` | 固定错误码 `managed_distribution`、`machines_moved`，提示写替代做法；不在帮助里 |
+| `Confirmed` | `server stop` | 先问人 |
+
+给人看的说法里，终端是唯一一级列表，每项含一个或多个 pane；底层布局不变，一项目前存成一个 Space 加一个 tab。下文说到布局时仍用 Space、tab。
+
+“人”指 stdin 与 stdout 都是终端且没有 `--json`。其余情形（脚本、管道、`--json`）的行为与输出形状不变。
+
+- `nhc open [--name N] [程序…]`：新建终端（一个新 Space）运行程序（默认 shell）并接入。没有终端可接时返回 `usage`，什么也不启动，提示用 `--bg`。接入失败时程序仍在，错误提示给出地址。
+- `nhc open --bg`：同样新建，不接入，打印 `tN started`；非交互或 `--json` 时输出与 `run --bg` 字段相同的精简记录，脚本与 Agent 用它。`name` 是各设备列表里的名字，不要求唯一，也不是 `<t>` 能用的终端名；后续命令用 `address`。
+- 不带命令的 `nhc` 列表里的 `new…` 不是命令，不在表里，行为同 `open`：新建终端起 shell 并接入。布局已满（`capacity`）或那台机器的 core 较旧（`core_outdated`）时退回普通终端并说明各设备看不到它。
+- `run` 同上游，不建 Space，环境也照旧；在 Space 里的终端启动时仍并入那个终端的 tab。区别：要能操作并在手机上看到用 `open`，跑完拿结果用 `run`。不在 Space 的终端照常列在 `nhc` 的列表与 `nhc ls` 里。
+- 创建类命令（`open`、`new…`、`space new`、`tab new`、`pane split`）的 `layout.create` 失败时，CLI 按 pane 标签找到已启动的终端并结束、移除；清理不成则在提示里给出它的地址。core 已不在时不再发请求（那会启动另一个 core），提示用 `nhc ls` 查看。
+- 人用 `attach`（或在列表里选一个）接入时，若它的 Space 由别人占用（本机用户遇到设备接管，或 `-m` 时设备遇到那台机器的用户或另一台设备），先说明谁占着这个终端、输入不会生效，并问是否接管（按 Space 接管，旧布局里同一 Space 还有别的 tab 时写明会一起接管几个）：是则 `layout.takeover` 后接入，否则只观看，Ctrl+D 取消（退出码 130）。`--observe` 与非交互不问。`layout.get` 的 `caller` 是发起连接声明的设备，用来判断是不是自己；经 `-m` 时没有这个字段（旧 core，或连接没有声明设备）就不问。问题写到 stderr，stderr 不是终端时接管与停止都不问，照原来执行。名字里的控制字符不打印。
+- `server stop` 的问题写明会结束几个终端；答否为 `cancelled`（130），core 不动。
+
+### 登录会话的环境
+
+core 常由 systemd 启动，桌面会话未必把 `DISPLAY` 等交给用户管理器（GNOME、KDE 会，部分窗口管理器不会），由它启动的程序就打不开窗口。人从本机桌面终端用 `open` 或 `new…` 启动程序时，CLI 把自己环境里的登录会话变量作为这次调用的 per-call env 传过去，覆盖 core 自己的值：
+
+- 只传 `src/platform/systemd.rs` 的 `SESSION` 名单（`DISPLAY`、`WAYLAND_DISPLAY`、`XAUTHORITY`、`DBUS_SESSION_BUS_ADDRESS`、`SSH_AUTH_SOCK` 与 `XDG_*` 会话变量），空值、连不上的显示与 SSH agent 去掉；其他变量（含 `PATH`、token）不传。值不写日志。
+- 不传的情形：ssh 登录（沿用“ssh 登录的会话变量不进程序”的规则）、在本 core 的终端里运行（变量可能属于更早的登录）、`-m`、`--keep`、脚本与 `--json`。
+- 只有 Linux。macOS 的 managed core 拒绝身份以外的 per-call env，且 LaunchAgent 本来就在登录会话里；Windows 的 core 也在登录会话里。
+- per-call env 照旧随终端存在状态目录里（只本用户可读）；事后对它用 `nhc keep` 时，恢复的 shell 沿用当时的值。
 
 ## Managed program environments (P3)
 

@@ -123,12 +123,14 @@ fn result(core: &Core, st: &State) -> LayoutResult {
         items: st.layout.doc.items.clone(),
         background: background(core, st).into_iter().map(|u| u.identity).collect(),
         owners: st.owners.list(),
+        caller: None,
     }
 }
 
 pub(super) async fn layout_get(core: Ctx<'_>, _: LayoutGetParams) -> Result<LayoutResult, RpcError> {
+    let caller = core.declared().map(|d| d.device.clone());
     let st = core.lock();
-    Ok(result(core, &st))
+    Ok(LayoutResult { caller, ..result(core, &st) })
 }
 
 pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<LayoutResult, RpcError> {
@@ -203,7 +205,7 @@ fn refusal(i: usize, e: Error) -> RpcError {
 }
 
 /// The label that ties a terminal to the pane it was started for.
-const PANE_LABEL: &str = "nearshell.pane";
+pub(crate) const PANE_LABEL: &str = "nearshell.pane";
 
 pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Result<LayoutResult, RpcError> {
     let LayoutCreateParams { mut edit, mut run } = p;
@@ -301,7 +303,7 @@ fn here(core: &Core, on: Option<&str>) -> Result<(), RpcError> {
     match on.filter(|on| *on != core.info.id && *on != core.info.name) {
         None => Ok(()),
         Some(_) => Err(RpcError::invalid_params("a layout shows this core's terminals only")
-            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> space new"))),
+            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> open"))),
     }
 }
 
