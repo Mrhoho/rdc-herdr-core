@@ -737,6 +737,11 @@ async fn handle(core: &Arc<Core>, conn: Option<&Arc<Conn>>, plain: Option<&api::
         let reply = request.get("id").map(|id| rpc::response(id.clone(), Err(refused)));
         return Handled { reply, framed: false, stop: false };
     }
+    #[cfg(feature = "nearshell")]
+    if let Err(outdated) = api::layout::check_client(method, &request["params"]) {
+        let reply = request.get("id").map(|id| rpc::response(id.clone(), Err(outdated)));
+        return Handled { reply, framed: false, stop: false };
+    }
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let result = match crate::remote::route(core, method, &params) {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,

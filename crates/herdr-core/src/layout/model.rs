@@ -1,17 +1,17 @@
-//! The layout document: Spaces of tabs, each tab a split tree whose leaves
-//! are terminals. A port of Nearshell's Swift layout model
-//! (`TerminalCoreDocument`, `TerminalCoreLayoutEdit`, `TerminalSpacePresentation`
-//! in the Nearshell app): the JSON shape and every edit rule are the same, so
-//! a document the app wrote reads here unchanged.
+//! The layout document: a list of items, each a split tree whose leaves are
+//! panes showing terminals. Nearshell's apps call an item a terminal; here
+//! `terminal` already names a running program. The app has the same model in
+//! Swift (`TerminalCoreItemLayout`, `TerminalCoreItemEdit`): the JSON shape
+//! and every edit rule are the same, checked on shared cases.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const NAME_MAX: usize = 64;
-pub const PANES_PER_TAB: usize = 16;
+pub const PANES_PER_ITEM: usize = 16;
 pub const DEPTH_MAX: usize = 8;
 pub const NODES_MAX: usize = 256;
-pub const SPACES_MAX: usize = 256;
+pub const ITEMS_MAX: usize = 256;
 pub const COLORS: usize = 6;
 
 /// A terminal as the layout names it: the core that runs it (this core's
@@ -76,41 +76,39 @@ pub struct Node {
     pub display_name: Option<String>,
 }
 
+/// One entry of the list: one or more panes.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Debug)]
-pub struct Tab {
+pub struct Item {
     pub id: String,
-    #[serde(default)]
+    /// Empty until the core names it after its first terminal's folder.
     pub name: String,
-    /// Bumped by every change to this tab: the compare-and-set token of edits.
+    /// Named by the core, not by the user.
+    #[serde(default, rename = "automaticName", skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_name: bool,
+    #[serde(default, rename = "colorIndex", skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<usize>,
+    /// Bumped by every change to its tree, zoom or the user's names: the
+    /// compare-and-set token of edits.
     pub generation: u64,
     pub root: Node,
     /// A leaf shown alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Debug)]
-pub struct Space {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    pub tabs: Vec<Tab>,
-    /// Named after its first terminal's folder, not by the user.
-    #[serde(default, rename = "automaticName", skip_serializing_if = "Option::is_none")]
-    pub automatic_name: Option<bool>,
-    #[serde(default, rename = "colorIndex", skip_serializing_if = "Option::is_none")]
-    pub color_index: Option<usize>,
+    /// The Space whose first tab this was (`convert`): an app finds by it
+    /// what it remembered under that id.
+    #[serde(default, rename = "wasSpace", skip_serializing_if = "Option::is_none")]
+    pub was_space: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Debug, Default)]
 pub struct Document {
-    pub spaces: Vec<Space>,
+    pub items: Vec<Item>,
 }
 
-/// A terminal that may be placed: running and in no tab. `effect` is the
+/// A terminal that may be placed: running and in no item. `effect` is the
 /// presentation note the new leaf carries.
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Debug)]
-pub struct Unplaced {
+pub struct Background {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<Adoption>,
@@ -285,32 +283,48 @@ impl Node {
     }
 }
 
+impl Item {
+    /// Drops a zoom on a pane that is no longer here.
+    pub(super) fn fix_zoom(&mut self) {
+        if self.zoom.as_ref().is_some_and(|z| !self.root.node(z).is_some_and(Node::is_leaf)) {
+            self.zoom = None;
+        }
+    }
+}
+
 impl Document {
-    /// The Space showing the terminal at `address` on `core_id`.
-    pub fn space_of(&self, core_id: &str, address: &str) -> Option<&str> {
-        self.spaces.iter().find(|s| s.tabs.iter().any(|t| t.root.shows(core_id, address))).map(|s| s.id.as_str())
+    /// The item showing the terminal at `address` on `core_id`.
+    pub fn item_of(&self, core_id: &str, address: &str) -> Option<&str> {
+        self.items.iter().find(|i| i.root.shows(core_id, address)).map(|i| i.id.as_str())
     }
 
     pub fn identities(&self) -> Vec<&Identity> {
-        self.spaces.iter().flat_map(|s| s.tabs.iter().flat_map(|t| t.root.identities())).collect()
+        self.items.iter().flat_map(|i| i.root.identities()).collect()
     }
 
-    pub fn tab(&self, id: &str) -> Option<&Tab> {
-        self.spaces.iter().flat_map(|s| &s.tabs).find(|t| t.id == id)
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
     }
 
-    pub(super) fn locate(&self, tab: &str) -> Result<(usize, usize), Error> {
-        for (s, space) in self.spaces.iter().enumerate() {
-            if let Some(t) = space.tabs.iter().position(|t| t.id == tab) {
-                return Ok((s, t));
-            }
+    /// The item pane (or branch) `id` is in.
+    pub fn item_with(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.root.node(id).is_some())
+    }
+
+    pub(super) fn locate(&self, id: &str) -> Result<usize, Error> {
+        self.items.iter().position(|i| i.id == id).ok_or(Error::Invalid)
+    }
+
+    pub(super) fn nodes(&self) -> usize {
+        fn count(n: &Node) -> usize {
+            1 + n.children.iter().map(count).sum::<usize>()
         }
-        Err(Error::Invalid)
+        self.items.iter().map(|i| count(&i.root)).sum()
     }
 
     /// The document's rules (as the Swift original checks them).
     pub fn validate(&self) -> Result<(), Error> {
-        if self.spaces.len() > SPACES_MAX {
+        if self.items.len() > ITEMS_MAX {
             return Err(Error::Capacity);
         }
         let mut ids: HashSet<&str> = HashSet::new();
@@ -361,81 +375,66 @@ impl Document {
             }
             Ok(())
         }
-        for space in &self.spaces {
-            if !id_ok(&space.id) || !ids.insert(space.id.as_str()) {
-                return Err(Error::Invalid);
-            }
-            if !name_ok(&space.name) || space.color_index.is_some_and(|c| c >= COLORS) || space.tabs.is_empty() {
-                return Err(Error::Invalid);
-            }
-            for tab in &space.tabs {
-                if !id_ok(&tab.id) || !ids.insert(tab.id.as_str()) {
+        for item in &self.items {
+            for id in std::iter::once(&item.id).chain(&item.was_space) {
+                if !id_ok(id) || !ids.insert(id.as_str()) {
                     return Err(Error::Invalid);
                 }
-                let mut panes = 0;
-                let mut leaves = HashSet::new();
-                walk(&tab.root, 1, &mut nodes, &mut panes, &mut leaves, &mut ids, &mut terminals)?;
-                if !name_ok(&tab.name)
-                    || tab.generation == 0
-                    || panes > PANES_PER_TAB
-                    || tab.zoom.as_deref().is_some_and(|z| !leaves.contains(z))
-                {
-                    return Err(Error::Invalid);
-                }
+            }
+            if !name_ok(&item.name)
+                || (item.name.is_empty() && !item.automatic_name)
+                || item.color_index.is_some_and(|c| c >= COLORS)
+                || item.generation == 0
+            {
+                return Err(Error::Invalid);
+            }
+            let mut panes = 0;
+            let mut leaves = HashSet::new();
+            walk(&item.root, 1, &mut nodes, &mut panes, &mut leaves, &mut ids, &mut terminals)?;
+            if panes > PANES_PER_ITEM || item.zoom.as_deref().is_some_and(|z| !leaves.contains(z)) {
+                return Err(Error::Invalid);
             }
         }
         Ok(())
     }
 
-    /// Gives every Space but `~` a color, the least used first.
+    /// Gives every item but `~` a color, the least used first.
     pub fn assign_colors(&mut self) {
-        for s in &mut self.spaces {
-            if s.name == "~" {
-                s.color_index = None;
+        for item in &mut self.items {
+            if item.name == "~" {
+                item.color_index = None;
             }
         }
         let mut counts = [0usize; COLORS];
-        for s in &self.spaces {
-            if let Some(c) = s.color_index.filter(|c| *c < COLORS) {
+        for item in &self.items {
+            if let Some(c) = item.color_index.filter(|c| *c < COLORS) {
                 counts[c] += 1;
             }
         }
-        for s in &mut self.spaces {
-            if s.name != "~" && s.color_index.is_none() {
+        for item in &mut self.items {
+            if item.name != "~" && item.color_index.is_none() {
                 let c = (0..COLORS).min_by_key(|i| counts[*i]).unwrap();
-                s.color_index = Some(c);
+                item.color_index = Some(c);
                 counts[c] += 1;
             }
         }
     }
 
-    /// Removes the panes showing `gone`: emptied tabs and Spaces go, other
-    /// touched tabs get a new generation and lose a zoom on a removed pane.
-    /// It reports the tabs that changed or went.
-    pub fn close(&mut self, gone: &HashSet<&Identity>) -> Result<Vec<String>, Error> {
-        let mut touched = vec![];
-        for s in (0..self.spaces.len()).rev() {
-            for t in (0..self.spaces[s].tabs.len()).rev() {
-                let tab = &mut self.spaces[s].tabs[t];
-                if !tab.root.identities().iter().any(|i| gone.contains(i)) {
-                    continue;
-                }
-                touched.push(tab.id.clone());
-                if tab.root.remove(gone) {
-                    self.spaces[s].tabs.remove(t);
-                } else {
-                    tab.generation = tab.generation.checked_add(1).ok_or(Error::Invalid)?;
-                    if let Some(z) = &tab.zoom
-                        && !tab.root.node(z).is_some_and(Node::is_leaf)
-                    {
-                        tab.zoom = None;
-                    }
-                }
+    /// Removes the panes showing `gone`: emptied items go, other touched
+    /// items get a new generation and lose a zoom on a removed pane.
+    pub fn close(&mut self, gone: &HashSet<&Identity>) -> Result<(), Error> {
+        for i in (0..self.items.len()).rev() {
+            let item = &mut self.items[i];
+            if !item.root.identities().iter().any(|t| gone.contains(t)) {
+                continue;
             }
-            if self.spaces[s].tabs.is_empty() {
-                self.spaces.remove(s);
+            if item.root.remove(gone) {
+                self.items.remove(i);
+            } else {
+                item.generation = item.generation.checked_add(1).ok_or(Error::Invalid)?;
+                item.fix_zoom();
             }
         }
-        Ok(touched)
+        Ok(())
     }
 }

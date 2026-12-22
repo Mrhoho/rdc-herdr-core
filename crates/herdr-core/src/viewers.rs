@@ -370,7 +370,7 @@ impl Core {
 
     /// Who may type into terminal `id` and size it: None, any viewer;
     /// otherwise only connections acting for that owner (None inside: this
-    /// machine's user). A Space a device took over is that device's alone.
+    /// machine's user). An item a device took over is that device's alone.
     fn typist(&self, st: &State, id: u32) -> Option<Option<String>> {
         #[cfg(feature = "nearshell")]
         {
@@ -379,8 +379,8 @@ impl Core {
                 return None;
             }
             let t = st.reg.terminals.get(&id)?;
-            let space = st.layout.doc.space_of(&self.info.id, &t.address)?;
-            Some(st.owners.owner(space).map(String::from))
+            let item = st.layout.doc.item_of(&self.info.id, &t.address)?;
+            Some(st.owners.owner(item).map(String::from))
         }
         #[cfg(not(feature = "nearshell"))]
         {

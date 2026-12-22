@@ -36,9 +36,5 @@ pub(super) async fn doc_set(core: Ctx<'_>, p: DocSetParams) -> Result<DocSetResu
         return Err(RpcError::internal(format!("cannot save document: {e}")));
     }
     core.doc_event(&mut st, &name, json!({"name": name, "version": version}), None);
-    #[cfg(feature = "nearshell")]
-    if name == crate::layout::store::APP_DOCUMENT {
-        super::layout::follow(core, &mut st);
-    }
     Ok(DocSetResult { version })
 }

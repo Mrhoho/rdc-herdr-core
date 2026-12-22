@@ -15,6 +15,8 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 #[cfg(feature = "nearshell")]
+mod flat;
+#[cfg(feature = "nearshell")]
 mod layout;
 #[cfg(not(feature = "nearshell"))]
 mod machine;
@@ -401,6 +403,14 @@ fn interactive(json: bool) -> bool {
 /// A call's result as the core gave it: its addresses are the core's own,
 /// ready for the next call.
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
+    #[cfg(feature = "nearshell")]
+    if method.starts_with("layout.") {
+        return flat::layout(method, params, &|method, params| request(paths, method, params));
+    }
+    request(paths, method, params)
+}
+
+fn request(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
     client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
 }
@@ -1287,8 +1297,6 @@ pub const API_ONLY: &[&str] = &[
     "terminal.history.close",
     #[cfg(feature = "nearshell")]
     "connection.declare",
-    #[cfg(feature = "nearshell")]
-    "layout.own",
     #[cfg(feature = "nearshell")]
     "layout.presence",
     #[cfg(feature = "nearshell")]

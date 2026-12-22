@@ -30,13 +30,18 @@ pub const FEATURES: &[&str] = &[
     "connection-lifecycle",
     "paint-marks",
     "display-palette",
-    // Kept as a compatibility token: Nearshell's apps require it in the hello.
+    // Nearshell's apps from before the terminal list require it in the hello:
+    // without it they say the versions do not match and touch nothing.
+    #[cfg(not(feature = "nearshell"))]
     "machine-events",
     "history-segments",
     #[cfg(feature = "nearshell")]
     "agents",
     #[cfg(feature = "nearshell")]
     "notify",
+    // The layout is a list of items; without it, Spaces of tabs.
+    #[cfg(feature = "nearshell")]
+    "flat-layout",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -203,37 +208,33 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     #[cfg(feature = "nearshell")]
-    "layout.get" => layout_get, Empty => LayoutResult,
-        "Nearshell's layout: Spaces of tabs, each a split tree of this core's terminals, and the live terminals no pane shows.",
-        errors [];
-    #[cfg(feature = "nearshell")]
-    "layout.own" => layout_own, Empty => LayoutResult,
-        "The app takes the layout over from its layout document, as it stands now. Until then the layout follows that document and layout.apply, create and close fail with following (unless no app ever wrote one).",
-        errors ["incompatible", "internal"];
+    "layout.get" => layout_get, LayoutGetParams => LayoutResult,
+        "Nearshell's layout: a list of items, each a split tree of this core's terminals, and the live terminals in the background (no pane shows them). Every layout method answers client_outdated to a client that knows only Spaces and tabs.",
+        errors ["client_outdated"];
     #[cfg(feature = "nearshell")]
     "layout.apply" => layout_apply, LayoutApplyParams => LayoutResult,
-        "Change the layout: every edit names the tabs it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller.",
-        errors ["invalid_params", "conflict", "capacity", "following", "internal"];
+        "Change the layout: every edit names the items it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller. A pane moves only between items with one owner.",
+        errors ["invalid_params", "conflict", "capacity", "not_owner", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.create" => layout_create, LayoutCreateParams => LayoutResult,
-        "Start a terminal here and show it in a new Space, tab or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays unplaced.",
-        errors ["invalid_params", "conflict", "capacity", "spawn_failed", "following", "internal"];
+        "Start a terminal here and show it in a new item or split, in one call. A retry with the same pane id finds the pane or its terminal instead of starting another; if the layout changed meanwhile, the terminal stays in the background.",
+        errors ["invalid_params", "conflict", "capacity", "spawn_failed", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.takeover" => layout_takeover, LayoutTakeoverParams => LayoutResult,
-        "Take a Space over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's Space fail with not_owner; its attach input is dropped). A Space whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
-        errors ["invalid_params", "not_found", "internal"];
+        "Take an item over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's item fail with not_owner; its attach input is dropped). An item whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
+        errors ["invalid_params", "not_found", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.presence" => layout_presence, LayoutPresenceParams => Empty,
         "The caller's app went to the background (false) or came back (true). Connections start in front; one whose first request after `connection.declare` is the background never was.",
         errors [];
     #[cfg(feature = "nearshell")]
     "layout.release" => layout_release, LayoutReleaseParams => LayoutResult,
-        "A device may no longer connect: the Spaces it took over go back to this machine's user. Not for a connection acting for a device.",
+        "A device may no longer connect: the items it took over go back to this machine's user. Not for a connection acting for a device.",
         errors ["denied", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.close" => layout_close, LayoutCloseParams => LayoutResult,
-        "Take panes, tabs or Spaces out of the layout and end their terminals, or end terminals no pane shows. Ids no longer there are already closed. With expected tab generations, a tab changed since fails the whole call (conflict).",
-        errors ["invalid_params", "conflict", "following", "internal"];
+        "Take panes or items out of the layout and end their terminals, or end terminals no pane shows. Ids no longer there are already closed. With expected generations, an item changed since fails the whole call (conflict).",
+        errors ["invalid_params", "conflict", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "notify.read" => notify_read, NotifyReadParams => NotifyReadResult,
         "Agent notifications on this core, by revision: the records changed after `after` (all, with `reset`, when it is none or too old), the ids removed since, and on the last page (`more` false) every agent's activity and, unless the reader has it, the mute policy. At most 64 records a page.",

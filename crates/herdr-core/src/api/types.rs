@@ -1010,19 +1010,30 @@ pub type ManagementParams = Empty;
 pub struct LayoutResult {
     /// Bumped by every change.
     pub version: u64,
-    pub spaces: Vec<crate::layout::model::Space>,
+    /// The list, in order: each entry one or more panes.
+    pub items: Vec<crate::layout::model::Item>,
     /// Live terminals here that no pane shows: the ones a new pane may take.
-    pub unplaced: Vec<crate::layout::model::Identity>,
-    /// Spaces a device took over, by Space id: only it types into them.
-    /// Any other Space is this machine's user's.
+    pub background: Vec<crate::layout::model::Identity>,
+    /// Items a device took over, by item id: only it types into them.
+    /// Any other item is this machine's user's.
     pub owners: std::collections::BTreeMap<String, String>,
 }
 
-/// Take a Space over: from now on only the caller types into it.
+#[cfg(feature = "nearshell")]
+#[derive(Deserialize, JsonSchema)]
+pub struct LayoutGetParams {
+    /// Always true: the caller reads a list of items. Cores and clients
+    /// before it had Spaces of tabs; such a core ignores this and answers
+    /// with `spaces`, such a client does not send it (client_outdated).
+    #[allow(dead_code)] // Checked before the params are read (`check_client`).
+    pub items: bool,
+}
+
+/// Take an item over: from now on only the caller types into it.
 #[cfg(feature = "nearshell")]
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct LayoutTakeoverParams {
-    pub space: String,
+    pub item: String,
 }
 
 /// The caller's app went to the background or came back.
@@ -1032,7 +1043,7 @@ pub struct LayoutPresenceParams {
     pub foreground: bool,
 }
 
-/// A device may no longer connect: its Spaces go back to this machine's user.
+/// A device may no longer connect: its items go back to this machine's user.
 #[cfg(feature = "nearshell")]
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct LayoutReleaseParams {
@@ -1050,7 +1061,7 @@ pub struct LayoutApplyParams {
 #[cfg(feature = "nearshell")]
 #[derive(Deserialize, JsonSchema)]
 pub struct LayoutCreateParams {
-    /// A newSpace, newTab or split edit. Its identity is the terminal this
+    /// A newItem or split edit. Its identity is the terminal this
     /// call starts; any given is ignored.
     pub edit: crate::layout::edit::Edit,
     /// The terminal to start here, as `terminal.run` takes it (no `on`). It
@@ -1065,16 +1076,13 @@ pub struct LayoutCloseParams {
     /// Panes by id.
     #[serde(default)]
     pub panes: Vec<String>,
-    /// Tabs by id: every pane in them.
+    /// Items by id: every pane in them.
     #[serde(default)]
-    pub tabs: Vec<String>,
-    /// Spaces by id: every pane in them.
-    #[serde(default)]
-    pub spaces: Vec<String>,
+    pub items: Vec<String>,
     /// Terminals no pane shows.
     #[serde(default)]
     pub terminals: Vec<crate::layout::model::Identity>,
-    /// Tabs as the caller saw them: if one has another generation now,
+    /// Items as the caller saw them: if one has another generation now,
     /// nothing closes (conflict).
     #[serde(default)]
     pub expected: Vec<crate::layout::edit::Expected>,

@@ -1,7 +1,7 @@
 //! Keeping the layout in step with the terminals (as the app's directory
 //! reconciliation does): ended terminals leave their panes, helpers join
-//! the tab of the terminal that started them, and automatically named
-//! Spaces follow their first terminal's folder.
+//! the item of the terminal that started them, and automatically named
+//! items follow their first terminal's folder.
 use super::model::*;
 use std::collections::{HashMap, HashSet};
 
@@ -52,14 +52,23 @@ pub fn reconcile(doc: &mut Document, closing: &[Identity], world: &World, new_id
     let by_id: HashMap<&Identity, &Seen> = world.terminals.iter().map(|s| (&s.identity, s)).collect();
     prune(doc, |i| world.keeps(i, &by_id));
     join_helpers(doc, closing, world, new_id);
-    name_spaces(doc, world, &by_id);
+    name_items(doc, world, &by_id);
     doc.assign_colors();
     *doc != before
 }
 
+/// Only takes out ended terminals: what is always possible, also where a
+/// helper or a name no longer fits. Whether it changed `doc`.
+pub fn take_out_ended(doc: &mut Document, world: &World) -> bool {
+    let before = doc.clone();
+    let by_id: HashMap<&Identity, &Seen> = world.terminals.iter().map(|s| (&s.identity, s)).collect();
+    prune(doc, |i| world.keeps(i, &by_id));
+    *doc != before
+}
+
 /// Removes panes whose terminal is gone. The others keep their weights;
-/// a branch left with one child becomes it, emptied tabs and Spaces go.
-fn prune(doc: &mut Document, keeps: impl Fn(&Identity) -> bool) {
+/// a branch left with one child becomes it, emptied items go.
+pub(super) fn prune(doc: &mut Document, keeps: impl Fn(&Identity) -> bool) {
     fn node(n: &Node, keeps: &dyn Fn(&Identity) -> bool) -> Option<Node> {
         if let Some(t) = &n.terminal {
             return keeps(t).then(|| n.clone());
@@ -76,27 +85,22 @@ fn prune(doc: &mut Document, keeps: impl Fn(&Identity) -> bool) {
             }
         }
     }
-    for space in &mut doc.spaces {
-        space.tabs.retain_mut(|tab| match node(&tab.root, &keeps) {
-            None => false,
-            Some(root) => {
-                if root != tab.root {
-                    tab.root = root;
-                    tab.generation = tab.generation.saturating_add(1);
-                    if tab.zoom.as_ref().is_some_and(|z| !tab.root.node(z).is_some_and(Node::is_leaf)) {
-                        tab.zoom = None;
-                    }
-                }
-                true
+    doc.items.retain_mut(|item| match node(&item.root, &keeps) {
+        None => false,
+        Some(root) => {
+            if root != item.root {
+                item.root = root;
+                item.generation = item.generation.saturating_add(1);
+                item.fix_zoom();
             }
-        });
-    }
-    doc.spaces.retain(|s| !s.tabs.is_empty());
+            true
+        }
+    });
 }
 
-/// Unplaced live terminals whose ancestor (on their core) shows in a tab
-/// join that tab: as one more equal pane of a horizontal row, or beside
-/// the tab's tree, never past the tab's pane or depth bounds.
+/// Live terminals in the background whose ancestor (on their core) shows in
+/// an item join it: as one more equal pane of a horizontal row, or beside
+/// its tree, never past an item's pane or depth bounds or the list's nodes.
 fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id: &mut dyn FnMut() -> String) {
     let by_address: HashMap<&str, &Seen> = world.terminals.iter().map(|s| (s.identity.address.as_str(), s)).collect();
     let mut order: Vec<&Seen> = world.terminals.iter().filter(|s| s.live).collect();
@@ -119,30 +123,31 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
             let Some(parent) = by_address.get(address) else { break };
             rooted |= parent.app;
             if home.is_none() {
-                home = doc.spaces.iter().enumerate().find_map(|(s, space)| {
-                    let t = space.tabs.iter().position(|t| t.root.identities().contains(&&parent.identity))?;
-                    Some((s, t))
-                });
+                home = doc.items.iter().position(|i| i.root.identities().contains(&&parent.identity));
             }
             if home.is_some() && rooted {
                 break;
             }
             ancestor = parent.parent.as_deref();
         }
-        let Some((s, t)) = home.filter(|_| rooted) else { continue };
-        let tab = &mut doc.spaces[s].tabs[t];
-        let row = tab.root.axis == Some(Axis::Horizontal);
-        if tab.root.identities().len() >= PANES_PER_TAB || !(row || depth(&tab.root) < DEPTH_MAX) {
+        let Some(i) = home.filter(|_| rooted) else { continue };
+        let nodes = doc.nodes();
+        let item = &mut doc.items[i];
+        let row = item.root.axis == Some(Axis::Horizontal);
+        if nodes + if row { 1 } else { 2 } > NODES_MAX
+            || item.root.identities().len() >= PANES_PER_ITEM
+            || !(row || depth(&item.root) < DEPTH_MAX)
+        {
             continue;
         }
         let leaf = Node::leaf(new_id(), seen.identity.clone());
         if row {
-            let share = tab.root.weights.iter().sum::<f64>() / tab.root.weights.len() as f64;
-            tab.root.children.push(leaf);
-            tab.root.weights.push(share);
+            let share = item.root.weights.iter().sum::<f64>() / item.root.weights.len() as f64;
+            item.root.children.push(leaf);
+            item.root.weights.push(share);
         } else {
-            let old = std::mem::replace(&mut tab.root, leaf.clone());
-            tab.root = Node {
+            let old = std::mem::replace(&mut item.root, leaf.clone());
+            item.root = Node {
                 id: new_id(),
                 terminal: None,
                 axis: Some(Axis::Horizontal),
@@ -152,7 +157,7 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
                 display_name: None,
             };
         }
-        tab.generation = tab.generation.saturating_add(1);
+        item.generation = item.generation.saturating_add(1);
     }
 }
 
@@ -160,20 +165,12 @@ fn depth(n: &Node) -> usize {
     1 + n.children.iter().map(depth).max().unwrap_or(0)
 }
 
-/// Spaces named automatically take the folder of their first terminal.
-fn name_spaces(doc: &mut Document, world: &World, by_id: &HashMap<&Identity, &Seen>) {
-    for space in &mut doc.spaces {
-        if space.automatic_name != Some(true) && !space.name.is_empty() {
-            continue;
-        }
-        let Some(first) = space.tabs.first().and_then(|t| t.root.identities().first().copied().cloned()) else {
-            continue;
-        };
-        let Some(path) = by_id.get(&first).and_then(|s| s.cwd.as_deref()) else { continue };
-        let name = folder_name(path, world.home);
-        if space.name != name || space.automatic_name != Some(true) {
-            space.name = name;
-            space.automatic_name = Some(true);
+/// Items named automatically take the folder of their first terminal.
+fn name_items(doc: &mut Document, world: &World, by_id: &HashMap<&Identity, &Seen>) {
+    for item in doc.items.iter_mut().filter(|i| i.automatic_name) {
+        let first = item.root.identities().first().copied().and_then(|t| by_id.get(t));
+        if let Some(path) = first.and_then(|s| s.cwd.as_deref()) {
+            item.name = folder_name(path, world.home);
         }
     }
 }
@@ -183,7 +180,7 @@ fn first_64(s: &str) -> String {
     s.graphemes(true).take(NAME_MAX).collect()
 }
 
-/// A folder's name for a Space: `~` for home, else its last part.
+/// A folder's name for an item: `~` for home, else its last part.
 pub fn folder_name(path: &str, home: &str) -> String {
     let trim = |s: &str| s.trim_matches(['/', '\\']).to_string();
     let clean = trim(path);

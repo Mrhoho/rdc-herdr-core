@@ -106,12 +106,16 @@ impl Conn {
     }
 }
 
-const SPACE: &str = "00000000-0000-4000-8000-000000000001";
-const TAB: &str = "00000000-0000-4000-8000-000000000002";
+const ITEM: &str = "00000000-0000-4000-8000-000000000002";
 const PANE: &str = "00000000-0000-4000-8000-000000000003";
 
-fn new_space(identity: &Value) -> Value {
-    json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE, "identity": identity}}})
+fn new_item(identity: &Value) -> Value {
+    json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE, "identity": identity}}})
+}
+
+/// What `layout.get` takes.
+fn list() -> Value {
+    json!({"items": true})
 }
 
 #[test]
@@ -119,9 +123,9 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
     let s = Core::start();
     s.cli(&["run", "--bg", "sleep", "100"]);
     let mut c = Conn::new(&s);
-    let empty = c.call(1, "layout.get", json!({}))["result"].clone();
-    assert_eq!((empty["version"].clone(), empty["spaces"].clone()), (json!(0), json!([])));
-    let identity = empty["unplaced"][0].clone();
+    let empty = c.call(1, "layout.get", list())["result"].clone();
+    assert_eq!((empty["version"].clone(), empty["items"].clone()), (json!(0), json!([])));
+    let identity = empty["background"][0].clone();
     assert_eq!(identity["address"], "t1");
     let mut layout = Conn::new(&s);
     layout.call(1, "events.subscribe", json!({"layout": true}));
@@ -129,28 +133,25 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
     let seq = all.call(1, "events.subscribe", json!({}))["result"]["seq"].as_u64().unwrap();
 
     // Lower-case ids are the same ids: they are stored as the app writes them.
-    let mut edit = new_space(&identity);
-    edit["operation"]["newSpace"]["pane"] = PANE.to_lowercase().into();
+    let mut edit = new_item(&identity);
+    edit["operation"]["newItem"]["pane"] = PANE.to_lowercase().into();
     let placed = c.call(2, "layout.apply", json!({"edits": [edit]}))["result"].clone();
     assert_eq!(placed["version"], 1);
-    assert_eq!(
-        placed["spaces"][0]["tabs"][0]["root"],
-        json!({"id": PANE, "terminal": identity, "children": [], "weights": []})
-    );
-    assert_eq!(placed["unplaced"], json!([]));
-    // (Before it, possibly one saying the unplaced terminals changed.)
+    assert_eq!(placed["items"][0]["root"], json!({"id": PANE, "terminal": identity, "children": [], "weights": []}));
+    assert_eq!(placed["background"], json!([]));
+    // (Before it, possibly one saying the background changed.)
     let event = layout.event(|m| m["params"]["type"] == "layout" && m["params"]["data"]["version"] != 0);
     assert_eq!(event["params"]["data"], json!({"version": 1}));
 
     // A lost reply's retry finds its creation done.
-    let again = c.call(3, "layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
+    let again = c.call(3, "layout.apply", json!({"edits": [new_item(&identity)]}))["result"].clone();
     assert_eq!(again["version"], 1);
     // Edits name the generation they change; a stale one changes nothing.
     let stale =
-        json!({"operation": {"renameTab": {"tab": TAB, "name": "x"}}, "expected": [{"id": TAB, "generation": 0}]});
+        json!({"operation": {"renameItem": {"item": ITEM, "name": "x"}}, "expected": [{"id": ITEM, "generation": 0}]});
     assert_eq!(c.call(4, "layout.apply", json!({"edits": [stale]}))["error"]["data"]["kind"], "conflict");
     let bad =
-        json!({"operation": {"renameTab": {"tab": "t1", "name": "x"}}, "expected": [{"id": "t1", "generation": 1}]});
+        json!({"operation": {"renameItem": {"item": "t1", "name": "x"}}, "expected": [{"id": "t1", "generation": 1}]});
     assert_eq!(c.call(5, "layout.apply", json!({"edits": [bad]}))["error"]["data"]["kind"], "invalid_params");
 
     // Subscribers that did not ask for the layout never hear of it, and its
@@ -161,53 +162,8 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
     assert_eq!((first["params"]["type"].clone(), first["params"]["seq"].clone()), (json!("doc"), json!(seq + 1)));
 
     s.restart();
-    let after = Conn::new(&s).call(7, "layout.get", json!({}))["result"].clone();
-    assert_eq!((after["version"].clone(), after["spaces"].clone()), (json!(1), placed["spaces"].clone()));
-}
-
-#[test]
-fn the_layout_follows_the_app_document_until_the_app_takes_it_over() {
-    let s = Core::start();
-    let core = s.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
-    let mut c = Conn::new(&s);
-    let leaf = |n: u32| json!({"coreID": core, "address": format!("t{n}"), "createdMs": n});
-    let app = |name: &str, core: &str| {
-        json!({"schemaVersion": 1, "coreID": core, "nextActor": 1, "intents": [], "actors": [], "unclassified": [],
-            "spaces": [{"id": SPACE, "name": name, "tabs": [{"id": TAB, "name": "", "generation": 1,
-                "root": {"id": PANE, "terminal": leaf(1), "children": [], "weights": []}}]}],
-            "tombstones": [{"identity": leaf(2), "phase": "killing"}, {"identity": leaf(3), "phase": "orphaned"}]})
-    };
-    c.call(1, "doc.set", json!({"name": "nearshell.layout", "value": app("one", &core), "version": 0}));
-    let got = c.call(2, "layout.get", json!({}))["result"].clone();
-    assert_eq!((got["version"].clone(), got["spaces"][0]["name"].clone()), (json!(1), json!("one")));
-    c.call(3, "doc.set", json!({"name": "nearshell.layout", "value": app("two", &core), "version": 1}));
-    assert_eq!(c.call(4, "layout.get", json!({}))["result"]["spaces"][0]["name"], "two");
-    // Another core's document is not this layout.
-    c.call(5, "doc.set", json!({"name": "nearshell.layout", "value": app("three", "elsewhere"), "version": 2}));
-    assert_eq!(c.call(6, "layout.get", json!({}))["result"]["spaces"][0]["name"], "two");
-
-    // Meanwhile nothing changes it here, so it never parts ways with the app.
-    let rename =
-        json!({"operation": {"renameTab": {"tab": TAB, "name": "here"}}, "expected": [{"id": TAB, "generation": 1}]});
-    let following = c.call(7, "layout.apply", json!({"edits": [rename]}));
-    assert_eq!(following["error"]["data"]["kind"], "following", "{following}");
-    assert_eq!(c.call(8, "layout.close", json!({"panes": [PANE]}))["error"]["data"]["kind"], "following");
-    // The app takes it over only from a document it can take.
-    assert_eq!(c.call(9, "layout.own", json!({}))["error"]["data"]["kind"], "incompatible");
-    c.call(10, "doc.set", json!({"name": "nearshell.layout", "value": app("four", &core), "version": 3}));
-    let owned = c.call(11, "layout.own", json!({}))["result"].clone();
-    assert_eq!(owned["spaces"][0]["name"], "four");
-    assert_eq!(c.call(12, "layout.own", json!({}))["result"]["version"], owned["version"]);
-    assert_eq!(
-        c.call(13, "layout.apply", json!({"edits": [rename]}))["result"]["spaces"][0]["tabs"][0]["name"],
-        "here"
-    );
-    c.call(14, "doc.set", json!({"name": "nearshell.layout", "value": app("five", &core), "version": 4}));
-    let kept = c.call(15, "layout.get", json!({}))["result"].clone();
-    assert_eq!(
-        (kept["spaces"][0]["name"].clone(), kept["spaces"][0]["tabs"][0]["name"].clone()),
-        (json!("four"), json!("here"))
-    );
+    let after = Conn::new(&s).call(7, "layout.get", list())["result"].clone();
+    assert_eq!((after["version"].clone(), after["items"].clone()), (json!(1), placed["items"].clone()));
 }
 
 #[test]
@@ -215,46 +171,26 @@ fn a_layout_shows_this_cores_terminals_only() {
     let s = Core::start();
     let mut c = Conn::new(&s);
     // A run elsewhere is not this layout's: nothing starts.
-    let edit =
-        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
     let elsewhere = c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "on": "box"}}));
     assert_eq!(elsewhere["error"]["data"]["kind"], "invalid_params", "{elsewhere}");
     assert!(live(&mut c).is_empty());
     let made = c.call(2, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"]}}))["result"].clone();
-    let here = made["spaces"][0]["tabs"][0]["root"].clone();
+    let here = made["items"][0]["root"].clone();
     let far = json!({"coreID": "0123456789abcdef0123456789abcdef", "address": "t1b", "createdMs": 7});
     // A layout file with another core's pane and close (none is ever written
     // so; the guard is on reading): both go when the core reads it.
-    let file = layout_file(&s);
+    let file = state(&s).join("items.json");
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    saved["spaces"][0]["tabs"][0]["root"] = json!({"id": BRANCH, "axis": "horizontal", "weights": [1, 1],
+    saved["items"][0]["root"] = json!({"id": BRANCH, "axis": "horizontal", "weights": [1, 1],
         "children": [here, {"id": SPLIT, "terminal": far, "children": [], "weights": []}]});
     saved["closing"] = json!([far]);
     std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
     s.restart();
     let mut c = Conn::new(&s);
-    let read = c.call(3, "layout.get", json!({}))["result"].clone();
-    assert_eq!(read["spaces"][0]["tabs"][0]["root"]["id"], here["id"], "{read}");
-    assert_eq!(read["spaces"][0]["tabs"][0]["root"]["terminal"], here["terminal"]);
-    // The app's document: its panes of another core are not taken either.
-    let core = s.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
-    let following = Core::start();
-    let mut f = Conn::new(&following);
-    let core2 = following.cli(&["server", "status"])["core"]["id"].as_str().unwrap().to_string();
-    assert_ne!(core, core2);
-    let leaf = |id: &str, terminal: Value| json!({"id": id, "terminal": terminal, "children": [], "weights": []});
-    let mine = json!({"coreID": core2, "address": "t1", "createdMs": 1});
-    let app = json!({"schemaVersion": 1, "coreID": core2, "nextActor": 1, "intents": [], "actors": [], "unclassified": [],
-        "spaces": [
-            {"id": SPACE, "name": "mixed", "tabs": [{"id": TAB, "name": "", "generation": 1,
-                "root": {"id": BRANCH, "axis": "vertical", "weights": [1, 1],
-                    "children": [leaf(PANE, mine.clone()), leaf(SPLIT, far.clone())]}}]},
-            {"id": SPACE2, "name": "far", "tabs": [{"id": TAB2, "name": "", "generation": 1, "root": leaf(PANE3, json!({"coreID": "0123456789abcdef0123456789abcdef", "address": "t2", "createdMs": 8}))}]}],
-        "tombstones": [{"identity": far, "phase": "killing"}]});
-    f.call(1, "doc.set", json!({"name": "nearshell.layout", "value": app, "version": 0}));
-    let got = f.call(2, "layout.get", json!({}))["result"].clone();
-    assert_eq!(got["spaces"].as_array().unwrap().len(), 1, "{got}");
-    assert_eq!(got["spaces"][0]["tabs"][0]["root"]["terminal"], mine);
+    let read = c.call(3, "layout.get", list())["result"].clone();
+    assert_eq!(read["items"][0]["root"]["id"], here["id"], "{read}");
+    assert_eq!(read["items"][0]["root"]["terminal"], here["terminal"]);
 }
 
 #[test]
@@ -264,8 +200,7 @@ fn closing_checks_what_the_caller_saw_and_ends_terminals_no_pane_shows() {
     let mut layout = Conn::new(&s);
     layout.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
     let sleep = json!({"argv": ["sleep", "100"]});
-    let edit =
-        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
     let made = c.call(1, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
     let version = made["version"].clone();
     layout.event(|m| m["params"]["data"]["version"] == version);
@@ -275,30 +210,29 @@ fn closing_checks_what_the_caller_saw_and_ends_terminals_no_pane_shows() {
     c.call(2, "terminal.run", json!({"argv": ["sleep", "100"]}));
     let heard = layout.event(|m| m["params"]["type"] == "layout");
     assert_eq!(heard["params"]["data"]["version"], version);
-    let loose = c.call(3, "layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let loose = c.call(3, "layout.get", list())["result"]["background"][0].clone();
     assert_eq!(loose["address"], "t2");
 
-    // A tab that changed since is not closed blind.
-    let stale = c.call(4, "layout.close", json!({"tabs": [TAB], "expected": [{"id": TAB, "generation": 0}]}));
+    // An item that changed since is not closed blind.
+    let stale = c.call(4, "layout.close", json!({"items": [ITEM], "expected": [{"id": ITEM, "generation": 0}]}));
     assert_eq!(stale["error"]["data"]["kind"], "conflict", "{stale}");
     let closed = c.call(
         5,
         "layout.close",
-        json!({"tabs": [TAB], "expected": [{"id": TAB, "generation": 1}], "terminals": [loose]}),
+        json!({"items": [ITEM], "expected": [{"id": ITEM, "generation": 1}], "terminals": [loose]}),
     )["result"]
         .clone();
-    assert_eq!((closed["spaces"].clone(), closed["unplaced"].clone()), (json!([]), json!([])));
+    assert_eq!((closed["items"].clone(), closed["background"].clone()), (json!([]), json!([])));
     soon("both terminals ended", || live(&mut c).iter().all(|t| t["state"] != "live").then_some(()));
     // Done already: closing again changes nothing.
-    let again = c.call(6, "layout.close", json!({"tabs": [TAB], "terminals": [loose]}))["result"].clone();
+    let again = c.call(6, "layout.close", json!({"items": [ITEM], "terminals": [loose]}))["result"].clone();
     assert_eq!(again["version"], closed["version"]);
 }
 
 const SPLIT: &str = "00000000-0000-4000-8000-000000000004";
 const BRANCH: &str = "00000000-0000-4000-8000-000000000005";
-const TAB2: &str = "00000000-0000-4000-8000-000000000006";
+const ITEM2: &str = "00000000-0000-4000-8000-000000000006";
 const PANE3: &str = "00000000-0000-4000-8000-000000000007";
-const SPACE2: &str = "00000000-0000-4000-8000-000000000008";
 
 fn live(c: &mut Conn) -> Vec<Value> {
     c.call(90, "terminal.list", json!({}))["result"]["terminals"].as_array().unwrap().clone()
@@ -309,18 +243,17 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
     let s = Core::start();
     let mut c = Conn::new(&s);
     let sleep = json!({"argv": ["sleep", "100"]});
-    let edit =
-        json!({"operation": {"newSpace": {"space": SPACE, "name": "work", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
     let made = c.call(1, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
-    assert_eq!(made["spaces"][0]["tabs"][0]["root"]["terminal"]["address"], "t1");
+    assert_eq!(made["items"][0]["root"]["terminal"]["address"], "t1");
     assert_eq!(live(&mut c)[0]["labels"]["nearshell.pane"], PANE);
     // A retry finds its pane: nothing more starts.
     assert_eq!(c.call(2, "layout.create", json!({"edit": edit, "run": sleep}))["result"]["version"], made["version"]);
     assert_eq!(live(&mut c).len(), 1);
 
     let split = |generation: u64| {
-        json!({"operation": {"split": {"tab": TAB, "pane": PANE, "newPane": SPLIT, "axis": "horizontal", "branch": BRANCH}},
-            "expected": [{"id": TAB, "generation": generation}]})
+        json!({"operation": {"split": {"item": ITEM, "pane": PANE, "newPane": SPLIT, "axis": "horizontal", "branch": BRANCH}},
+            "expected": [{"id": ITEM, "generation": generation}]})
     };
     // A stale edit starts nothing.
     assert_eq!(
@@ -329,22 +262,21 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
     );
     assert_eq!(live(&mut c).len(), 1);
     let root =
-        c.call(4, "layout.create", json!({"edit": split(1), "run": sleep}))["result"]["spaces"][0]["tabs"][0]["root"]
-            .clone();
+        c.call(4, "layout.create", json!({"edit": split(1), "run": sleep}))["result"]["items"][0]["root"].clone();
     assert_eq!(root["children"][1]["terminal"]["address"], "t2");
 
     // A terminal already started for a pane (its reply lost) is the one placed.
     c.call(5, "terminal.run", json!({"argv": ["sleep", "100"], "labels": {"nearshell.pane": PANE3}}));
-    let tab = json!({"operation": {"newTab": {"space": SPACE, "tab": TAB2, "name": "", "pane": PANE3}}});
-    let placed = c.call(6, "layout.create", json!({"edit": tab, "run": sleep}))["result"].clone();
-    assert_eq!(placed["spaces"][0]["tabs"][1]["root"]["terminal"]["address"], "t3");
+    let other = json!({"operation": {"newItem": {"item": ITEM2, "name": "more", "pane": PANE3}}, "insertAfter": ITEM});
+    let placed = c.call(6, "layout.create", json!({"edit": other, "run": sleep}))["result"].clone();
+    assert_eq!(placed["items"][1]["root"]["terminal"]["address"], "t3");
     assert_eq!(live(&mut c).len(), 3);
 
     // Closing a pane ends its terminal; ids already gone, or not of a pane, close nothing more.
     let closed =
         c.call(7, "layout.close", json!({"panes": [SPLIT, "00000000-0000-4000-8000-0000000000ff", BRANCH]}))["result"]
             .clone();
-    assert_eq!(closed["spaces"][0]["tabs"][0]["root"]["id"], PANE);
+    assert_eq!(closed["items"][0]["root"]["id"], PANE);
     let gone = |c: &mut Conn, t: &str| {
         c.call(8, "terminal.get", json!({"terminal": t}))["error"]["data"]["kind"] == "not_found"
     };
@@ -355,8 +287,8 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
     }
     let again = c.call(9, "layout.close", json!({"panes": [SPLIT]}))["result"].clone();
     assert_eq!(again["version"], closed["version"], "{closed}\n{again}");
-    // A whole Space goes with its terminals.
-    assert_eq!(c.call(10, "layout.close", json!({"spaces": [SPACE]}))["result"]["spaces"], json!([]));
+    // Whole items go with their terminals.
+    assert_eq!(c.call(10, "layout.close", json!({"items": [ITEM, ITEM2]}))["result"]["items"], json!([]));
     while !(gone(&mut c, "t1") && gone(&mut c, "t3")) {
         assert!(std::time::Instant::now() < deadline, "t1 and t3 never went");
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -366,7 +298,7 @@ fn creating_and_closing_panes_starts_and_ends_their_terminals() {
 fn until(c: &mut Conn, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let layout = c.call(80, "layout.get", json!({}))["result"].clone();
+        let layout = c.call(80, "layout.get", list())["result"].clone();
         if ok(&layout) {
             return layout;
         }
@@ -379,25 +311,23 @@ fn until(c: &mut Conn, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
 fn panes_follow_their_terminals() {
     let s = Core::start();
     let mut c = Conn::new(&s);
-    let edit =
-        json!({"operation": {"newSpace": {"space": SPACE, "name": "", "tab": TAB, "tabName": "", "pane": PANE}}});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "", "pane": PANE}}});
     // A folder outside home is named by its path's end (Unix: the root, "/").
     let (cwd, name) = if cfg!(windows) { (r"C:\Windows", "Windows") } else { ("/", "/") };
     c.call(1, "layout.create", json!({"edit": edit, "run": {"argv": ["sleep", "100"], "cwd": cwd}}));
     // An automatic name follows the first terminal's folder.
-    until(&mut c, "named after its folder", |l| l["spaces"][0]["name"] == name);
-    // A helper started from it joins its tab.
+    until(&mut c, "named after its folder", |l| l["items"][0]["name"] == name);
+    // A helper started from it joins its item.
     c.call(2, "terminal.run", json!({"argv": ["sleep", "100"], "parent": "t1"}));
-    let joined = until(&mut c, "the helper joined", |l| {
-        l["spaces"][0]["tabs"][0]["root"]["children"][1]["terminal"]["address"] == "t2"
-    });
-    assert_eq!(joined["unplaced"], json!([]));
+    let joined =
+        until(&mut c, "the helper joined", |l| l["items"][0]["root"]["children"][1]["terminal"]["address"] == "t2");
+    assert_eq!(joined["background"], json!([]));
     // A terminal of its own is left for a person to place.
     c.call(3, "terminal.run", json!({"argv": ["sleep", "100"], "no_parent": true}));
-    until(&mut c, "an unplaced terminal", |l| l["unplaced"][0]["address"] == "t3");
+    until(&mut c, "a terminal in the background", |l| l["background"][0]["address"] == "t3");
     // A pane whose terminal ended goes.
     c.call(4, "terminal.kill", json!({"terminal": "t2"}));
-    until(&mut c, "the ended pane went", |l| l["spaces"][0]["tabs"][0]["root"]["terminal"]["address"] == "t1");
+    until(&mut c, "the ended pane went", |l| l["items"][0]["root"]["terminal"]["address"] == "t1");
 }
 
 const DEVICE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -426,7 +356,7 @@ fn a_connection_declares_who_it_acts_for_first_and_once() {
     assert_eq!(kind(&c.call(2, "connection.declare", declare.clone())), "already_declared");
     // Only the first request may declare.
     let mut late = Conn::new(&s);
-    late.call(1, "layout.get", json!({}));
+    late.call(1, "layout.get", list());
     assert_eq!(kind(&late.call(2, "connection.declare", declare.clone())), "declare_first");
     for bad in [json!({"device": DEVICE.to_uppercase(), "role": "admin"}), json!({"device": DEVICE, "role": "owner"})] {
         assert_eq!(kind(&Conn::new(&s).call(1, "connection.declare", bad)), "invalid_params");
@@ -469,16 +399,16 @@ fn a_connection_declares_who_it_acts_for_first_and_once() {
 }
 
 #[test]
-fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
+fn an_item_a_device_took_over_takes_typing_and_size_from_it_alone() {
     const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     let s = Core::start();
     s.cli(&["run", "--bg", "cat"]);
     let mut phone = Framed::new(&s.socket(), Some(DEVICE));
-    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let identity = phone.call("layout.get", list())["result"]["background"][0].clone();
     let t = identity["address"].as_str().unwrap().to_string();
-    // A Space a device creates is that device's.
-    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
-    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
+    // An item a device creates is that device's.
+    let placed = phone.call("layout.apply", json!({"edits": [new_item(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({ITEM: DEVICE}));
     let size = || {
         let got = s.cli(&["get", &t]);
         (got["cols"].as_u64().unwrap(), got["rows"].as_u64().unwrap())
@@ -504,8 +434,8 @@ fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
     assert_ne!(before, (101, 31));
 
     // Taken back: this machine's size, kept while the device owned the
-    // Space, counts without attaching again; the device's typing no longer does.
-    let back = mac.call("layout.takeover", json!({"space": SPACE}))["result"].clone();
+    // item, counts without attaching again; the device's typing no longer does.
+    let back = mac.call("layout.takeover", json!({"item": ITEM}))["result"].clone();
     assert_eq!(back["owners"], json!({}));
     assert!(back["version"].as_u64() > placed["version"].as_u64(), "clients hear of it");
     soon("this machine's size", || (size() == (101, 31)).then_some(()));
@@ -518,7 +448,7 @@ fn a_space_a_device_took_over_takes_typing_and_size_from_it_alone() {
 
     // A device that may no longer connect loses what it took over; only
     // this machine's user says so.
-    assert_eq!(phone.call("layout.takeover", json!({"space": SPACE}))["result"]["owners"], json!({SPACE: DEVICE}));
+    assert_eq!(phone.call("layout.takeover", json!({"item": ITEM}))["result"]["owners"], json!({ITEM: DEVICE}));
     let denied = phone.call("layout.release", json!({"device": DEVICE}));
     assert_eq!(denied["error"]["data"]["kind"], "denied");
     assert_eq!(mac.call("layout.release", json!({"device": DEVICE}))["result"]["owners"], json!({}));
@@ -533,15 +463,15 @@ fn a_terminal_past_the_ninth_is_placed_and_owned_by_its_address() {
     }
     // Addresses go t9, t10, ... t1a is not one (no vowels): the 20th is t1b.
     let mut phone = Framed::new(&s.socket(), Some(DEVICE));
-    let unplaced = phone.call("layout.get", json!({}))["result"]["unplaced"].clone();
-    let addresses: Vec<&str> = unplaced.as_array().unwrap().iter().map(|i| i["address"].as_str().unwrap()).collect();
-    assert_eq!(addresses.len(), 20, "{unplaced}");
+    let background = phone.call("layout.get", list())["result"]["background"].clone();
+    let addresses: Vec<&str> = background.as_array().unwrap().iter().map(|i| i["address"].as_str().unwrap()).collect();
+    assert_eq!(addresses.len(), 20, "{background}");
     assert!(addresses.contains(&"t10") && !addresses.contains(&"t1a"), "{addresses:?}");
-    let identity = unplaced.as_array().unwrap().iter().find(|i| i["address"] == "t1b").unwrap().clone();
-    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
-    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
-    assert_eq!(placed["spaces"][0]["tabs"][0]["root"]["terminal"], identity);
-    assert_eq!(placed["unplaced"].as_array().unwrap().len(), 19);
+    let identity = background.as_array().unwrap().iter().find(|i| i["address"] == "t1b").unwrap().clone();
+    let placed = phone.call("layout.apply", json!({"edits": [new_item(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({ITEM: DEVICE}));
+    assert_eq!(placed["items"][0]["root"]["terminal"], identity);
+    assert_eq!(placed["background"].as_array().unwrap().len(), 19);
     // Its owner alone types into it; another device may still type into one it does not own.
     let mut other = Conn::new(&s);
     other.call(1, "connection.declare", json!({"device": OTHER, "role": "admin"}));
@@ -560,9 +490,9 @@ fn a_viewer_that_may_not_size_its_terminal_is_painted_at_the_size_it_has() {
     let s = Core::start();
     s.cli(&["run", "--bg", "cat"]);
     let mut phone = Framed::new(&s.socket(), Some(DEVICE));
-    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
+    let identity = phone.call("layout.get", list())["result"]["background"][0].clone();
     let t = identity["address"].as_str().unwrap().to_string();
-    phone.call("layout.apply", json!({"edits": [new_space(&identity)]}));
+    phone.call("layout.apply", json!({"edits": [new_item(&identity)]}));
     phone.attach(&t, 91, 21);
     soon("the device's size", || {
         let got = s.cli(&["get", &t]);
@@ -592,44 +522,43 @@ fn an_owner_change_that_cannot_be_saved_still_reaches_clients() {
     let s = Core::start();
     s.cli(&["run", "--bg", "cat"]);
     let mut phone = Framed::new(&s.socket(), Some(DEVICE));
-    let identity = phone.call("layout.get", json!({}))["result"]["unplaced"][0].clone();
-    let placed = phone.call("layout.apply", json!({"edits": [new_space(&identity)]}))["result"].clone();
-    assert_eq!(placed["owners"], json!({SPACE: DEVICE}));
+    let identity = phone.call("layout.get", list())["result"]["background"][0].clone();
+    let placed = phone.call("layout.apply", json!({"edits": [new_item(&identity)]}))["result"].clone();
+    assert_eq!(placed["owners"], json!({ITEM: DEVICE}));
     let mut layout = Conn::new(&s);
     layout.call(1, "events.subscribe", json!({"layout": true, "docs": ["none"]}));
 
     // The layout can no longer be written.
-    let saved = layout_file(&s);
+    let saved = state(&s).join("items.json");
     let blocked = saved.with_extension("tmp");
     std::fs::create_dir(&blocked).unwrap();
     let before = std::fs::read(&saved).unwrap();
     let mut mac = Conn::new(&s);
-    let back = mac.call(1, "layout.takeover", json!({"space": SPACE}))["result"].clone();
+    let back = mac.call(1, "layout.takeover", json!({"item": ITEM}))["result"].clone();
     assert_eq!(back["owners"], json!({}));
     let version = back["version"].as_u64().unwrap();
     assert!(version > placed["version"].as_u64().unwrap(), "{back}");
     layout.event(|m| m["params"]["type"] == "layout" && m["params"]["data"]["version"] == version);
     assert_eq!(std::fs::read(&saved).unwrap(), before, "nothing was saved");
-    assert_eq!(mac.call(2, "layout.get", json!({}))["result"]["version"].as_u64(), Some(version));
+    assert_eq!(mac.call(2, "layout.get", list())["result"]["version"].as_u64(), Some(version));
 
     // Saved again, the next change is newer than what clients heard.
     std::fs::remove_dir(&blocked).unwrap();
-    let taken = phone.call("layout.takeover", json!({"space": SPACE}))["result"].clone();
+    let taken = phone.call("layout.takeover", json!({"item": ITEM}))["result"].clone();
     assert!(taken["version"].as_u64().unwrap() > version, "{taken}");
     let file: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
     assert_eq!(file["version"], taken["version"]);
 }
 
-/// The layout file of the core under test.
-fn layout_file(s: &Core) -> PathBuf {
+/// The state folder of the core under test.
+fn state(s: &Core) -> PathBuf {
     fn find(dir: &std::path::Path) -> Option<PathBuf> {
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.file_name().is_some_and(|n| n == "layout.json") {
-                return Some(path);
+            if entry.file_name() == "terminals.json" {
+                return Some(dir.into());
             }
             if entry.file_type().ok()?.is_dir()
-                && let Some(found) = find(&path)
+                && let Some(found) = find(&entry.path())
             {
                 return Some(found);
             }
@@ -640,7 +569,7 @@ fn layout_file(s: &Core) -> PathBuf {
     let root = s.socket().parent().unwrap().parent().unwrap().to_path_buf();
     #[cfg(windows)]
     let root = s.0.root.clone();
-    find(&root).expect("the core saved its layout")
+    find(&root).expect("the core saved its terminals")
 }
 
 fn soon(what: &str, f: impl FnMut() -> Option<()>) {
@@ -673,13 +602,14 @@ fn spaces_tabs_and_panes_from_the_command_line() {
     let space_id = started["spaces"][0]["id"].as_str().unwrap()[..8].to_string();
     s.cli(&["space", "rename", &space_id, "home"]);
     let tabbed = s.cli(&["tab", "new", "home", "--name", "more", "sleep", "100"]);
-    assert_eq!(tabbed["spaces"][0]["tabs"][1]["name"], "more");
+    // Every item reads as a Space with one tab until these commands change.
+    assert_eq!((&tabbed["spaces"][0]["name"], &tabbed["spaces"][1]["name"]), (&json!("home"), &json!("more")));
     let other = s.cli(&["space", "new", "--name", "other", "sleep", "100"]);
     let moved = s.cli(&["space", "mv", "other", "--before", "home"]);
     assert_eq!(moved["spaces"][0]["name"], "other");
     assert!(moved["version"].as_u64() > other["version"].as_u64());
     let fewer = s.cli(&["tab", "rm", "more"]);
-    assert_eq!(fewer["spaces"][1]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(fewer["spaces"].as_array().unwrap().len(), 2);
     let one = s.cli(&["pane", "rm", "logs"]);
     assert!(one["spaces"][1]["tabs"][0]["root"]["terminal"]["address"] == first.as_str());
     assert_eq!(s.cli(&["takeover", "home"])["owners"], json!({}));
@@ -689,4 +619,144 @@ fn spaces_tabs_and_panes_from_the_command_line() {
     let missing = s.command().args(["--json", "space", "rm", "nowhere"]).output().unwrap();
     let error: Value = serde_json::from_slice(&missing.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "not_found");
+}
+
+#[test]
+fn detached_panes_and_moves_keep_their_owner() {
+    const BOTH: &str = "00000000-0000-4000-8000-000000000009";
+    let s = Core::start();
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let mut mac = Framed::new(&s.socket(), None);
+    let sleep = json!({"argv": ["sleep", "100"]});
+    let new = |item: &str, pane: &str| json!({"operation": {"newItem": {"item": item, "name": "w", "pane": pane}}});
+    phone.call("layout.create", json!({"edit": new(ITEM, PANE), "run": sleep}));
+    let split = json!({"operation": {"split": {"item": ITEM, "pane": PANE, "newPane": SPLIT, "axis": "vertical", "branch": BRANCH}},
+        "expected": [{"id": ITEM, "generation": 1}]});
+    phone.call("layout.create", json!({"edit": split, "run": sleep}));
+    mac.call("layout.create", json!({"edit": new(ITEM2, PANE3), "run": sleep}));
+    // Whoever takes it out, a pane stays its item's owner's.
+    let detach = json!({"operation": {"detach": {"source": ITEM, "pane": SPLIT, "item": BOTH, "name": "out"}},
+        "expected": [{"id": ITEM, "generation": 2}]});
+    let apart = mac.call("layout.apply", json!({"edits": [detach]}))["result"].clone();
+    let order: Vec<&str> = apart["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(order, [ITEM, BOTH, ITEM2]);
+    assert_eq!(apart["owners"], json!({ITEM: DEVICE, BOTH: DEVICE}));
+    // Its reply lost: done already.
+    assert_eq!(mac.call("layout.apply", json!({"edits": [detach]}))["result"]["version"], apart["version"]);
+    // Into an item of another owner: no, and nothing of the call applies.
+    let onto = |source: &str, pane: &str, g: u64, to: &str, beside: &str, h: u64| {
+        json!({"operation": {"move": {"source": source, "destination": to, "pane": pane, "beside": beside,
+            "axis": "vertical", "branch": BRANCH}}, "expected": [{"id": source, "generation": g}, {"id": to, "generation": h}]})
+    };
+    let rename = json!({"operation": {"renameItem": {"item": ITEM2, "name": "x"}}, "expected": [{"id": ITEM2, "generation": 1}]});
+    let refused = phone.call("layout.apply", json!({"edits": [rename, onto(BOTH, SPLIT, 3, ITEM2, PANE3, 2)]}));
+    assert_eq!(refused["error"]["data"]["kind"], "not_owner", "{refused}");
+    let same = mac.call("layout.get", list())["result"].clone();
+    assert_eq!((&same["version"], &same["items"]), (&apart["version"], &apart["items"]));
+    let back = phone.call("layout.apply", json!({"edits": [onto(BOTH, SPLIT, 3, ITEM, PANE, 3)]}))["result"].clone();
+    assert_eq!(back["owners"], json!({ITEM: DEVICE}));
+    // A restart: everything is this machine's user's again.
+    s.restart();
+    let after = Conn::new(&s).call(1, "layout.get", list())["result"].clone();
+    assert_eq!((&after["owners"], &after["items"]), (&json!({}), &back["items"]));
+}
+
+#[test]
+fn clients_that_know_only_spaces_are_told_so_and_change_nothing() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    let hello = c.call(1, "hello", json!({}))["result"]["features"].as_array().unwrap().clone();
+    assert!(hello.contains(&json!("flat-layout")) && !hello.contains(&json!("machine-events")), "{hello:?}");
+    let sleep = json!({"argv": ["sleep", "100"]});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
+    let made = c.call(2, "layout.create", json!({"edit": edit, "run": sleep}))["result"].clone();
+    let expected = json!([{"id": ITEM, "generation": 1}]);
+    let new_space =
+        json!({"operation": {"newSpace": {"space": SPLIT, "name": "", "tab": ITEM2, "tabName": "", "pane": PANE3}}});
+    for (method, params) in [
+        ("layout.get", json!({})),
+        ("layout.own", json!({})),
+        ("layout.takeover", json!({"space": ITEM})),
+        ("layout.close", json!({"tabs": [ITEM]})),
+        ("layout.close", json!({"panes": [PANE], "tabs": [], "spaces": [], "terminals": [], "expected": []})),
+        ("layout.create", json!({"edit": new_space, "run": sleep})),
+        ("layout.apply", json!({"edits": [new_space]})),
+        (
+            "layout.apply",
+            json!({"edits": [{"operation": {"zoom": {"tab": ITEM, "pane": PANE}}, "expected": expected}]}),
+        ),
+        (
+            "layout.apply",
+            json!({"edits": [{"operation": {"renameTab": {"tab": ITEM, "name": "x"}}, "expected": expected}]}),
+        ),
+    ] {
+        let reply = c.call(3, method, params.clone());
+        assert_eq!(reply["error"]["data"]["kind"], "client_outdated", "{method} {params}: {reply}");
+    }
+    let after = c.call(4, "layout.get", list())["result"].clone();
+    assert_eq!((&after["version"], &after["items"]), (&made["version"], &made["items"]));
+    assert_eq!(live(&mut c).len(), 1);
+    // The host node's calls are the same as before.
+    assert!(c.call(5, "layout.release", json!({"device": DEVICE}))["result"].is_object());
+}
+
+/// The pids of the live terminals, by address.
+fn pids(c: &mut Conn) -> Vec<(Value, Value)> {
+    live(c).iter().filter(|t| t["state"] == "live").map(|t| (t["address"].clone(), t["pid"].clone())).collect()
+}
+
+/// An older core's layout with programs running: the next core shows each of
+/// them, in an item or in the background, without touching one.
+#[test]
+fn an_older_layout_and_a_damaged_one_keep_every_program() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    let run = |c: &mut Conn, params: Value| {
+        let t = c.call(1, "terminal.run", params)["result"].clone();
+        t["address"].as_str().unwrap().to_string()
+    };
+    for pane in [PANE, SPLIT, PANE3] {
+        run(&mut c, json!({"argv": ["cat"], "no_parent": true, "labels": {"nearshell.pane": pane}}));
+    }
+    run(&mut c, json!({"argv": ["cat"], "no_parent": true}));
+    let before = pids(&mut c);
+    assert_eq!(before.len(), 4);
+    let terminals = c.call(2, "layout.get", list())["result"]["background"].clone();
+    let at = |a: &str| terminals.as_array().unwrap().iter().find(|t| t["address"] == a).unwrap().clone();
+    let leaf = |id: &str, a: &str| json!({"id": id, "terminal": at(a), "children": [], "weights": []});
+    let old = json!({"version": 5, "owned": true, "followed": 0, "spaces": [
+        {"id": BRANCH, "name": "work", "automaticName": false, "colorIndex": 2, "tabs": [
+            {"id": ITEM, "name": "", "generation": 4, "root": leaf(PANE, "t1")},
+            {"id": ITEM2, "name": "logs", "generation": 2, "root": {"id": "00000000-0000-4000-8000-00000000000a",
+                "axis": "vertical", "weights": [1, 1], "children": [leaf(SPLIT, "t2"), leaf(PANE3, "t3")]}}]}]});
+    let state = state(&s);
+    let _ = std::fs::remove_file(state.join("items.json"));
+    std::fs::write(state.join("layout.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+    let file = std::fs::read(state.join("layout.json")).unwrap();
+    s.restart();
+    let mut c = Conn::new(&s);
+    let got = c.call(3, "layout.get", list())["result"].clone();
+    assert_eq!(got["items"][0]["id"], ITEM);
+    assert_eq!((&got["items"][0]["name"], &got["items"][1]["name"]), (&json!("work"), &json!("work · logs")));
+    assert_eq!((&got["items"][0]["wasSpace"], &got["items"][1]["generation"]), (&json!(BRANCH), &json!(2)));
+    assert_eq!(got["background"], json!([at("t4")]));
+    assert_eq!(pids(&mut c), before);
+    assert_eq!(std::fs::read(state.join("layout.json")).unwrap(), file, "left for the older core");
+    c.call(4, "terminal.send", json!({"terminal": "t1", "text": "still-here"}));
+    soon("it still answers", || {
+        let read = c.call(5, "terminal.read", json!({"terminal": "t1"}));
+        read["result"]["text"].as_str().unwrap().contains("still-here").then_some(())
+    });
+
+    // The file is damaged: those started for a pane get an item each, the
+    // others are in the background.
+    std::fs::write(state.join("items.json"), b"{\"version\": 9, \"items\": [{").unwrap();
+    s.restart();
+    let mut c = Conn::new(&s);
+    let got = c.call(6, "layout.get", list())["result"].clone();
+    let panes: Vec<&Value> = got["items"].as_array().unwrap().iter().map(|i| &i["root"]["id"]).collect();
+    assert_eq!(panes, [PANE, SPLIT, PANE3]);
+    assert_eq!(got["background"], json!([at("t4")]));
+    assert_eq!(pids(&mut c), before);
+    assert!(state.join("items.json.bad").exists());
 }

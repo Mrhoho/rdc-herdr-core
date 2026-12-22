@@ -1,17 +1,17 @@
-//! Who may type into each Space: this machine's own user unless a device
-//! took it over. Kept in memory only: a core starts with every Space its
+//! Who may type into each item of the list: this machine's own user unless a device
+//! took it over. Kept in memory only: a core starts with every item its
 //! user's, and a device takes one over again by hand. Times are
 //! milliseconds on a clock that counts sleep (`platform::clock_ms`).
 use std::collections::{BTreeMap, HashMap};
 
-/// How long (ms) a device that took a Space over may be away before the
-/// Space goes back to this machine's user.
+/// How long (ms) a device that took an item over may be away before the
+/// item goes back to this machine's user.
 pub const AWAY: u64 = 30 * 60 * 1000;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Owners {
-    /// Spaces a device owns; any other Space is this machine's user's.
-    spaces: HashMap<String, Owner>,
+    /// Items a device owns; any other item is this machine's user's.
+    items: HashMap<String, Owner>,
     /// Each connection that declared a device, and whether it is in front.
     seats: HashMap<u64, Seat>,
     next_seat: u64,
@@ -29,7 +29,7 @@ struct Owner {
     left_before: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Seat {
     device: String,
     foreground: bool,
@@ -39,25 +39,25 @@ struct Seat {
 }
 
 impl Owners {
-    /// The device that owns `space`; None: this machine's user.
-    pub fn owner(&self, space: &str) -> Option<&str> {
-        self.spaces.get(space).map(|o| o.device.as_str())
+    /// The device that owns `item`; None: this machine's user.
+    pub fn owner(&self, item: &str) -> Option<&str> {
+        self.items.get(item).map(|o| o.device.as_str())
     }
 
-    /// No device owns anything.
     /// Connections seated for a device.
     #[cfg(test)]
     pub fn seats(&self) -> usize {
         self.seats.len()
     }
 
+    /// No device owns anything.
     pub fn is_empty(&self) -> bool {
-        self.spaces.is_empty()
+        self.items.is_empty()
     }
 
-    /// Each owned Space and its device.
+    /// Each owned item and its device.
     pub fn list(&self) -> BTreeMap<String, String> {
-        self.spaces.iter().map(|(s, o)| (s.clone(), o.device.clone())).collect()
+        self.items.iter().map(|(s, o)| (s.clone(), o.device.clone())).collect()
     }
 
     /// A connection declared `device`; it starts in front.
@@ -99,20 +99,20 @@ impl Owners {
         let Some(s) = self.seats.get_mut(&seat).filter(|s| s.arriving) else { return };
         s.arriving = false;
         let device = s.device.clone();
-        for o in self.spaces.values_mut().filter(|o| o.device == device) {
+        for o in self.items.values_mut().filter(|o| o.device == device) {
             o.left_before = None;
         }
     }
 
-    /// `space` becomes `device`'s (None: this machine's user's). Whether its owner changed.
-    pub fn take(&mut self, space: &str, device: Option<&str>, now: u64) -> bool {
-        let before = self.owner(space).map(String::from);
+    /// `item` becomes `device`'s (None: this machine's user's). Whether its owner changed.
+    pub fn take(&mut self, item: &str, device: Option<&str>, now: u64) -> bool {
+        let before = self.owner(item).map(String::from);
         match device {
             None => {
-                self.spaces.remove(space);
+                self.items.remove(item);
             }
             Some(d) if before.as_deref() != Some(d) => {
-                self.spaces.insert(space.into(), Owner { device: d.into(), left_at: None, left_before: None });
+                self.items.insert(item.into(), Owner { device: d.into(), left_at: None, left_before: None });
             }
             Some(_) => {}
         }
@@ -120,33 +120,41 @@ impl Owners {
         before.as_deref() != device
     }
 
-    /// Every Space `device` owns goes back to this machine's user: it may no
+    /// `new` was split off `item`: its owner's too, away as long as with `item`.
+    pub fn inherit(&mut self, item: &str, new: &str) {
+        match self.items.get(item).cloned() {
+            Some(owner) => self.items.insert(new.into(), owner),
+            None => self.items.remove(new),
+        };
+    }
+
+    /// Every item `device` owns goes back to this machine's user: it may no
     /// longer connect. Whether any did.
     pub fn release(&mut self, device: &str) -> bool {
-        let before = self.spaces.len();
-        self.spaces.retain(|_, o| o.device != device);
-        self.spaces.len() != before
+        let before = self.items.len();
+        self.items.retain(|_, o| o.device != device);
+        self.items.len() != before
     }
 
-    /// Forgets Spaces that are gone. Whether any were owned.
+    /// Forgets items that are gone. Whether any were owned.
     pub fn keep(&mut self, exists: impl Fn(&str) -> bool) -> bool {
-        let before = self.spaces.len();
-        self.spaces.retain(|s, _| exists(s));
-        self.spaces.len() != before
+        let before = self.items.len();
+        self.items.retain(|s, _| exists(s));
+        self.items.len() != before
     }
 
-    /// Spaces whose device has been away for `AWAY` go back to this
+    /// Items whose device has been away for `AWAY` go back to this
     /// machine's user. Whether any did.
     pub fn expire(&mut self, now: u64) -> bool {
-        let before = self.spaces.len();
+        let before = self.items.len();
         let away = self.away.unwrap_or(AWAY);
-        self.spaces.retain(|_, o| o.left_at.is_none_or(|at| now < at + away));
-        self.spaces.len() != before
+        self.items.retain(|_, o| o.left_at.is_none_or(|at| now < at + away));
+        self.items.len() != before
     }
 
-    /// When the next Space goes back, if a device is away.
+    /// When the next item goes back, if a device is away.
     pub fn next_expiry(&self) -> Option<u64> {
-        self.spaces.values().filter_map(|o| o.left_at).min().map(|at| at + self.away.unwrap_or(AWAY))
+        self.items.values().filter_map(|o| o.left_at).min().map(|at| at + self.away.unwrap_or(AWAY))
     }
 
     /// Test builds: a shorter time away than `AWAY`.
@@ -159,8 +167,8 @@ impl Owners {
     /// front; coming back to the front ends that. Arriving connections end
     /// it only for as long as they are in front, unless their arrival counts.
     fn settle(&mut self, now: u64) {
-        let Owners { spaces, seats, .. } = self;
-        for o in spaces.values_mut() {
+        let Owners { items, seats, .. } = self;
+        for o in items.values_mut() {
             let front =
                 |arriving: bool| seats.values().any(|s| s.foreground && s.arriving == arriving && s.device == o.device);
             if front(false) {
@@ -179,7 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_space_goes_back_once_its_device_has_been_away_long_enough() {
+    fn an_item_goes_back_once_its_device_has_been_away_long_enough() {
         let t0 = 1_000;
         let min = |m: u64| t0 + 60_000 * m;
         let mut o = Owners::default();
@@ -261,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_takes_a_space_without_a_connection_is_away_at_once() {
+    fn a_device_that_takes_an_item_without_a_connection_is_away_at_once() {
         let t0 = 1_000;
         let mut o = Owners::default();
         o.take("s", Some("p"), t0);
@@ -271,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn released_devices_and_gone_spaces_own_nothing() {
+    fn released_devices_and_gone_items_own_nothing() {
         let t0 = 1_000;
         let mut o = Owners::default();
         o.take("a", Some("p"), t0);
@@ -282,5 +290,22 @@ mod tests {
         assert_eq!(o.list(), BTreeMap::from([("c".into(), "q".into())]));
         assert!(o.keep(|s| s != "c"));
         assert!(o.is_empty());
+    }
+
+    #[test]
+    fn what_is_split_off_an_item_has_its_owner_and_its_time_away() {
+        let t0 = 1_000;
+        let mut o = Owners::default();
+        let phone = o.seat("p", t0);
+        o.take("a", Some("p"), t0);
+        o.leave(phone, t0 + 5);
+        o.inherit("a", "b");
+        assert_eq!(o.owner("b"), Some("p"));
+        assert!(!o.expire(t0 + 4 + AWAY));
+        assert!(o.expire(t0 + 5 + AWAY));
+        assert!(o.is_empty());
+        // Off this machine's user's: its user's.
+        o.inherit("c", "d");
+        assert_eq!(o.owner("d"), None);
     }
 }

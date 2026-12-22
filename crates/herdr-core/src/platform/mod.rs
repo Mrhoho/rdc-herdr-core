@@ -553,7 +553,7 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
 }
 
 /// Milliseconds on a clock that keeps counting while the computer sleeps:
-/// a device away from a Space it took over is away while the Mac sleeps too.
+/// a device away from an item it took over is away while the Mac sleeps too.
 #[cfg(all(feature = "nearshell", unix))]
 pub fn clock_ms() -> u64 {
     #[cfg(target_os = "linux")]

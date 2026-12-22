@@ -1,20 +1,22 @@
+use super::convert::{Space, items};
 use super::edit::*;
 use super::model::*;
 use serde::Deserialize;
 use std::collections::HashSet;
 
 /// Outcomes of Nearshell's Swift layout engine on fixed cases
-/// (`LayoutCoreFixtureTests` in the app writes them).
+/// (`TerminalCoreItemEditTests` in the app writes them).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Case {
     name: String,
-    before: Vec<Space>,
-    unplaced: Vec<Unplaced>,
+    before: Vec<Item>,
+    background: Vec<Background>,
     op: Op,
     result: String,
-    after: Vec<Space>,
-    unplaced_after: Vec<Unplaced>,
+    /// Only when applied.
+    after: Option<Vec<Item>>,
+    background_after: Option<Vec<Background>>,
 }
 
 #[derive(Deserialize)]
@@ -26,14 +28,15 @@ enum Op {
 
 #[test]
 fn edits_match_the_swift_engine() {
-    let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/edits.json")).unwrap();
-    assert!(cases.len() >= 60);
+    let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/item-edits.json")).unwrap();
+    assert!(cases.len() >= 54);
     for case in cases {
-        let mut doc = Document { spaces: case.before.clone() };
+        let before = Document { items: case.before };
+        let mut doc = before.clone();
         doc.validate().unwrap_or_else(|e| panic!("{}: fixture document invalid: {e:?}", case.name));
-        let mut unplaced = case.unplaced.clone();
+        let mut background = case.background.clone();
         let result = match &case.op {
-            Op::Edit(edit) => match edit.apply(&mut doc, &mut unplaced) {
+            Op::Edit(edit) => match edit.apply(&mut doc, &mut background) {
                 Ok(Ok(())) => "applied",
                 Ok(Err(Conflict)) => "conflict",
                 Err(Error::Invalid) => "invalid",
@@ -42,48 +45,82 @@ fn edits_match_the_swift_engine() {
             Op::Close(ids) => {
                 let gone: HashSet<&Identity> = ids.iter().collect();
                 doc.close(&gone).unwrap();
-                unplaced.retain(|u| !gone.contains(&u.identity));
+                background.retain(|u| !gone.contains(&u.identity));
                 "applied"
             }
         };
         assert_eq!(result, case.result, "{}", case.name);
-        assert_eq!(doc.spaces, case.after, "{}", case.name);
-        assert_eq!(unplaced, case.unplaced_after, "{}", case.name);
-        if result != "applied" {
-            assert_eq!(doc.spaces, case.before, "{}: a refused edit changed the document", case.name);
-        }
-    }
-}
-
-#[test]
-fn documents_round_trip_in_the_app_shape() {
-    let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/edits.json")).unwrap();
-    for case in cases {
-        let doc = Document { spaces: case.after };
+        assert_eq!(doc.items, case.after.unwrap_or(before.items), "{}", case.name);
+        assert_eq!(background, case.background_after.unwrap_or(case.background), "{}", case.name);
         let back: Document = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert_eq!(back, doc, "{}", case.name);
     }
 }
 
+/// The same for an older core's layout (`TerminalCoreItemConversionTests`).
 #[test]
-fn the_layout_follows_the_app_document_and_its_unfinished_closes() {
-    use super::store::{FollowError, Layout};
-    let leaf = |n: u64| serde_json::json!({"coreID": "c", "address": format!("t{n}"), "createdMs": n});
-    let app = serde_json::json!({"schemaVersion": 1, "coreID": "c", "spaces": [], "tombstones": [
-        {"identity": leaf(1), "phase": "killing"}, {"identity": leaf(2), "phase": "removing"},
-        {"identity": leaf(3), "phase": "orphaned"}]});
-    let mut layout = Layout::default();
-    assert_eq!(layout.follow("c", &app, 4), Ok(true));
-    let closing: Vec<String> = layout.closing.iter().map(|i| i.address.clone()).collect();
-    assert_eq!((layout.version, closing), (1, vec!["t1".to_string(), "t2".to_string()]));
-    // The same version is read once; another core's document is refused.
-    assert_eq!(layout.follow("c", &app, 4), Ok(false));
-    assert_eq!(layout.follow("d", &app, 5), Err(FollowError::Incompatible));
-    // Deleted: nothing left to show.
-    assert_eq!(layout.follow("c", &serde_json::Value::Null, 6), Ok(true));
-    assert!(layout.closing.is_empty());
-    layout.owned = true;
-    assert_eq!(layout.follow("c", &app, 7), Ok(false));
+fn spaces_convert_as_the_app_shows_them() {
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        spaces: serde_json::Value,
+        result: String,
+        items: Option<serde_json::Value>,
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/item-conversion.json")).unwrap();
+    assert!(cases.len() >= 39);
+    for case in cases {
+        let converted = serde_json::from_value::<Vec<Space>>(case.spaces).map_err(|_| Error::Invalid).and_then(items);
+        match case.result.as_str() {
+            "converted" => {
+                // Weights are numbers here and may be whole ones there.
+                let want: Vec<Item> = serde_json::from_value(case.items.unwrap()).unwrap();
+                assert_eq!(converted.unwrap().items, want, "{}", case.name);
+            }
+            "capacity" => assert_eq!(converted, Err(Error::Capacity), "{}", case.name),
+            _ => assert_eq!(converted, Err(Error::Invalid), "{}", case.name),
+        }
+    }
+}
+
+#[test]
+fn a_retried_creation_finds_what_it_made() {
+    let terminal = |n: u64| Identity { core_id: "c".into(), address: format!("t{n}"), created_ms: n };
+    let uuid = |n: u64| format!("00000000-0000-4000-8000-{n:012}");
+    let new = Edit {
+        operation: Operation::NewItem { item: uuid(1), name: "w".into(), pane: uuid(2), identity: terminal(1) },
+        expected: vec![],
+        insert_after: None,
+        move_before: None,
+        automatic_name: None,
+        zoom_new_pane: None,
+    };
+    let split = Edit {
+        operation: Operation::Split {
+            item: uuid(1),
+            pane: uuid(2),
+            new_pane: uuid(3),
+            identity: terminal(2),
+            axis: Axis::Vertical,
+            branch: uuid(4),
+        },
+        expected: vec![Expected { id: uuid(1), generation: 1 }],
+        ..new.clone()
+    };
+    let detach = Edit {
+        operation: Operation::Detach { source: uuid(1), pane: uuid(3), item: uuid(5), name: String::new() },
+        expected: vec![Expected { id: uuid(1), generation: 2 }],
+        ..new.clone()
+    };
+    let mut doc = Document::default();
+    let mut pool: Vec<Background> =
+        [1, 2].map(|n| Background { identity: terminal(n), effect: None }).into_iter().collect();
+    for edit in [new, split, detach] {
+        assert!(!edit.done(&doc));
+        assert_eq!(edit.apply(&mut doc, &mut pool), Ok(Ok(())));
+        assert!(edit.done(&doc));
+    }
+    assert_eq!(doc.items.iter().map(|i| i.generation).collect::<Vec<_>>(), [3, 3]);
 }
 
 mod reconciling {
@@ -112,12 +149,15 @@ mod reconciling {
     }
     fn doc(root: Node) -> Document {
         Document {
-            spaces: vec![Space {
+            items: vec![Item {
                 id: uuid(200),
                 name: "work".into(),
-                tabs: vec![Tab { id: uuid(201), name: String::new(), generation: 1, root, zoom: None }],
-                automatic_name: None,
+                automatic_name: false,
                 color_index: Some(0),
+                generation: 1,
+                root,
+                zoom: None,
+                was_space: None,
             }],
         }
     }
@@ -144,12 +184,12 @@ mod reconciling {
             seen(id("hub", 3), true, None, None),
         ]);
         assert!(reconcile(&mut d, &[], &w, &mut ids()));
-        let tab = &d.spaces[0].tabs[0];
-        assert_eq!((tab.root.weights.clone(), tab.generation), (vec![1.0, 3.0], 2));
-        // The last one gone takes its tab and Space.
+        let item = &d.items[0];
+        assert_eq!((item.root.weights.clone(), item.generation), (vec![1.0, 3.0], 2));
+        // The last one gone takes its item.
         let w = world(vec![]);
         assert!(reconcile(&mut d, &[], &w, &mut ids()));
-        assert!(d.spaces.is_empty());
+        assert!(d.items.is_empty());
     }
 
     #[test]
@@ -157,23 +197,23 @@ mod reconciling {
         let mut d = doc(row(vec![leaf("hub", 1), leaf("m", 2), leaf("hub", 3)], vec![1.0, 2.0, 3.0]));
         let mut closing = vec![id("m", 4), id("hub", 5)];
         assert_eq!(only_here(&mut d, &mut closing, "hub"), 1);
-        let tab = &d.spaces[0].tabs[0];
-        assert_eq!((tab.root.weights.clone(), tab.generation), (vec![1.0, 3.0], 2));
+        let item = &d.items[0];
+        assert_eq!((item.root.weights.clone(), item.generation), (vec![1.0, 3.0], 2));
         assert_eq!(closing, vec![id("hub", 5)]);
-        // A Space left with nothing goes; nothing else to take: nothing changes.
+        // An item left with nothing goes; nothing else to take: nothing changes.
         let mut d = doc(leaf("m", 1));
         assert_eq!(only_here(&mut d, &mut closing, "hub"), 1);
-        assert!(d.spaces.is_empty());
+        assert!(d.items.is_empty());
         assert_eq!(only_here(&mut d, &mut closing, "hub"), 0);
         // Reconciliation keeps none either, live or not.
         let mut d = doc(row(vec![leaf("hub", 1), leaf("m", 2)], vec![1.0, 1.0]));
         let w = world(vec![seen(id("hub", 1), true, None, None), seen(id("m", 2), true, None, None)]);
         assert!(reconcile(&mut d, &[], &w, &mut ids()));
-        assert_eq!(d.spaces[0].tabs[0].root.terminal, Some(id("hub", 1)));
+        assert_eq!(d.items[0].root.terminal, Some(id("hub", 1)));
     }
 
     #[test]
-    fn helpers_join_the_tab_of_the_terminal_that_started_them() {
+    fn helpers_join_the_item_of_the_terminal_that_started_them() {
         let mut d = doc(leaf("hub", 1));
         let w = world(vec![
             Seen { app: true, ..seen(id("hub", 1), true, None, None) },
@@ -186,23 +226,23 @@ mod reconciling {
         // t6 was started for a pane of its own: that call places it.
         w.terminals.push(Seen { pane: true, ..seen(id("hub", 6), true, Some("t1"), None) });
         // Below a terminal placed by hand but not started by the app,
-        // helpers here stay unplaced (as the app's directory leaves them).
+        // helpers here stay in the background (as the app's directory leaves them).
         let mut by_hand = w.terminals.iter().map(|s| Seen { app: false, ..s.clone() }).collect::<Vec<_>>();
         by_hand.retain(|s| !s.pane);
         let mut untouched = d.clone();
         assert!(!reconcile(&mut untouched, &[], &world(by_hand), &mut ids()));
         // t5 is closing: never placed again.
         assert!(reconcile(&mut d, &[id("hub", 5)], &w, &mut ids()));
-        let root = &d.spaces[0].tabs[0].root;
+        let root = &d.items[0].root;
         let shown: Vec<&str> = root.children.iter().map(|c| c.terminal.as_ref().unwrap().address.as_str()).collect();
         assert_eq!((shown, root.weights.clone()), (vec!["t1", "t2", "t3"], vec![1.0, 1.0, 1.0]));
-        // A terminal of its own stays unplaced.
+        // A terminal of its own stays in the background.
         assert!(!d.identities().contains(&&id("hub", 4)));
-        assert_eq!(d.spaces[0].tabs[0].generation, 3);
+        assert_eq!(d.items[0].generation, 3);
     }
 
     #[test]
-    fn a_full_tab_takes_no_helper() {
+    fn a_full_item_takes_no_helper() {
         let mut d = doc(row((1..=16).map(|n| leaf("hub", n)).collect(), vec![1.0; 16]));
         let mut terminals: Vec<Seen> =
             (1..=16).map(|n| Seen { app: true, ..seen(id("hub", n), true, None, None) }).collect();
@@ -211,18 +251,44 @@ mod reconciling {
     }
 
     #[test]
+    fn a_list_with_no_room_for_a_helper_still_loses_ended_terminals() {
+        // 254 nodes of single panes and one of two panes side by side: a
+        // helper of the first would wrap it in a branch (two nodes more).
+        let mut d = Document::default();
+        for n in 1..=253 {
+            let mut item = doc(leaf("hub", n)).items.remove(0);
+            item.id = uuid(1000 + n);
+            d.items.push(item);
+        }
+        let mut pair = doc(row(vec![leaf("hub", 254), leaf("hub", 255)], vec![1.0, 1.0])).items.remove(0);
+        (pair.id, pair.root.id) = (uuid(2000), uuid(2001));
+        d.items.push(pair);
+        d.validate().unwrap();
+        let mut terminals: Vec<Seen> =
+            (1..=255).map(|n| Seen { app: true, ..seen(id("hub", n), true, None, None) }).collect();
+        terminals.push(seen(id("hub", 256), true, Some("t1"), None));
+        assert!(!reconcile(&mut d, &[], &world(terminals.clone()), &mut ids()));
+        terminals[1].live = false;
+        assert!(reconcile(&mut d, &[], &world(terminals.clone()), &mut ids()));
+        assert_eq!((d.items.len(), d.validate()), (253, Ok(())));
+        terminals[2].live = false;
+        assert!(take_out_ended(&mut d, &world(terminals)));
+        assert_eq!(d.items.len(), 252);
+    }
+
+    #[test]
     fn automatic_names_follow_the_first_terminals_folder() {
         let mut d = doc(leaf("hub", 1));
-        d.spaces[0].automatic_name = Some(true);
+        d.items[0].automatic_name = true;
         let at = |cwd: &str| world(vec![seen(id("hub", 1), true, None, Some(cwd))]);
         assert!(reconcile(&mut d, &[], &at("/home/me/src/proj"), &mut ids()));
-        assert_eq!(d.spaces[0].name, "proj");
+        assert_eq!(d.items[0].name, "proj");
         assert!(reconcile(&mut d, &[], &at("/home/me/"), &mut ids()));
-        assert_eq!((d.spaces[0].name.as_str(), d.spaces[0].color_index), ("~", None));
+        assert_eq!((d.items[0].name.as_str(), d.items[0].color_index), ("~", None));
         // A name the user gave stays.
-        d.spaces[0].automatic_name = Some(false);
-        d.spaces[0].name = "mine".into();
-        d.spaces[0].color_index = Some(1);
+        d.items[0].automatic_name = false;
+        d.items[0].name = "mine".into();
+        d.items[0].color_index = Some(1);
         assert!(!reconcile(&mut d, &[], &at("/tmp"), &mut ids()));
         assert_eq!(folder_name("/", "/home/me"), "/");
         // Unix folder names keep their case.

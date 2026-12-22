@@ -265,29 +265,42 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 ## 布局、连接身份与归属
 
-状态：已实现（分支 `nearshell/layout`），由 `tests/layout.rs`（macOS managed-test 与 Linux 远端测试构建）与 `src/layout/` 单元测试验证；编辑结果与 App 的 Swift 引擎按同一份夹具（`src/layout/testdata/edits.json`）对齐。日期：2026-12-12。只在 `nearshell` 构建里存在，默认构建与提交的 schema 不变。
+状态：布局是一级列表（2026-12-22 起，取代 Space 与 tab），由 `tests/layout.rs`（macOS managed-test、Linux 远端与 Windows 测试构建）与 `src/layout/` 单元测试验证；编辑与转换的结果与 App 的 Swift 实现按同一份夹具（`src/layout/testdata/item-edits.json`、`item-conversion.json`）对齐。日期：2026-12-22。只在 `nearshell` 构建里存在，默认构建与提交的 schema 不变。
 
 ### 布局
 
-- 文档形状与 App 一致：Space（`id`、`name`、`tabs`、`automaticName`、`colorIndex`）→ tab（`id`、`name`、`generation`、`root`、`zoom`）→ 分割树（`id`、`terminal`、`axis`、`children`、`weights`、`adoption`、`displayName`）；终端身份 `{coreID, address, createdMs}`。id 是调用方给的 UUID，存为大写。上限：每 tab 16 个 pane、深度 8、256 个节点、文件 208 KiB；名字最多 64 个字形簇。
-- 存于 `<state>/layout.json`（原子写，`{version, spaces, closing, owned, followed}`）；读不出时改名为 `layout.json.bad` 并从空布局开始。
-- 布局只放本 core 的终端（2026-12-20 起；另一台机器的终端在那台机器自己的 core 与布局里，经 `-m` 或直连）。读 `layout.json` 与跟随 App 文档时，别的 core 的 pane 与待关闭项一律摘掉（兄弟保留原权重、单子分支折叠、tab 代数加一、空 tab 与 Space 去掉），在日志里记一行条数。这是读入时的数据完整性防线，不是迁移：产品从不写这样的布局。
-- 跟随 App：`owned` 为假时，App 的文档 `nearshell.layout`（schemaVersion 1、coreID 为本 core）每变一次就重新读入（spaces 与处于 killing/removing 的关闭项，后者转为待关闭）；这期间对账由 App 做，core 不改它，`layout.apply`、`layout.create`、`layout.close` 返回 `following`（避免与仍在写文档的 App 分叉）。App 调用 `layout.own` 接管后 `owned` 为真，不再跟随。从没有 App 写过文档时（Linux、无界面），这三个调用直接让 core 接管。
-- 对账（`owned` 时，每次终端变化后与每 30 秒）：终端结束或删除时 pane 摘除，兄弟保留原权重，单子分支折叠，tab 代数加一。未放置的终端若有祖先在某个 tab 里，就并入那个 tab（水平行追加一个平均权重的 pane，否则把根包一层），受 16 pane 与深度限制；只并入 App 起的（`nearshell.owner=nearshell`）或为 pane 起的终端的后代。自动命名的 Space 跟随第一个终端的当前目录（家目录显示 `~`）。
+- 文档形状：列表项（`id`、`name`、`automaticName`、`colorIndex`、`generation`、`root`、`zoom`、`wasSpace`）按顺序排成一级列表，界面上称“终端”；每项一棵分割树（`id`、`terminal`、`axis`、`children`、`weights`、`adoption`、`displayName`），叶子是 pane；终端身份 `{coreID, address, createdMs}`。`automaticName` 仅为真时写出；`wasSpace` 只由转换写入。id 是调用方给的 UUID，存为大写。上限：每项 16 个 pane、深度 8，共 256 项、256 个节点，编辑后的 JSON 208 KiB；名字最多 64 个字形簇。
+- 每个活终端要么在某一项里，要么在 `layout.get` 的 `background` 里（正在关闭的除外）。
+- 存于 `<state>/items.json`（原子写，`{version, items, closing, converted}`）。写不进时编辑失败并保持原样。
+- 布局只放本 core 的终端（另一台机器的终端在那台机器自己的 core 与布局里，经 `-m` 或直连）。读入时别的 core 的 pane 与待关闭项一律摘掉（兄弟保留原权重、单子分支折叠、代数加一、空的项去掉），在日志里记条数。
+- 对账（每次终端变化后与每 30 秒）：终端结束或删除时 pane 摘除，兄弟保留原权重，单子分支折叠，代数加一；最后一个 pane 离开时该项消失。后台终端若有祖先在某一项里，就并入那一项（水平行追加一个平均权重的 pane，否则把根包一层），受 pane、深度与节点上限限制，放不下就留在后台；只并入 App 起的（`nearshell.owner=nearshell`）或为 pane 起的终端的后代。放不下新的 pane 或名字时，已结束的照样摘除。自动命名的项跟随第一个终端的当前目录（家目录显示 `~`），不改代数。
 - 关闭：`layout.close` 先从布局里拿掉，再把终端记为待关闭，由后台逐个结束并删除（`createdMs` 不符即已不是那个终端）。
+
+启动时读入（`src/layout/load.rs`；任何一种情形都不结束程序、不妨碍 core 启动，日志用固定码）：
+
+| 情形 | 处理 |
+|---|---|
+| `items.json` 可读 | 直接用 |
+| 没有 `items.json` | 读旧 core 的 `layout.json`（Space → tab）转换：每个 tab 成为一项，id、树、zoom、代数不变，按原顺序；仍在跟随 App 文档 `nearshell.layout` 的先按它最后读一次。名字、颜色规则见 `src/layout/convert.rs`。`layout.json` 从不改动，换回旧 core 时它按原样打开。写不进 `items.json` 时先在内存里用，下次启动重做，结果相同（`layout_converted`、`layout_save_failed`） |
+| `items.json` 读不出或不合规则 | 另存为 `items.json.bad`，不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；分割、名字与顺序丢失（`layout_rebuilt`） |
+| 没有 `items.json`，`layout.json` 读不出或不合规则 | 同样由标签重建；`layout.json` 留在原处 |
+| `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭（`layout_merged`） |
 
 | 方法 | 作用 | 错误 |
 |---|---|---|
-| `layout.get` | `{version, spaces, unplaced, owners}`：未放置的是本机没有 pane 显示、也不在关闭中的活终端 | — |
-| `layout.own` | App 接管布局：按 App 文档的当前版本最后跟随一次再接管；已接管时直接返回 | `incompatible`（文档不是本 core 能读的，不接管） |
-| `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的 tab 及其 `generation`；新建类编辑若新 pane 已显示该终端就当作已完成 | `conflict`、`invalid_params`、`capacity`、`following` |
-| `layout.create {edit, run}` | 在本机起一个终端并显示在新 Space、tab 或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留作未放置，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `invalid_params`（`run.on` 指向别的机器：用 `nhc -m <机器> space new`）、`spawn_failed`、`following` |
-| `layout.close {panes, tabs, spaces, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束未放置的终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的 tab 与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`following` |
-| `layout.takeover {space}` | 调用方接管 Space（见归属） | `not_found`、`invalid_params` |
+| `layout.get {items: true}` | `{version, items, background, owners}`：`background` 是本机没有 pane 显示、也不在关闭中的活终端 | `client_outdated` |
+| `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的项及其 `generation`（排序改用 `order` 比较）；新建、分割与拆出若结果已在就当作已完成 | `conflict`、`invalid_params`、`capacity`、`not_owner`、`client_outdated` |
+| `layout.create {edit, run}` | 在本机起一个终端并显示在新的一项或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留在后台，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `invalid_params`（`run.on` 指向别的机器）、`spawn_failed` |
+| `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`client_outdated` |
+| `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`client_outdated` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
-| `layout.release {device}` | 设备不再允许连接：它接管的 Space 归还本机；只接受未声明的连接 | `denied` |
+| `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied` |
 
-`events.subscribe {layout: true}` 的订阅者另收 `{"type":"layout","data":{"version":n}}`；这类事件不带 `seq`、不占共享序号，没要的订阅者收不到。未放置的终端变化时也发（版本号不变），订阅方重读 `layout.get` 即可。只要布局事件时，同时给 `docs` 一个不存在的名字，就不会收到终端事件。
+编辑操作：`newItem`（可带 `insertAfter`、`automaticName`）、`split`（`zoomNewPane`）、`weights`、`swap`、`move`（`moveBefore`；源项空了就消失）、`detach`（把多个 pane 之一拆成自己的一项，紧跟在原项后面）、`zoom`、`renamePane`、`clearPaneName`、`renameItem`（空名字恢复自动名）、`reorderItem`。
+
+版本不同步：`hello` 的 `flat-layout` 表示布局是列表，没有它的 core 仍是 Space 与 tab；同一个 `layout.get {items: true}` 发给旧 core 得到的是 `spaces`。反过来，这一代 core 的 `hello` 不再有 `machine-events`，要求它的旧 App 在握手时就判定版本不合；没有握手检查的旧 `nhc` 发来不带 `items` 的 `layout.get`、`layout.own` 或带 Space、tab 字段的请求时一律返回 `client_outdated`，什么也不改。`nhc` 的 `space`、`tab`、`pane` 命令暂时把每一项当作只有一个 tab 的 Space（`src/cli/flat.rs`，JSON 输出同此；`tab new` 建在那一项之后），遇到旧 core 返回 `core_outdated`，什么也不启动。
+
+`events.subscribe {layout: true}` 的订阅者另收 `{"type":"layout","data":{"version":n}}`；这类事件不带 `seq`、不占共享序号，没要的订阅者收不到。后台终端变化时也发（版本号不变），订阅方重读 `layout.get` 即可。只要布局事件时，同时给 `docs` 一个不存在的名字，就不会收到终端事件。
 
 ### 连接身份
 
@@ -297,10 +310,10 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 ### 归属
 
-- 每个 Space 默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建 Space 时归它；本机用户的连接接管则归还本机。归属只在内存里，core 重启后全部归本机。归属变化时布局版本加一并发 `layout` 事件。
-- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的 Space 归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
-- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算 Space 归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了 Space）立即生效，无需重新 attach。不在任何 Space 的终端谁都可以输入。
-- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的 Space 时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。
+- 每一项默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建一项时归它；本机用户的连接接管则归还本机。`detach` 拆出的项继承原项的归属与离开计时，不论谁拆；`move` 只在归属相同的两项之间，否则 `not_owner`，整组编辑不做。归属只在内存里，core 重启后（包括把旧布局转换成列表的那次启动）全部归本机。归属变化时布局版本加一并发 `layout` 事件。
+- 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的项归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
+- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算该项归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了项）立即生效，无需重新 attach。后台终端谁都可以输入。
+- 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的项时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。
 - 声明了设备的连接在 `hello` 里带的 core 身份不算另一台 core 接入（不建 peer 线路）。
 
 ### CLI

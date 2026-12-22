@@ -62,10 +62,10 @@ pub struct State {
     /// New panes whose terminal is starting, by pane id.
     #[cfg(feature = "nearshell")]
     pub layout_creating: HashSet<String>,
-    /// The unplaced terminals layout subscribers last heard of.
+    /// The background terminals layout subscribers last heard of.
     #[cfg(feature = "nearshell")]
-    pub layout_unplaced: Vec<crate::layout::model::Identity>,
-    /// Who may type into each Space.
+    pub layout_background: Vec<crate::layout::model::Identity>,
+    /// Who may type into each item.
     #[cfg(feature = "nearshell")]
     pub owners: crate::layout::owners::Owners,
     pub screens: HashMap<u32, Screen>,
@@ -202,7 +202,7 @@ impl Core {
             Default::default()
         });
         #[cfg(feature = "nearshell")]
-        let layout = crate::api::layout::load(&paths.state, &info.id, &docs);
+        let layout = crate::api::layout::load(&paths.state, &info.id, &docs, &reg);
         std::fs::create_dir_all(paths.state.join("screens"))?;
         // Nearshell: machines are its node service's; a machines.json left here stays unread.
         let machines =
@@ -245,7 +245,7 @@ impl Core {
             notify: crate::notify::Hub::load(&paths_state),
         });
         core.attach_all()?;
-        // Test builds: a shorter time away, so a test can see a Space go back.
+        // Test builds: a shorter time away, so a test can see an item go back.
         #[cfg(feature = "nearshell-test")]
         if let Some(ms) = crate::config::load(&core.paths.config).ok().and_then(|c| c.test_away_ms) {
             core.lock().owners.set_away_for_tests(ms);
