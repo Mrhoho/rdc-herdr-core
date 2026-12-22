@@ -578,14 +578,20 @@ impl Core {
 
     /// The process group in the foreground of terminal `id`, or -1.
     pub(crate) async fn foreground(&self, id: u32) -> i32 {
+        self.in_front(id).await.pgid
+    }
+
+    /// What its holder says is in front of terminal `id`.
+    pub(crate) async fn in_front(&self, id: u32) -> proto::Foreground {
+        let none = proto::Foreground::front(-1);
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.lock();
             st.foreground.entry(id).or_default().push(tx);
-            let Some(link) = st.link(id) else { return -1 };
+            let Some(link) = st.link(id) else { return none };
             link.send(&proto::frame(proto::FOREGROUND, id, &[]));
         }
-        tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(-1)
+        tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(none)
     }
 }
 

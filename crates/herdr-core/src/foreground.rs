@@ -377,7 +377,12 @@ impl Core {
                 self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| (t.id(), t.pid)).collect();
             let mut samples = Vec::with_capacity(live.len());
             for (id, _program) in live {
-                let pgid = self.foreground(id).await;
+                let front = self.in_front(id).await;
+                let pgid = front.pgid;
+                #[cfg(feature = "nearshell")]
+                if let Some(agents) = &mut agents {
+                    agents.members(id, front.members);
+                }
                 samples.push((id, pgid, (pgid > 0).then(|| about(pgid)).flatten()));
             }
             #[cfg(feature = "nearshell")]

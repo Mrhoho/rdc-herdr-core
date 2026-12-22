@@ -361,3 +361,39 @@ fn on_windows_a_node_launcher_with_a_native_child_is_named_by_its_script() {
     kill_tree(fg["pid"].as_i64().unwrap());
     wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
 }
+
+/// Windows: a terminal long idle is walked rarely, but a process joining its
+/// job is seen at once: an agent a program starts late, staying in front
+/// itself, is named as soon as in a new terminal.
+#[test]
+#[cfg(windows)]
+fn on_windows_an_agent_started_late_by_the_program_in_front_is_named_at_once() {
+    let core = Core::new();
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let claude = core.root().join("claude.exe");
+    std::fs::copy(Path::new(&system).join(r"System32\PING.EXE"), &claude).unwrap();
+    let go = core.root().join("go");
+    let script = core.root().join("host.js");
+    std::fs::write(
+        &script,
+        format!(
+            "const wait = setInterval(() => {{ if (!require('fs').existsSync({})) return; clearInterval(wait);\n\
+             require('child_process').spawn({}, ['-n', '300', '127.0.0.1'], {{ stdio: 'inherit' }}); }}, 20);\n",
+            serde_json::to_string(go.to_str().unwrap()).unwrap(),
+            serde_json::to_string(claude.to_str().unwrap()).unwrap()
+        ),
+    )
+    .unwrap();
+    let t = core.run(&[tool("node").to_str().unwrap(), script.to_str().unwrap()]);
+    wait_until("node in front", || !core.foreground(&t).is_null());
+    // 200 rounds: past the longest a quiet terminal's walk waits.
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(core.foreground(&t)["agent"].is_null());
+    let front = core.foreground(&t)["pid"].clone();
+    std::fs::write(&go, "").unwrap();
+    wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
+    let fg = core.foreground(&t);
+    assert!(fg["pid"] == front && instance_pid(&fg) != front.as_i64().unwrap(), "{fg}");
+    os::kill(instance_pid(&fg));
+    wait_until("the agent gone", || core.foreground(&t)["agent"].is_null());
+}

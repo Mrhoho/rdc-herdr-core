@@ -2,6 +2,8 @@
 //! the newest live program a known shell root started itself. A directly
 //! launched program keeps its place when it starts tools or helper processes.
 
+use crate::holder_proto::Foreground;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
@@ -19,19 +21,31 @@ struct Proc {
 }
 
 /// The pid in front of terminal `root`, whose job holds everything it
-/// started; and whether nothing but `root` and console hosts runs there: no
+/// started; whether nothing but `root` and console hosts runs there: no
 /// program it started, nor any they started, is left (not when in doubt: a
-/// process that could not be read, or more than the list holds). One read of
-/// the job answers both.
-pub(super) fn in_front(job: HANDLE, root: u32) -> (u32, bool) {
+/// process that could not be read, or more than the list holds); and what
+/// stands for the job's processes. One read of the job answers all three.
+pub(super) fn in_front(job: HANDLE, root: u32) -> Foreground {
     // The live processes, a few per terminal: read one by one (a whole-system
     // snapshot would cost more, twice a second per terminal). More than fit:
     // the first ones are enough to find the one in front.
     let (ids, complete) = unsafe { job_ids(job) };
     let read: Vec<(u32, Option<Proc>)> = ids.into_iter().map(|pid| (pid, unsafe { about(pid) })).collect();
     let alone = complete && only_root(root, read.iter().map(|(pid, p)| (*pid, p.as_ref().map(|p| p.name.as_str()))));
+    let known = complete && read.iter().all(|(_, p)| p.is_some());
     let procs: Vec<Proc> = read.into_iter().filter_map(|(_, p)| p).collect();
-    (newest_child(root, &procs).unwrap_or(root), alone)
+    let pgid = newest_child(root, &procs).unwrap_or(root) as i32;
+    Foreground { pgid, alone, members: known.then(|| members(&procs)) }
+}
+
+/// Stands for a set of processes, in any order: another once one joins or
+/// leaves, also when a new one got the pid of one that ended.
+fn members(procs: &[Proc]) -> u64 {
+    let mut all: Vec<(u32, u64)> = procs.iter().map(|p| (p.pid, p.started)).collect();
+    all.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    all.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Processes (pid, name; None when it could not be read): `root` is among
@@ -173,6 +187,46 @@ mod tests {
             p(14, 12, 5, "node.exe"), // the agent's own helper
         ];
         assert_eq!(newest_child(10, &procs), Some(12));
+    }
+
+    #[test]
+    fn members_change_when_a_process_joins_leaves_or_reuses_a_pid() {
+        let p = |pid, started| Proc { pid, parent: 1, started, name: "cmd.exe".into() };
+        let before = members(&[p(10, 1), p(11, 2)]);
+        assert_eq!(members(&[p(11, 2), p(10, 1)]), before, "in any order");
+        assert_ne!(members(&[p(10, 1), p(11, 2), p(12, 3)]), before, "one joined");
+        assert_ne!(members(&[p(10, 1)]), before, "one left");
+        assert_ne!(members(&[p(10, 1), p(11, 3)]), before, "another by the same pid");
+    }
+
+    #[test]
+    fn a_real_jobs_members_stay_the_same_until_one_joins_or_leaves() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(std::ptr::null(), std::ptr::null()).cast()) };
+        let handle = job.as_raw_handle() as HANDLE;
+        let join = || {
+            let ping = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert_ne!(unsafe { AssignProcessToJobObject(handle, ping.as_raw_handle() as HANDLE) }, 0);
+            ping
+        };
+        let mut root = join();
+        let first = in_front(handle, root.id());
+        assert_eq!((first.pgid, first.alone), (root.id() as i32, true));
+        assert!(first.members.is_some());
+        assert_eq!(in_front(handle, root.id()), first);
+        let mut other = join();
+        let two = in_front(handle, root.id()).members;
+        assert!(two.is_some() && two != first.members);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(in_front(handle, root.id()), first);
+        root.kill().unwrap();
+        root.wait().unwrap();
     }
 
     #[test]

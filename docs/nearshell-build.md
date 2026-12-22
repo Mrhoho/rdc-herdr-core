@@ -586,7 +586,16 @@ not in the catalog, the package after its last `node_modules`
 node launcher that starts a native program (Codex) stays in front and is
 named by its script. A walk's child must have started after its parent (a
 reused pid is another process's), and reads at most 64 processes.
-`instance`'s start is the creation time (100 ns since 1601). These rules
+`instance`'s start is the creation time (100 ns since 1601). Reading what
+runs takes a snapshot of every process on the machine, so a sample takes one
+at most, shared by its terminals, and idle terminals ask for one rarely: with
+each sample the holder sends a number standing for the processes in the
+terminal's job (`members`), and a walk that found no agent is done again
+within four samples once it changed. While it stays the same only a program
+that left the job can be new, and the walk is done again after as long as the
+job has been unchanged, at most 32 samples (16 s), on the same samples in
+every terminal. A holder of an older core does not send it: its terminals are
+walked every fourth sample, all on the same one. These rules
 follow programs written to behave like npm's shims and launchers on
 Windows CI (`tests/agents.rs`); they are not checked against real Claude
 Code or Codex.

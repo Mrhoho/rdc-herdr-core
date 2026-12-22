@@ -189,6 +189,9 @@ pub trait Procs {
 pub trait Watch: Procs {
     /// Once a round, before any terminal: take what changed since the last.
     fn round(&mut self) {}
+    /// What stands for the processes terminal `id`'s holder sees in it now
+    /// (`holder_proto::Foreground::members`), before each round. Windows' only.
+    fn members(&mut self, _id: u32, _members: Option<u64>) {}
     /// Whether terminal `id`'s last walk still holds, `since` rounds after it.
     fn holds(&mut self, id: u32, found: Option<&Found>, since: u64) -> bool;
     /// Terminal `id` was walked again.
@@ -259,6 +262,12 @@ impl<W: Watch> Detector<W> {
         }
         self.new.retain(|id, _| live.contains(id));
         self.watch.round();
+    }
+
+    /// What terminal `id`'s holder said of its processes, before the round
+    /// that asks about it.
+    pub fn members(&mut self, id: u32, members: Option<u64>) {
+        self.watch.members(id, members);
     }
 
     /// The agent in terminal `id`, whose foreground group is `group` (≤ 0:
