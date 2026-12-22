@@ -32,7 +32,7 @@ pub(super) struct Seen(HashMap<u32, (OwnedHandle, Proc)>);
 /// started; whether nothing but `root` and console hosts runs there: no
 /// program it started, nor any they started, is left (not when in doubt: a
 /// process that could not be read, or more than the list holds); and what
-/// stands for the job's processes. One read of the job answers all three;
+/// stands for the job's processes (`answer`). One read of the job answers all three;
 /// only a process new in it is opened (this runs twice a second per terminal).
 pub(super) fn in_front(job: HANDLE, root: u32, seen: &mut Seen) -> Foreground {
     // More than fit: the first ones are enough to find the one in front.
@@ -45,10 +45,16 @@ pub(super) fn in_front(job: HANDLE, root: u32, seen: &mut Seen) -> Foreground {
             new.insert(read);
         }
     }
-    let read = |pid: &u32| seen.0.get(pid).map(|(_, p)| p);
-    let alone = complete && only_root(root, ids.iter().map(|pid| (*pid, read(pid).map(|p| p.name.as_str()))));
-    let procs: Vec<&Proc> = ids.iter().filter_map(read).collect();
-    let known = complete && procs.len() == ids.len();
+    answer(root, &ids, complete, |pid| seen.0.get(&pid).map(|(_, p)| p))
+}
+
+/// `in_front` from the job's process ids, whether they are all of them, and
+/// what could be read of each. Its members are known only when all were read
+/// and `root` is among them: a job without it does not hold the terminal.
+fn answer<'a>(root: u32, ids: &[u32], complete: bool, read: impl Fn(u32) -> Option<&'a Proc>) -> Foreground {
+    let alone = complete && only_root(root, ids.iter().map(|&pid| (pid, read(pid).map(|p| p.name.as_str()))));
+    let procs: Vec<&Proc> = ids.iter().filter_map(|&pid| read(pid)).collect();
+    let known = complete && procs.len() == ids.len() && ids.contains(&root);
     let pgid = newest_child(root, &procs).unwrap_or(root) as i32;
     Foreground { pgid, alone, members: known.then(|| members(&procs)) }
 }
@@ -216,6 +222,20 @@ mod tests {
     }
 
     #[test]
+    fn members_are_known_only_when_all_of_the_terminals_job_was_read() {
+        let p = |pid, name: &str| Proc { pid, parent: 1, started: pid as u64, name: name.into() };
+        let procs = [p(10, "pwsh.exe"), p(11, "node.exe")];
+        let answer = |root, ids: &[u32], complete| {
+            super::answer(root, ids, complete, |pid| procs.iter().find(|p| p.pid == pid)).members
+        };
+        assert!(answer(10, &[10, 11], true).is_some());
+        assert_eq!(answer(10, &[10, 11, 12], true), None, "one could not be read");
+        assert_eq!(answer(10, &[10, 11], false), None, "more than the list holds");
+        assert_eq!(answer(12, &[10, 11], true), None, "the terminal's program is not in it");
+        assert_eq!(answer(10, &[], true), None);
+    }
+
+    #[test]
     fn a_real_jobs_members_stay_the_same_until_one_joins_or_leaves() {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
@@ -246,9 +266,28 @@ mod tests {
         assert!(two.members.is_some() && two.members != first.members && open == 2);
         other.kill().unwrap();
         other.wait().unwrap();
-        assert_eq!(in_front(root.id()), (first, 1), "a process that left is closed");
+        // An ended process may stay in the job's list a moment longer.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while in_front(root.id()) != (first, 1) {
+            assert!(std::time::Instant::now() < end, "a process that left is closed: {:?}", in_front(root.id()));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         root.kill().unwrap();
         root.wait().unwrap();
+    }
+
+    #[test]
+    fn a_program_that_cannot_join_its_job_ends_without_having_run() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("ping").creation_flags(CREATE_SUSPENDED).spawn().unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        // A process is no job.
+        let refused = unsafe { crate::platform::windows::start_in(&process, &process, null_mut()) };
+        let ended = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 5000) } == 0;
+        let _ = child.kill();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert!(refused.is_err() && ended, "{refused:?}");
     }
 
     #[test]

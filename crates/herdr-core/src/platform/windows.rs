@@ -886,6 +886,21 @@ fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     block
 }
 
+/// Lets `process`, created suspended, run on its first thread in `job`. Where
+/// it cannot join, it ends without having run: outside, nothing would end what
+/// it starts, nor tell what is in front.
+pub(super) unsafe fn start_in(job: &OwnedHandle, process: &OwnedHandle, thread: HANDLE) -> io::Result<()> {
+    let process = process.as_raw_handle() as HANDLE;
+    unsafe {
+        if let Err(e) = check(AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process)) {
+            TerminateProcess(process, 1);
+            return Err(e);
+        }
+        ResumeThread(thread);
+    }
+    Ok(())
+}
+
 pub fn spawn_pty(
     argv: &[String],
     env: &BTreeMap<String, String>,
@@ -980,8 +995,7 @@ pub fn spawn_pty(
         check(started)?;
         let handle = OwnedHandle::from_raw_handle(pi.hProcess as RawHandle);
         let thread = OwnedHandle::from_raw_handle(pi.hThread as RawHandle);
-        AssignProcessToJobObject(job.as_raw_handle() as HANDLE, handle.as_raw_handle() as HANDLE);
-        ResumeThread(thread.as_raw_handle() as HANDLE);
+        start_in(&job, &handle, thread.as_raw_handle() as HANDLE)?;
         // The console holds its own ends now.
         drop((in_r, out_w));
         let process = Process { pid: pi.dwProcessId, handle, console: console.clone() };
