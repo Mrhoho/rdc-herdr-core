@@ -306,7 +306,9 @@ fn a_program_a_person_starts_gets_their_desktop_session() {
         let _ = p.child.kill();
         let _ = p.child.wait();
         assert!(!text.contains("API_TOKEN"), "{text}");
-        text.lines().filter(|l| l.starts_with("DISPLAY=") || l.starts_with("DBUS_")).count()
+        // By value: the core has its own bus where systemd's user manager runs.
+        let theirs = ["DISPLAY=elsewhere:7", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/x/bus"];
+        text.lines().filter(|l| theirs.contains(l)).count()
     };
     assert_eq!(env_of(&["open"], false), 2);
     assert_eq!(env_of(&["run", "--bg"], false), 2);
