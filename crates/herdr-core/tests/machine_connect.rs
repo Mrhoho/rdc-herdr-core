@@ -141,25 +141,26 @@ fn commands_run_on_the_machine_with_its_addresses() {
     let landed = put["path"].as_str().unwrap();
     assert_eq!(std::fs::read_to_string(landed).unwrap(), "put across");
 
-    // Spaces there: a new one is this device's; prefixes for people, raw JSON.
-    let space = w.mac.json(&["space", "new", "--on", "box", "--name", "far-work", "sleep", "300"]);
-    assert_eq!(space["machine"], "box");
-    assert_eq!(space["owners"].as_object().unwrap().values().next().unwrap(), DEVICE);
-    let ls = w.human(&["-m", "box", "space", "ls"]);
-    assert!(ls.contains("far-work") && ls.contains("box/t1g"), "{ls}");
+    // The list there: a new terminal is this device's; prefixes for people, raw JSON.
+    let made = w.mac.json(&["open", "--bg", "--on", "box", "--name", "far-work", "sleep", "300"]);
+    assert_eq!((&made["machine"], &made["address"]), (&json!("box"), &json!("t1g")));
+    let named = w.mac.json(&["rename", "box/t1g", "far-logs"]);
+    assert_eq!(named["owners"].as_object().unwrap().values().next().unwrap(), DEVICE);
+    let ls = w.human(&["-m", "box", "ls"]);
+    assert!(ls.lines().any(|l| l.contains("box/t1g") && l.contains("far-logs")), "{ls}");
     assert!(w.mac.run(&["-m", "box", "pane", "rename", "box/t1g", "logs"]).status.success());
 
     // One connect command per command, however many calls it makes.
     let before = w.spawned().len();
-    w.mac.json(&["-m", "box", "space", "ls"]);
+    w.mac.json(&["-m", "box", "ls"]);
     assert_eq!(w.spawned().len(), before + 1);
 }
 
 #[test]
-fn a_space_that_is_not_this_devices_takes_typing_only_once_taken() {
+fn a_terminal_that_is_not_this_devices_takes_typing_only_once_taken() {
     let w = World::new();
-    // Box's own user makes the Space: theirs.
-    w.boxed.json(&["space", "new", "--name", "theirs", "cat"]);
+    // Box's own user makes it: theirs.
+    w.boxed.json(&["open", "--bg", "--name", "theirs", "cat"]);
     let t = "t1";
     let (e, _) = error(w.mac.cmd().args(["--json", "-m", "box", "send", t, "x"]).output().unwrap());
     assert_eq!(e["kind"], "not_owner");
@@ -167,9 +168,6 @@ fn a_space_that_is_not_this_devices_takes_typing_only_once_taken() {
     let taken = w.mac.json(&["takeover", "box/t1"]);
     assert_eq!(taken["owners"].as_object().unwrap().values().next().unwrap(), DEVICE);
     w.mac.json(&["-m", "box", "send", t, "now mine"]);
-    // Here there is nothing to take.
-    let (e, _) = error(w.mac.cmd().args(["--json", "space", "take", "theirs"]).output().unwrap());
-    assert_eq!(e["kind"], "only_devices");
 }
 
 #[test]
@@ -249,7 +247,7 @@ fn without_a_connect_command_machines_are_as_before() {
 fn a_command_says_first_that_it_is_in_the_background_and_attach_does_not() {
     let w = World::new();
     w.boxed.json(&["run", "--bg", "sleep", "300"]);
-    w.mac.json(&["-m", "tee", "ls"]);
+    w.mac.json(&["-m", "tee", "get", "t1"]);
     let sent = std::fs::read_to_string(w.dir.join("sent.log")).unwrap();
     let first: Value = serde_json::from_str(sent.lines().next().unwrap()).unwrap();
     assert_eq!(
@@ -258,7 +256,7 @@ fn a_command_says_first_that_it_is_in_the_background_and_attach_does_not() {
     );
     assert_eq!(sent.lines().count(), 2, "then the command's one call: {sent}");
     // An attach (a person at this terminal) asks in the background who has the
-    // Space; its own connection then starts with its hello.
+    // terminal; its own connection then starts with its hello.
     std::fs::remove_file(w.dir.join("sent.log")).unwrap();
     let mut pty = Pty::new(80, 24);
     let mut child = w
@@ -396,21 +394,22 @@ fn bare_m_starts_a_shell_there_or_attaches_to_the_one_picked() {
 }
 
 /// A command keeps the device in the background for every reply, not just
-/// the first: a Space the device owns there goes back once it has been away
+/// the first: a terminal the device owns there goes back once it has been away
 /// long enough, counted from when it left, however many commands it ran
 /// there since.
 #[test]
 fn commands_never_bring_the_device_back_to_the_front() {
     let w = World::with_box("test_away_ms = 3000\n");
-    w.mac.json(&["-m", "box", "space", "new", "--name", "s"]);
+    w.mac.json(&["-m", "box", "open", "--bg", "--name", "s"]);
     let left = Instant::now();
-    let owned = || !w.boxed.json(&["space", "ls"])["owners"].as_object().unwrap().is_empty();
+    let owned =
+        || !w.boxed.rpc("layout.get", json!({"items": true})).unwrap()["owners"].as_object().unwrap().is_empty();
     assert!(owned(), "the device that made it has it");
-    // Halfway: commands of several calls each (space ls: layout, status, machines).
+    // Halfway: commands of several calls each (ls: the terminals, the list).
     std::thread::sleep(Duration::from_millis(1500));
     for _ in 0..3 {
-        w.mac.json(&["-m", "box", "space", "ls"]);
         w.mac.json(&["-m", "box", "ls"]);
+        w.mac.json(&["-m", "box", "get", "t1"]);
     }
     assert!(owned(), "not away long enough yet");
     // Back to box's user at 3 s from leaving; had a command counted as coming

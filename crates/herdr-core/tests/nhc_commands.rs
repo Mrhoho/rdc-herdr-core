@@ -1,6 +1,6 @@
 //! What a person's `nhc` does at a terminal: `open` and bare `nhc`'s "new"
-//! show in a Space (`run` does not), `server stop` asks, and `attach` says
-//! when another device has the Space. Scripts and `--json` are as they were.
+//! show in the devices' list (`run` does not), `server stop` asks, and `attach` says
+//! when another device has the terminal. Scripts and `--json` are as they were.
 #![cfg(all(unix, feature = "nearshell"))]
 
 #[path = "common/guardian.rs"]
@@ -72,39 +72,39 @@ fn person(core: &Core, args: &[&str]) -> Person {
     Person::runs(cmd)
 }
 
-/// Each Space's name and the terminals in it, tab by tab.
-fn spaces(layout: &Value) -> Vec<(String, Vec<Vec<String>>)> {
+/// The devices' list: each entry's name and the terminals in it.
+fn items(layout: &Value) -> Vec<(String, Vec<String>)> {
     fn leaves(n: &Value, out: &mut Vec<String>) {
         match n["terminal"]["address"].as_str() {
             Some(t) => out.push(t.into()),
             None => n["children"].as_array().into_iter().flatten().for_each(|c| leaves(c, out)),
         }
     }
-    let tabs = |s: &Value| {
-        let tabs = s["tabs"].as_array().unwrap().iter();
-        tabs.map(|t| {
-            let mut out = Vec::new();
-            leaves(&t["root"], &mut out);
-            out
-        })
-        .collect()
+    let of = |i: &Value| {
+        let mut out = Vec::new();
+        leaves(&i["root"], &mut out);
+        (i["name"].as_str().unwrap().to_string(), out)
     };
-    layout["spaces"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap().into(), tabs(s))).collect()
+    layout["items"].as_array().unwrap().iter().map(of).collect()
+}
+
+fn entry(name: &str, terminals: &[&str]) -> (String, Vec<String>) {
+    (name.into(), terminals.iter().map(|t| t.to_string()).collect())
 }
 
 fn layout(core: &Core) -> Value {
-    core.json(&["space", "ls"])
+    core.rpc("layout.get", json!({"items": true})).unwrap()
 }
 
-fn unplaced(core: &Core) -> usize {
-    layout(core)["unplaced"].as_array().unwrap().len()
+fn background(core: &Core) -> usize {
+    layout(core)["background"].as_array().unwrap().len()
 }
 
 fn terminals(core: &Core) -> usize {
     core.json(&["ls", "--all"])["terminals"].as_array().unwrap().len()
 }
 
-/// A folder of the core's to run in: its name is the Space's.
+/// A folder of the core's to run in: its name is the entry's.
 fn folder(core: &Core) -> std::path::PathBuf {
     let dir = core.root.join("project");
     std::fs::create_dir_all(&dir).unwrap();
@@ -112,25 +112,23 @@ fn folder(core: &Core) -> std::path::PathBuf {
 }
 
 #[test]
-fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
+fn open_shows_a_program_in_the_list_and_attaches_to_it() {
     let s = Core::new("");
     let mut p = person(&s, &["open", "--name", "web", "sh"]);
     p.types("echo open-$((40+2))\r").sees("open-42");
-    assert_eq!(spaces(&layout(&s)), [("web".to_string(), vec![vec!["t1".to_string()]])]);
+    assert_eq!(items(&layout(&s)), [entry("web", &["t1"])]);
     assert!(s.json(&["get", "t1"])["parent"].is_null());
 
-    // What is run inside it is its child and joins its tab, not a new Space.
+    // What is run inside it is its child and joins it as a pane, not a new entry.
     p.types(&format!("{NHC} run --bg sleep 300\r")).sees("t2 started");
-    eventually("the child in its tab", || {
-        (spaces(&layout(&s)) == [("web".to_string(), vec![vec!["t1".to_string(), "t2".to_string()]])]).then_some(())
-    });
+    eventually("the child beside it", || (items(&layout(&s)) == [entry("web", &["t1", "t2"])]).then_some(()));
     assert_eq!(s.json(&["get", "t2"])["parent"], "t1");
     p.types("\x1c").sees("[detached from t1]");
     assert_eq!(p.ends().0, 0);
     assert_eq!(s.json(&["get", "t1"])["state"], "live");
 
     // A program that cannot start leaves nothing behind.
-    let before = (terminals(&s), spaces(&layout(&s)));
+    let before = (terminals(&s), items(&layout(&s)));
     let (code, text) = person(&s, &["open", "/no/such/program"]).ends();
     assert!(code != 0 && text.contains("error:"), "{code}: {text}");
     // With no terminal to attach, nothing is started at all.
@@ -139,7 +137,7 @@ fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
         assert_eq!((e["kind"].as_str(), code), (Some("usage"), 2), "{e}");
         assert!(e["hint"].as_str().unwrap().contains("nhc open --bg"), "{e}");
     }
-    assert_eq!((terminals(&s), spaces(&layout(&s))), before);
+    assert_eq!((terminals(&s), items(&layout(&s))), before);
 
     // --bg needs none: a script gets its record, a person its address.
     let bg = s.json(&["open", "--bg", "--name", "logs", "sleep", "300"]);
@@ -152,54 +150,52 @@ fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
     let fields = |r: &Value| r.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(fields(&bg), fields(&run), "the record run --bg gives");
     let address = bg["address"].as_str().unwrap().to_string();
-    assert_eq!(spaces(&layout(&s))[1], ("logs".to_string(), vec![vec![address]]));
+    assert_eq!(items(&layout(&s))[1], entry("logs", &[&address]));
     let (code, text) = person(&s, &["open", "--bg", "sleep", "300"]).ends();
     assert!(code == 0 && text.trim_end().ends_with(" started"), "{code}: {text}");
-    assert_eq!(spaces(&layout(&s)).len(), 3);
+    assert_eq!(items(&layout(&s)).len(), 3);
 }
 
 #[test]
-fn new_in_the_picker_shows_the_shell_in_a_new_space() {
+fn new_in_the_picker_shows_the_shell_in_the_list() {
     let s = Core::new("");
     let mut cmd = s.cmd();
     cmd.env("SHELL", "/bin/sh").env("PWD", folder(&s)).current_dir(folder(&s));
     let mut p = Person::runs(cmd);
     p.sees("new").types("\r");
-    // The Space first: keys typed while the picker closes would be lost.
-    eventually("the Space", || {
-        (spaces(&layout(&s)) == [("project".to_string(), vec![vec!["t1".to_string()]])]).then_some(())
-    });
+    // The entry first: keys typed while the picker closes would be lost.
+    eventually("the entry", || (items(&layout(&s)) == [entry("project", &["t1"])]).then_some(()));
     std::thread::sleep(Duration::from_millis(300));
     p.types("echo new-$((40+2))\r").sees("new-42").types("\x1c").sees("[detached from t1]");
     assert_eq!(p.ends().0, 0);
 }
 
-/// `run` is for a result: it makes no Space, whoever types it.
+/// `run` is for a result: it is not in the list, whoever types it.
 #[test]
-fn a_run_makes_no_space() {
+fn a_run_stays_out_of_the_list() {
     let s = Core::new("");
     assert_eq!(s.json(&["run", "--bg", "sleep", "300"])["address"], "t1");
     let out = s.run(&["run", "echo", "piped"]);
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "piped\n");
     let (code, text) = person(&s, &["run", "--bg", "sleep", "300"]).ends();
     assert!(code == 0 && text.contains("started"), "{code}: {text}");
-    assert_eq!((spaces(&layout(&s)).len(), unplaced(&s)), (0, 2));
+    assert_eq!((items(&layout(&s)).len(), background(&s)), (0, 2));
 
     // Nor while a person waits for it.
     let mut p = person(&s, &["run", "echo run-$((40+2)); read x; exit 3"]);
     let running = eventually("it to run", || {
         let l = layout(&s);
-        assert!(spaces(&l).is_empty(), "{l}");
-        let unplaced = l["unplaced"].as_array().unwrap();
-        Some(unplaced.get(2)?["address"].as_str().unwrap().to_string())
+        assert!(items(&l).is_empty(), "{l}");
+        let waiting = l["background"].as_array().unwrap();
+        Some(waiting.get(2)?["address"].as_str().unwrap().to_string())
     });
     s.json(&["keys", &running, "enter"]);
     p.sees("run-42");
     let (code, text) = p.ends();
     assert!(code == 3 && text.contains("(exit 3)"), "{code}: {text}");
-    assert!(spaces(&layout(&s)).is_empty());
+    assert!(items(&layout(&s)).is_empty());
 
-    // The picker lists what is in no Space.
+    // The picker lists what runs in the background.
     let mut p = person(&s, &[]);
     p.sees("new").sees("t1").types("\x03");
     p.ends();
@@ -238,7 +234,7 @@ fn stopping_the_core_asks_a_person_and_no_one_else() {
     }
 }
 
-/// A device that took a Space over has its typing: a person attaching to it
+/// A device that took a terminal over has its typing: a person attaching to it
 /// is told, and asked whether to take it.
 #[test]
 fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
@@ -290,7 +286,7 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
 fn taking_a_terminal_says_what_was_taken() {
     let w = World::new();
     w.mac.json(&["-m", "box", "open", "--bg", "--name", "work", "cat"]);
-    w.mac.json(&["-m", "box", "tab", "new", "work", "--name", "two", "cat"]);
+    w.mac.json(&["-m", "box", "open", "--bg", "--name", "two", "cat"]);
     let owners = || layout(&w.boxed)["owners"].as_object().unwrap().len();
     let mut p = person(&w.boxed, &["attach", "t2"]);
     p.sees("has t2 \"two\"").sees("[y/N]").types("\x04");
@@ -312,12 +308,12 @@ fn new_in_the_picker_works_without_room_in_the_list() {
     let s = Core::new("");
     s.json(&["open", "--bg", "cat"]);
     let l = layout(&s);
-    let tab = &l["spaces"][0]["tabs"][0];
+    let item = &l["items"][0];
     let stream = herdr_core::platform::connect(&s.root.join("run/c.sock")).unwrap();
     // The layout is limited in bytes, a name in characters: one of many bytes fills it.
     let fill = |bytes: usize| {
-        let edit = json!({"operation": {"renameItem": {"item": tab["id"], "name": format!("e{}", "\u{301}".repeat(bytes / 2))}},
-            "expected": [{"id": tab["id"], "generation": tab["generation"]}]});
+        let edit = json!({"operation": {"renameItem": {"item": item["id"], "name": format!("e{}", "\u{301}".repeat(bytes / 2))}},
+            "expected": [{"id": item["id"], "generation": item["generation"]}]});
         herdr_core::client::call(&stream, "layout.apply", json!({"edits": [edit]}))
     };
     let full = (0..200).map(|n| 208 * 1024 - n * 100).find(|bytes| fill(*bytes).is_ok());
@@ -332,7 +328,7 @@ fn new_in_the_picker_works_without_room_in_the_list() {
     std::thread::sleep(Duration::from_millis(700));
     p.types("\x1c").sees("[detached from t");
     assert_eq!(p.ends().0, 0);
-    assert_eq!((terminals(&s), unplaced(&s)), (2, 1));
+    assert_eq!((terminals(&s), background(&s)), (2, 1));
 }
 
 /// The list catches signals while it is up; the question after it must end by
@@ -431,4 +427,51 @@ fn a_program_a_person_starts_gets_their_desktop_session() {
     assert_eq!(env_of(&["run", "--bg"], false), 0, "a run's environment is as upstream's");
     let logs = s.root.join("state/herdr-core/default/core.log");
     assert!(!std::fs::read_to_string(logs).unwrap_or_default().contains("elsewhere:7"));
+}
+
+/// The list from the command line: each change is what every device shows.
+#[test]
+fn the_list_is_shown_renamed_moved_and_closed_from_the_command_line() {
+    let s = Core::new("");
+    s.json(&["open", "--bg", "--name", "web", "cat"]);
+    s.json(&["open", "--bg", "--name", "api", "cat"]);
+    s.json(&["run", "--bg", "--name", "job", "cat"]);
+    // ls says where each is, to people and to programs.
+    let (_, text) = person(&s, &["ls"]).ends();
+    assert!(text.contains("LIST") && text.contains("web") && text.contains("background"), "{text}");
+    let rows = s.json(&["ls"])["terminals"].clone();
+    let row = |t: &str| rows.as_array().unwrap().iter().find(|r| r["address"] == t).unwrap()["item"].clone();
+    assert_eq!((&row("t1")["name"], row("t3")), (&json!("web"), Value::Null));
+    assert_eq!(row("t1")["id"], layout(&s)["items"][0]["id"]);
+
+    let (e, _) = error(s.cmd().args(["--json", "rename", "t3", "x"]).output().unwrap());
+    assert!(e["kind"] == "not_found" && e["hint"].as_str().unwrap().contains("nhc show t3"), "{e}");
+    s.json(&["show", "job"]);
+    s.json(&["show", "t3"]); // again: it is there already
+    s.json(&["rename", "t2", "server"]);
+    s.json(&["mv", "job", "--before", "web"]);
+    assert_eq!(items(&layout(&s)), [entry("job", &["t3"]), entry("web", &["t1"]), entry("server", &["t2"])]);
+    s.json(&["mv", "job"]);
+    assert_eq!(items(&layout(&s))[2], entry("job", &["t3"]));
+
+    // A pane beside another, and out again as a terminal of its own.
+    s.json(&["pane", "split", "t1", "cat"]);
+    assert_eq!(items(&layout(&s))[0], entry("web", &["t1", "t4"]));
+    s.json(&["pane", "out", "t4", "--name", "own"]);
+    assert_eq!(items(&layout(&s))[..2], [entry("web", &["t1"]), entry("own", &["t4"])]);
+    let (e, _) = error(s.cmd().args(["--json", "pane", "out", "t4"]).output().unwrap());
+    assert_eq!(e["kind"], "invalid_params");
+
+    // Closing ends every pane: a person is asked, a script is not.
+    s.json(&["pane", "mv", "t4", "--beside", "t1"]);
+    let mut p = person(&s, &["close", "web"]);
+    p.sees("Close t1 \"web\"? The programs in its 2 panes end.").sees("[y/N]").types("n\r");
+    assert_eq!((p.ends().0, items(&layout(&s)).len()), (130, 3));
+    let mut p = person(&s, &["close", "web"]);
+    p.sees("[y/N]").types("y\r");
+    let (code, text) = p.ends();
+    assert!(code == 0 && text.contains("closed t1 \"web\""), "{code}: {text}");
+    s.json(&["close", "server"]);
+    assert_eq!(items(&layout(&s)), [entry("job", &["t3"])]);
+    eventually("their programs ended", || (terminals(&s) == 1).then_some(()));
 }

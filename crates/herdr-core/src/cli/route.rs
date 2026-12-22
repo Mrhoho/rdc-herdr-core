@@ -80,10 +80,12 @@ fn slots(cmd: &mut Cmd) -> Vec<Slot<'_>> {
         Cmd::Put(p) => vec![Address(&mut p.terminal)],
         Cmd::Events(p) => vec![MaybeAddress(&mut p.terminal)],
         Cmd::Open { run, .. } => vec![On(&mut run.on)],
-        Cmd::Space { action } => layout::space_slots(action),
-        Cmd::Tab { action } => layout::tab_slots(action),
         Cmd::Pane { action } => layout::pane_slots(action),
-        Cmd::Takeover { terminal } => vec![Pane(terminal)],
+        Cmd::Takeover { terminal }
+        | Cmd::Rename { terminal, .. }
+        | Cmd::Close { terminal }
+        | Cmd::Show { terminal, .. } => vec![Pane(terminal)],
+        Cmd::Mv { terminal, before } => std::iter::once(terminal).chain(before).map(Pane).collect(),
         _ => Vec::new(),
     }
 }
@@ -238,9 +240,15 @@ mod tests {
         let (r, cmd) = decide(None, &["run", "--on", "box", "--bg", "sleep", "9"], true);
         assert_eq!(r, Ok(Some("box".into())));
         assert!(matches!(cmd, Some(Cmd::Run(p)) if p.on.is_none() && p.argv == ["sleep", "9"]));
-        let (r, cmd) = decide(None, &["space", "new", "--on", "box", "--name", "w"], true);
+        let (r, cmd) = decide(None, &["open", "--on", "box", "--name", "w"], true);
         assert_eq!(r, Ok(Some("box".into())));
-        assert!(matches!(cmd, Some(Cmd::Space { action: layout::SpaceCmd::New { run, .. } }) if run.on.is_none()));
+        assert!(matches!(cmd, Some(Cmd::Open { run, .. }) if run.on.is_none()));
+        assert_eq!(decide(None, &["mv", "box/t1", "--before", "far/t2"], true).0, Err("cross_machine".into()));
+        let (r, cmd) = decide(None, &["mv", "box/t1", "--before", "box/t2"], true);
+        assert_eq!(r, Ok(Some("box".into())));
+        assert!(
+            matches!(cmd, Some(Cmd::Mv { terminal, before }) if terminal == "t1" && before.as_deref() == Some("t2"))
+        );
         let (r, _) = decide(None, &["run", "--on", "mac", "true"], true);
         assert_eq!(r, Ok(None), "this machine's own name");
         assert_eq!(decide(None, &["pane", "swap", "box/t1", "far/t2"], true).0, Err("cross_machine".into()));

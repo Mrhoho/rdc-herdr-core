@@ -604,41 +604,29 @@ fn soon(what: &str, f: impl FnMut() -> Option<()>) {
 }
 
 #[test]
-fn spaces_tabs_and_panes_from_the_command_line() {
+fn panes_from_the_command_line() {
     let s = Core::start();
-    let started = s.cli(&["space", "new", "--name", "work", "sleep", "100"]);
-    assert_eq!(started["spaces"][0]["name"], "work");
-    let first = started["spaces"][0]["tabs"][0]["root"]["terminal"]["address"].as_str().unwrap().to_string();
+    let first = s.cli(&["open", "--bg", "--name", "work", "sleep", "100"])["address"].as_str().unwrap().to_string();
     // Panes by their terminal's address; the new one runs beside it.
     let split = s.cli(&["pane", "split", &first, "sleep", "100"]);
-    let root = &split["spaces"][0]["tabs"][0]["root"];
+    let root = &split["items"][0]["root"];
     assert_eq!(root["axis"], "horizontal");
     let second = root["children"][1]["terminal"]["address"].as_str().unwrap().to_string();
     s.cli(&["pane", "rename", &second, "logs"]);
     let swapped = s.cli(&["pane", "swap", "logs", &first]);
-    assert_eq!(swapped["spaces"][0]["tabs"][0]["root"]["children"][0]["displayName"], "logs");
+    assert_eq!(swapped["items"][0]["root"]["children"][0]["displayName"], "logs");
     let zoomed = s.cli(&["pane", "zoom", "logs"]);
-    assert!(zoomed["spaces"][0]["tabs"][0]["zoom"].is_string());
+    assert!(zoomed["items"][0]["zoom"].is_string());
     s.cli(&["pane", "zoom", "logs", "--off"]);
-    // Spaces and tabs by name or the start of their id.
-    let space_id = started["spaces"][0]["id"].as_str().unwrap()[..8].to_string();
-    s.cli(&["space", "rename", &space_id, "home"]);
-    let tabbed = s.cli(&["tab", "new", "home", "--name", "more", "sleep", "100"]);
-    // Every item reads as a Space with one tab until these commands change.
-    assert_eq!((&tabbed["spaces"][0]["name"], &tabbed["spaces"][1]["name"]), (&json!("home"), &json!("more")));
-    let other = s.cli(&["space", "new", "--name", "other", "sleep", "100"]);
-    let moved = s.cli(&["space", "mv", "other", "--before", "home"]);
-    assert_eq!(moved["spaces"][0]["name"], "other");
-    assert!(moved["version"].as_u64() > other["version"].as_u64());
-    let fewer = s.cli(&["tab", "rm", "more"]);
-    assert_eq!(fewer["spaces"].as_array().unwrap().len(), 2);
+    // The terminal by the start of its id.
+    let id = split["items"][0]["id"].as_str().unwrap()[..8].to_string();
+    assert_eq!(s.cli(&["rename", &id, "home"])["items"][0]["name"], "home");
     let one = s.cli(&["pane", "rm", "logs"]);
-    assert!(one["spaces"][1]["tabs"][0]["root"]["terminal"]["address"] == first.as_str());
+    assert_eq!(one["items"][0]["root"]["terminal"]["address"], first.as_str());
     assert_eq!(s.cli(&["takeover", "home"])["owners"], json!({}));
-    let gone = s.cli(&["space", "rm", "other"]);
-    assert_eq!(gone["spaces"].as_array().unwrap().len(), 1);
+    assert_eq!(s.cli(&["close", "home"])["items"], json!([]));
     // A name that is not there says so.
-    let missing = s.command().args(["--json", "space", "rm", "nowhere"]).output().unwrap();
+    let missing = s.command().args(["--json", "close", "nowhere"]).output().unwrap();
     let error: Value = serde_json::from_slice(&missing.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "not_found");
 }

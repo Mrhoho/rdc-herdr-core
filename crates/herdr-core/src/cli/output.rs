@@ -81,13 +81,32 @@ pub(super) fn place(t: &Value) -> Option<String> {
     t["labels"]["where"].as_str().filter(|w| !w.is_empty()).map(Into::into)
 }
 
+/// A name as a terminal may print it: whoever gave it may be on another
+/// device, and must not drive this terminal.
+pub(super) fn shown(v: &Value) -> String {
+    v.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Which entry of the devices' list shows it, by name (Nearshell's `ls`
+/// says so); empty where that is not known.
+fn listed(t: &Value) -> String {
+    match t.get("item") {
+        None => String::new(),
+        Some(Value::Null) => "background".into(),
+        Some(item) => {
+            let name = shown(&item["name"]);
+            if name.is_empty() { shown(&item["id"]).chars().take(8).collect() } else { name }
+        }
+    }
+}
+
 /// One row per terminal, children under their parent: a status dot, the
 /// address, then name, agent, template and where (else folder) lined up, and
 /// the status. With `header`, a dim title row goes first (for `hc ls`; the
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
-    const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
-    let cells: Vec<[String; 4]> = terminals
+    const TITLES: [&str; 5] = ["NAME", "AGENT", "TEMPLATE", "WHERE", "LIST"];
+    let cells: Vec<[String; 5]> = terminals
         .iter()
         .map(|t| {
             let place = place(t).unwrap_or_else(|| folder(t));
@@ -96,10 +115,11 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
                 agent(t),
                 t["template"].as_str().unwrap_or_default().into(),
                 place,
+                listed(t),
             ]
         })
         .collect();
-    let widths: Vec<usize> = (0..4)
+    let widths: Vec<usize> = (0..5)
         .map(|c| match cells.iter().map(|row| row[c].chars().count()).max().unwrap_or(0) {
             0 => 0,
             w if header => w.max(TITLES[c].len()),
@@ -107,7 +127,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
         })
         .collect();
     // Template and folder are context: dimmed.
-    let line = |row: &[String], dim: [bool; 4], last: &str| {
+    let line = |row: &[String], dim: [bool; 5], last: &str| {
         let mut rest = String::new();
         for (c, cell) in row.iter().enumerate().filter(|(c, _)| widths[*c] > 0) {
             let pad = " ".repeat(widths[c] - cell.chars().count());
@@ -121,7 +141,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
         value: String::new(),
         mark: " ".into(),
         head: String::new(),
-        rest: line(&TITLES.map(String::from), [true; 4], "STATUS"),
+        rest: line(&TITLES.map(String::from), [true; 5], "STATUS"),
         short: String::new(),
         tail: "\x1b[2mSTATUS\x1b[22m".into(),
         parent: None,
@@ -135,7 +155,7 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
             value: t["address"].as_str().unwrap_or_default().into(),
             mark: dot.into(),
             head: t["address"].as_str().unwrap_or("?").into(),
-            rest: line(&row, [false, false, true, false], &word),
+            rest: line(&row, [false, false, true, false, false], &word),
             short,
             tail: format!("\x1b[2m{word}\x1b[22m"),
             parent: t["parent"].as_str().map(Into::into),
@@ -156,6 +176,9 @@ pub(super) fn short(t: &Value) -> Value {
     out.insert("agent".into(), agent(t).into());
     if let Some(place) = place(t) {
         out.insert("where".into(), place.into());
+    }
+    if let Some(item) = t.get("item") {
+        out.insert("item".into(), item.clone());
     }
     Value::Object(out)
 }

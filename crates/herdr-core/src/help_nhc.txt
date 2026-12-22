@@ -19,8 +19,14 @@ Terminals
   label <t> k=v...            set labels
   keep <t> [--off]            replace lost programs with a shell (also run --keep)
                               signal death recovers too; streams end on loss, reattach
-  pane split|rm|swap|zoom|rename|mv
-                              panes in one terminal of the devices' list
+
+Your devices' list (ls says under LIST where a terminal is, or background)
+  show <t>                    put one from the background in the list (--name N)
+  rename <t> <name>           its name there
+  mv <t> [--before <t>]       its place there
+  close <t>                   end all its programs (it asks first)
+  pane split|rm|swap|zoom|rename|mv|out
+                              the panes in one; out: a terminal of its own again
   takeover <t>                type into it here again when another device has it
 
 Talk to programs

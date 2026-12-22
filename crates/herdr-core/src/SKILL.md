@@ -390,6 +390,9 @@ These restrictions do not apply to upstream/default builds. Launcher and
 App integration details are in `docs/nearshell-build.md` in the source tree.
 
 The user's devices show one list of terminals, each with one or more panes.
+`nhc ls --json` gives each live terminal's `item` in it (`null`: in the
+background, not in the list). `nhc show|rename|mv|close <t>` and
+`nhc pane ...` change the list; `close` ends every program in that terminal.
 `nhc open` is for a program the user will use and see on a phone; `nhc run`
 is for one that finishes and gives its result. What you `run` from a listed
 terminal joins it by itself; otherwise a `run` is not in the list. To start

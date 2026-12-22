@@ -1,78 +1,10 @@
-//! `nhc space|tab|pane|takeover …`: Nearshell's layout from the command line.
-//! Spaces, tabs and panes are named by their name, an id prefix, or (panes)
-//! the address of the terminal they show.
+//! The list of terminals the user's devices show, from the command line:
+//! `nhc open|rename|close|mv|show|takeover …` and `nhc pane …`. An entry is
+//! given by the address of a terminal in it, by a name, or by the start of its
+//! id; a pane by its terminal's address, its name, or the start of its id.
 
 use super::*;
 use crate::api::layout::new_uuid;
-
-#[derive(Subcommand)]
-pub(super) enum SpaceCmd {
-    /// The Spaces with their tabs and panes, and which device has which.
-    Ls,
-    /// A new Space: one tab, one pane running the program (default: the shell).
-    New {
-        /// Its name (default: named after its first terminal's folder).
-        #[arg(long)]
-        name: Option<String>,
-        #[command(flatten)]
-        run: NewPane,
-    },
-    /// Rename a Space.
-    Rename {
-        /// The Space: its name or the start of its id.
-        space: String,
-        name: String,
-    },
-    /// Close a Space: its terminals end.
-    Rm {
-        /// The Space: its name or the start of its id.
-        space: String,
-    },
-    /// Move a Space before another (default: to the end).
-    Mv {
-        /// The Space: its name or the start of its id.
-        space: String,
-        /// The Space it goes before.
-        #[arg(long)]
-        before: Option<String>,
-    },
-    /// Take a Space over on another machine (with -m): from then on this
-    /// device types into it, not whoever had it.
-    Take {
-        /// The Space: its name or the start of its id.
-        space: String,
-    },
-}
-
-#[derive(Subcommand)]
-pub(super) enum TabCmd {
-    /// The tabs of every Space, or of one.
-    Ls {
-        /// The Space: its name or the start of its id.
-        space: Option<String>,
-    },
-    /// A new tab in a Space, one pane running the program (default: the shell).
-    New {
-        /// The Space: its name or the start of its id.
-        space: String,
-        /// Its name.
-        #[arg(long)]
-        name: Option<String>,
-        #[command(flatten)]
-        run: NewPane,
-    },
-    /// Rename a tab.
-    Rename {
-        /// The tab: its name or the start of its id.
-        tab: String,
-        name: String,
-    },
-    /// Close a tab: its terminals end.
-    Rm {
-        /// The tab: its name or the start of its id.
-        tab: String,
-    },
-}
 
 #[derive(Subcommand)]
 pub(super) enum PaneCmd {
@@ -129,6 +61,14 @@ pub(super) enum PaneCmd {
         #[arg(long)]
         before: bool,
     },
+    /// Make a pane a terminal of its own in the list, after the one it was in.
+    Out {
+        /// The pane: its terminal's address, its name, or the start of its id.
+        pane: String,
+        /// Its name in the list (default: its folder's).
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 /// The program a new pane runs.
@@ -162,218 +102,221 @@ type Call<'a> = &'a dyn Fn(&str, Value) -> Result<Value, RpcError>;
 #[cfg(unix)]
 use super::route::Slot;
 
-/// Where these name a machine (`--on`).
-#[cfg(unix)]
-pub(super) fn space_slots(action: &mut SpaceCmd) -> Vec<Slot<'_>> {
-    match action {
-        SpaceCmd::New { run, .. } => vec![Slot::On(&mut run.on)],
-        _ => Vec::new(),
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn tab_slots(action: &mut TabCmd) -> Vec<Slot<'_>> {
-    match action {
-        TabCmd::New { run, .. } => vec![Slot::On(&mut run.on)],
-        _ => Vec::new(),
-    }
-}
-
 /// Panes given by address (`box/t7`) and `--on`.
 #[cfg(unix)]
 pub(super) fn pane_slots(action: &mut PaneCmd) -> Vec<Slot<'_>> {
     match action {
         PaneCmd::Split { pane, run, .. } => vec![Slot::Pane(pane), Slot::On(&mut run.on)],
-        PaneCmd::Rm { pane } | PaneCmd::Zoom { pane, .. } | PaneCmd::Rename { pane, .. } => vec![Slot::Pane(pane)],
+        PaneCmd::Rm { pane }
+        | PaneCmd::Zoom { pane, .. }
+        | PaneCmd::Rename { pane, .. }
+        | PaneCmd::Out { pane, .. } => vec![Slot::Pane(pane)],
         PaneCmd::Swap { pane, other } => vec![Slot::Pane(pane), Slot::Pane(other)],
         PaneCmd::Mv { pane, beside, .. } => vec![Slot::Pane(pane), Slot::Pane(beside)],
     }
 }
 
-pub(super) fn space(action: SpaceCmd, call: Call) -> Result<Out, RpcError> {
-    match action {
-        SpaceCmd::Ls => {
-            let l = call("layout.get", json!({}))?;
-            let human = describe(&l, &Names::read(call)?, None);
-            Ok(Out { json: l, human })
-        }
-        SpaceCmd::New { name, run } => {
-            let (space, tab, pane) = (new_uuid(), new_uuid(), new_uuid());
-            let edit = json!({"operation": {"newSpace": {"space": space, "name": name.unwrap_or_default(),
-                "tab": tab, "tabName": "", "pane": pane}}});
-            created(call, edit, run, &pane)
-        }
-        SpaceCmd::Rename { space, name } => apply(call, |l| {
-            let s = find_space(l, &space)?;
-            let tabs: Vec<&Value> = s["tabs"].as_array().into_iter().flatten().collect();
-            let ids: Vec<&Value> = tabs.iter().map(|t| &t["id"]).collect();
-            Ok(json!({"operation": {"renameSpace": {"space": s["id"], "name": name, "tabs": ids}},
-                "expected": expected(&tabs)}))
-        }),
-        SpaceCmd::Rm { space } => {
-            let l = call("layout.get", json!({}))?;
-            let s = find_space(&l, &space)?;
-            done(call("layout.close", json!({"spaces": [s["id"]]}))?, "closed")
-        }
-        SpaceCmd::Take { space } => {
-            if on_this_machine() {
-                return Err(RpcError::new(
-                    "only_devices",
-                    "only a device takes a Space over; here every Space is yours unless a device took it",
-                    format!(
-                        "take one on another machine: {CLI_NAME} -m <machine> space take <space>; back here from a device: {CLI_NAME} takeover <space>"
-                    ),
-                ));
-            }
-            let l = call("layout.get", json!({}))?;
-            let s = find_space(&l, &space)?;
-            done(call("layout.takeover", json!({"space": s["id"]}))?, "taken over: you type into it now")
-        }
-        SpaceCmd::Mv { space, before } => apply(call, |l| {
-            let s = find_space(l, &space)?;
-            let before = before.as_deref().map(|b| find_space(l, b).map(|b| b["id"].clone())).transpose()?;
-            let order: Vec<&Value> = spaces(l).map(|s| &s["id"]).collect();
-            let tab = s["tabs"].get(0).ok_or_else(|| RpcError::internal("a Space without tabs"))?;
-            Ok(json!({"operation": {"reorderSpace": {"space": s["id"], "before": before, "order": order,
-                "writerTab": tab["id"]}}, "expected": expected(&[tab])}))
-        }),
+/// The list, from a core that has one.
+fn list(call: Call) -> Result<Value, RpcError> {
+    let l = call("layout.get", json!({"items": true}))?;
+    if l["items"].is_array() {
+        return Ok(l);
     }
-}
-
-pub(super) fn tab(action: TabCmd, call: Call) -> Result<Out, RpcError> {
-    match action {
-        TabCmd::Ls { space } => {
-            let l = call("layout.get", json!({}))?;
-            let only = space.as_deref().map(|s| find_space(&l, s)).transpose()?;
-            let human = describe(&l, &Names::read(call)?, only.map(|s| &s["id"]));
-            Ok(Out { json: l.clone(), human })
-        }
-        TabCmd::New { space, name, run } => {
-            let l = call("layout.get", json!({}))?;
-            let s = find_space(&l, &space)?;
-            let (tab, pane) = (new_uuid(), new_uuid());
-            let edit = json!({"operation": {"newTab": {"space": s["id"], "tab": tab,
-                "name": name.unwrap_or_default(), "pane": pane}}});
-            created(call, edit, run, &pane)
-        }
-        TabCmd::Rename { tab, name } => apply(call, |l| {
-            let (_, t) = find_tab(l, &tab)?;
-            Ok(json!({"operation": {"renameTab": {"tab": t["id"], "name": name}}, "expected": expected(&[t])}))
-        }),
-        TabCmd::Rm { tab } => {
-            let l = call("layout.get", json!({}))?;
-            let (_, t) = find_tab(&l, &tab)?;
-            done(call("layout.close", json!({"tabs": [t["id"]]}))?, "closed")
-        }
-    }
+    Err(RpcError::new(
+        "core_outdated",
+        "the core there is older: it has no such list of terminals",
+        "update Nearshell on that machine: its app on a Mac, `nearshell-node update` on Linux",
+    ))
 }
 
 pub(super) fn pane(action: PaneCmd, call: Call) -> Result<Out, RpcError> {
-    let names = || Names::read(call);
     match action {
         PaneCmd::Split { pane, down, zoom, run } => {
-            let l = call("layout.get", json!({}))?;
-            let (t, p) = find_pane(&l, &names()?, &pane)?;
+            let l = list(call)?;
+            let (t, p) = find_pane(&l, &pane)?;
             let new_pane = new_uuid();
-            let edit = json!({"operation": {"split": {"tab": t["id"], "pane": p["id"], "newPane": new_pane,
+            let edit = json!({"operation": {"split": {"item": t["id"], "pane": p["id"], "newPane": new_pane,
                 "axis": axis(down), "branch": new_uuid()}}, "expected": expected(&[t]), "zoomNewPane": zoom});
-            created(call, edit, run, &new_pane)
+            let l = create(call, edit, run.params(), &new_pane)?;
+            let (_, p) = find_pane(&l, &new_pane)?;
+            let human = format!("{} started in pane {}", address(p), short_id(&p["id"]));
+            Ok(Out { json: l, human })
         }
         PaneCmd::Rm { pane } => {
-            let l = call("layout.get", json!({}))?;
-            let (_, p) = find_pane(&l, &names()?, &pane)?;
+            let l = list(call)?;
+            let (_, p) = find_pane(&l, &pane)?;
             done(call("layout.close", json!({"panes": [p["id"]]}))?, "closed")
         }
-        PaneCmd::Swap { pane, other } => {
-            let names = names()?;
-            apply(call, |l| {
-                let (t, first) = find_pane(l, &names, &pane)?;
-                let (t2, second) = find_pane(l, &names, &other)?;
-                if t["id"] != t2["id"] {
-                    return Err(RpcError::invalid_params(
-                        "swap takes two panes of one terminal; move one with `pane mv`",
-                    ));
+        PaneCmd::Swap { pane, other } => apply(call, "done", |l| {
+            let (t, first) = find_pane(l, &pane)?;
+            let (t2, second) = find_pane(l, &other)?;
+            if t["id"] != t2["id"] {
+                return Err(RpcError::invalid_params("swap takes two panes of one terminal; move one with `pane mv`"));
+            }
+            Ok(json!({"operation": {"swap": {"item": t["id"], "first": first["id"], "second": second["id"]}},
+                "expected": expected(&[t])}))
+        }),
+        PaneCmd::Zoom { pane, off } => apply(call, "done", |l| {
+            let (t, p) = find_pane(l, &pane)?;
+            let pane = if off { Value::Null } else { p["id"].clone() };
+            Ok(json!({"operation": {"zoom": {"item": t["id"], "pane": pane}}, "expected": expected(&[t])}))
+        }),
+        PaneCmd::Rename { pane, name } => apply(call, "done", |l| {
+            let (t, p) = find_pane(l, &pane)?;
+            let operation = match &name {
+                Some(name) => json!({"renamePane": {"item": t["id"], "pane": p["id"], "name": name}}),
+                None => json!({"clearPaneName": {"item": t["id"], "pane": p["id"]}}),
+            };
+            Ok(json!({"operation": operation, "expected": expected(&[t])}))
+        }),
+        PaneCmd::Mv { pane, beside, down, before } => apply(call, "done", |l| {
+            let (source, p) = find_pane(l, &pane)?;
+            let (destination, b) = find_pane(l, &beside)?;
+            let changed = if source["id"] == destination["id"] { vec![source] } else { vec![source, destination] };
+            Ok(json!({"operation": {"move": {"source": source["id"], "destination": destination["id"],
+                "pane": p["id"], "beside": b["id"], "axis": axis(down), "branch": new_uuid()}},
+                "expected": expected(&changed), "moveBefore": before}))
+        }),
+        PaneCmd::Out { pane, name } => {
+            let item = new_uuid();
+            apply(call, "done", |l| {
+                let (t, p) = find_pane(l, &pane)?;
+                if panes(t).len() == 1 {
+                    return Err(RpcError::invalid_params("it is the only pane there: a terminal of its own already"));
                 }
-                Ok(json!({"operation": {"swap": {"tab": t["id"], "first": first["id"], "second": second["id"]}},
-                    "expected": expected(&[t])}))
-            })
-        }
-        PaneCmd::Zoom { pane, off } => {
-            let names = names()?;
-            apply(call, |l| {
-                let (t, p) = find_pane(l, &names, &pane)?;
-                let pane = if off { Value::Null } else { p["id"].clone() };
-                Ok(json!({"operation": {"zoom": {"tab": t["id"], "pane": pane}}, "expected": expected(&[t])}))
-            })
-        }
-        PaneCmd::Rename { pane, name } => {
-            let names = names()?;
-            apply(call, |l| {
-                let (t, p) = find_pane(l, &names, &pane)?;
-                let operation = match &name {
-                    Some(name) => json!({"renamePane": {"tab": t["id"], "pane": p["id"], "name": name}}),
-                    None => json!({"clearPaneName": {"tab": t["id"], "pane": p["id"]}}),
-                };
-                Ok(json!({"operation": operation, "expected": expected(&[t])}))
-            })
-        }
-        PaneCmd::Mv { pane, beside, down, before } => {
-            let names = names()?;
-            apply(call, |l| {
-                let (source, p) = find_pane(l, &names, &pane)?;
-                let (destination, b) = find_pane(l, &names, &beside)?;
-                let tabs: Vec<&Value> =
-                    if source["id"] == destination["id"] { vec![source] } else { vec![source, destination] };
-                Ok(json!({"operation": {"move": {"source": source["id"], "destination": destination["id"],
-                    "pane": p["id"], "beside": b["id"], "axis": axis(down), "branch": new_uuid()}},
-                    "expected": expected(&tabs), "moveBefore": before}))
+                Ok(json!({"operation": {"detach": {"source": t["id"], "pane": p["id"], "item": item,
+                    "name": name.as_deref().unwrap_or_default()}}, "expected": expected(&[t])}))
             })
         }
     }
 }
 
 /// `takeover <terminal>`: from now on only this machine's user types into it
-/// (with `-m`, only this device). What shares its Space comes with it.
+/// (with `-m`, only this device).
 pub(super) fn takeover(terminal: String, call: Call) -> Result<Out, RpcError> {
-    let l = call("layout.get", json!({}))?;
-    let live = call("terminal.list", json!({}))?;
-    let (s, address) = find_terminal(&l, &live["terminals"], &terminal)?;
-    let with = match tabs(s).count() {
-        0 | 1 => String::new(),
-        n => format!(", with {} more in its group", n - 1),
+    let l = list(call)?;
+    let (item, address) = find_terminal(&l, &live(call)?, &terminal)?;
+    done(call("layout.takeover", json!({"item": item["id"]}))?, &format!("taken over {address}"))
+}
+
+/// `rename <terminal> <name>`: its name in the list.
+pub(super) fn rename(terminal: String, name: String, call: Call) -> Result<Out, RpcError> {
+    let live = live(call)?;
+    apply(call, "renamed", |l| {
+        let (item, _) = find_terminal(l, &live, &terminal)?;
+        Ok(json!({"operation": {"renameItem": {"item": item["id"], "name": name}}, "expected": expected(&[item])}))
+    })
+}
+
+/// `mv <terminal> [--before <terminal>]`: its place in the list.
+pub(super) fn mv(terminal: String, before: Option<String>, call: Call) -> Result<Out, RpcError> {
+    let live = live(call)?;
+    apply(call, "moved", |l| {
+        let (item, _) = find_terminal(l, &live, &terminal)?;
+        let before = before.as_deref().map(|b| find_terminal(l, &live, b).map(|(b, _)| &b["id"])).transpose()?;
+        let order: Vec<&Value> = items(l).map(|i| &i["id"]).collect();
+        Ok(json!({"operation": {"reorderItem": {"item": item["id"], "before": before, "order": order}}}))
+    })
+}
+
+/// `close <terminal>`: every program in it ends. A person is asked when it
+/// holds more than one: they named one terminal.
+pub(super) fn close(terminal: String, ask: bool, call: Call) -> Result<Out, RpcError> {
+    let live = live(call)?;
+    let mut tries = 0;
+    loop {
+        let l = list(call)?;
+        let (item, address) = find_terminal(&l, &live, &terminal)?;
+        let name = named_as(item);
+        let ends = match panes(item).len() {
+            1 => "The program in it ends.".into(),
+            n => format!("The programs in its {n} panes end."),
+        };
+        if ask && !surface::confirmed(&format!("Close {address}{name}? {ends}"))? {
+            eprintln!("not closed");
+            return Err(cancelled());
+        }
+        // Closed as it was read (and as the question said), or read again.
+        match call("layout.close", json!({"items": [item["id"]], "expected": expected(&[item])})) {
+            Err(e) if e.kind == "conflict" && tries < 3 => tries += 1,
+            r => return done(r?, &format!("closed {address}{name}")),
+        }
+    }
+}
+
+/// `show <terminal>`: puts one that runs in the background in the list.
+pub(super) fn show(terminal: String, name: Option<String>, call: Call) -> Result<Out, RpcError> {
+    let live = live(call)?;
+    let l = list(call)?;
+    let wanted = shown_address(&terminal);
+    let hidden: Vec<(&Value, String)> =
+        l["background"].as_array().into_iter().flatten().map(|i| (i, shown_address(text(&i["address"])))).collect();
+    named("terminal", &terminal)?;
+    let called: Vec<String> = live.iter().filter(|t| t["name"] == terminal).map(live_address).collect();
+    let found: Vec<&(&Value, String)> = match hidden.iter().find(|(_, a)| *a == wanted) {
+        Some(one) => vec![one],
+        None => hidden.iter().filter(|(_, a)| called.contains(a)).collect(),
     };
-    done(call("layout.takeover", json!({"space": s["id"]}))?, &format!("taken over {address}{with}"))
+    let (identity, address) = match found.as_slice() {
+        [one] => one,
+        [] => {
+            // Not in the background: in the list already, or nowhere.
+            let (_, address) = find_terminal(&l, &live, &terminal)?;
+            return done(l.clone(), &format!("{address} is in the list already"));
+        }
+        several => {
+            let all: Vec<&str> = several.iter().map(|(_, a)| a.as_str()).collect();
+            return Err(ambiguous(&terminal, &all));
+        }
+    };
+    // Its own name (`run --name`), if it has one.
+    let own = live.iter().find(|t| live_address(t) == *address).map(|t| text(&t["name"]).to_string());
+    let name = name.or(own).unwrap_or_default();
+    let edit =
+        json!({"operation": {"newItem": {"item": new_uuid(), "name": name, "pane": new_uuid(), "identity": identity}}});
+    done(call("layout.apply", json!({"edits": [edit]}))?, &format!("{address} is in the list your devices show"))
+}
+
+/// Where each live terminal is, on `rows` of `terminal.list`: `item` is the
+/// list's entry that shows it, or null in the background. A core that has no
+/// such list leaves the rows as they are.
+pub(super) fn place_rows(rows: &mut Value, call: Call) {
+    let Ok(l) = list(call) else { return };
+    for t in rows["terminals"].as_array_mut().into_iter().flatten().filter(|t| t["state"] == "live") {
+        let item = items(&l).find(|i| panes(i).iter().any(|p| p["terminal"]["address"] == t["address"]));
+        // One that is closing, or began just now, is in neither.
+        if item.is_none() && !l["background"].as_array().into_iter().flatten().any(|b| b["address"] == t["address"]) {
+            continue;
+        }
+        t["item"] = item.map(|i| json!({"id": i["id"], "name": i["name"]})).unwrap_or_default();
+    }
+}
+
+/// The live terminals, as `ls` names them.
+fn live(call: Call) -> Result<Vec<Value>, RpcError> {
+    Ok(call("terminal.list", json!({}))?["terminals"].as_array().cloned().unwrap_or_default())
 }
 
 fn axis(down: bool) -> &'static str {
     if down { "vertical" } else { "horizontal" }
 }
 
-/// What each tab an edit changes looks like now.
-fn expected(tabs: &[&Value]) -> Vec<Value> {
-    tabs.iter().map(|t| json!({"id": t["id"], "generation": t["generation"]})).collect()
+/// What each entry an edit changes looks like now.
+fn expected(items: &[&Value]) -> Vec<Value> {
+    items.iter().map(|t| json!({"id": t["id"], "generation": t["generation"]})).collect()
 }
 
 /// Applies the edit `make` builds from the layout now, reading it again if
 /// someone changed it meanwhile.
-fn apply(call: Call, make: impl Fn(&Value) -> Result<Value, RpcError>) -> Result<Out, RpcError> {
+fn apply(call: Call, what: &str, make: impl Fn(&Value) -> Result<Value, RpcError>) -> Result<Out, RpcError> {
     let mut tries = 0;
     loop {
-        let l = call("layout.get", json!({}))?;
+        let l = list(call)?;
         match call("layout.apply", json!({"edits": [make(&l)?]})) {
             Err(e) if e.kind == "conflict" && tries < 3 => tries += 1,
-            r => return done(r?, "done"),
+            r => return done(r?, what),
         }
     }
-}
-
-/// Starts the new pane's terminal and shows it.
-fn created(call: Call, edit: Value, run: NewPane, pane: &str) -> Result<Out, RpcError> {
-    let l = create(call, edit, run.params(), pane)?;
-    let names = Names::read(call)?;
-    let (_, p) = find_pane(&l, &names, pane)?;
-    let human = format!("{} started in pane {}", names.address(&p["terminal"]), short_id(&p["id"]));
-    Ok(Out { json: l, human })
 }
 
 /// Starts `run` for `pane` and shows it. When it was started but could not be
@@ -406,19 +349,17 @@ fn create(call: Call, edit: Value, run: Value, pane: &str) -> Result<Value, RpcE
 }
 
 /// A new terminal in the list every device shows, running `run`: its address.
-/// (The layout keeps it as a Space with one tab.) `person`: started by hand,
-/// so it gets their login session.
+/// `person`: started by hand, so it gets their login session.
 fn new_terminal(name: Option<String>, mut run: Value, person: bool, call: Call) -> Result<String, RpcError> {
     if person && on_this_machine() {
         run["env"] = json!(session_env());
     }
+    list(call)?; // An older core would not know what to make of the rest.
     let pane = new_uuid();
-    let edit = json!({"operation": {"newSpace": {"space": new_uuid(), "name": name.unwrap_or_default(),
-        "tab": new_uuid(), "tabName": "", "pane": pane}}});
+    let edit = json!({"operation": {"newItem": {"item": new_uuid(), "name": name.unwrap_or_default(), "pane": pane}}});
     let l = create(call, edit, run, &pane)?;
-    let mut panes = Vec::new();
-    spaces(&l).flat_map(tabs).for_each(|t| leaves(&t["root"], &mut panes));
-    let shown = panes.iter().find(|p| p["id"] == pane.as_str()).and_then(|p| p["terminal"]["address"].as_str());
+    let shown = items(&l).flat_map(panes).find(|p| p["id"] == pane.as_str());
+    let shown = shown.and_then(|p| p["terminal"]["address"].as_str());
     shown.map(String::from).ok_or_else(|| RpcError::internal("the layout does not show the new terminal"))
 }
 
@@ -489,7 +430,7 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     if !surface::can_ask() {
         return Ok(());
     }
-    let l = match call("layout.get", json!({})) {
+    let l = match list(call) {
         Ok(l) => l,
         // An older core, whose list this cannot read: attaching works all the same.
         Err(e) if matches!(e.kind.as_str(), "unknown_method" | "core_outdated") => return Ok(()),
@@ -503,32 +444,20 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
         return Ok(());
     }
     let t = call("terminal.get", json!({"terminal": terminal}))?;
-    let Some((space, tab, who)) = held(&l, &t["address"]) else { return Ok(()) };
+    let Some((item, who)) = held(&l, &t["address"]) else { return Ok(()) };
     let address = for_people(t.clone())["address"].as_str().unwrap_or("?").to_string();
-    let name = [tab, space].into_iter().map(|n| shown(&n["name"])).find(|n| !n.is_empty());
-    let name = name.map(|n| format!(" \"{n}\"")).unwrap_or_default();
-    eprintln!("{who} has {address}{name}: you can watch, but what you type goes nowhere.");
-    // They are taken by the Space, which older apps give several tabs.
-    let with = match tabs(space).count() {
-        0 | 1 => String::new(),
-        n => format!(" It comes with {} more in its group.", n - 1),
-    };
-    if surface::confirmed(&format!("Take it over? They can no longer type into it.{with}"))? {
-        call("layout.takeover", json!({"space": space["id"]}))?;
+    eprintln!("{who} has {address}{}: you can watch, but what you type goes nowhere.", named_as(item));
+    if surface::confirmed("Take it over? They can no longer type into it.")? {
+        call("layout.takeover", json!({"item": item["id"]}))?;
     }
     Ok(())
 }
 
-/// The Space and tab showing the terminal at `address`, and who has it, if
-/// that is not the one asking.
-fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, &'a Value, String)> {
-    let shows = |t: &Value| {
-        let mut panes = Vec::new();
-        leaves(&t["root"], &mut panes);
-        panes.iter().any(|p| p["terminal"]["address"] == *address)
-    };
-    let (space, tab) = spaces(l).find_map(|s| tabs(s).find(|t| shows(t)).map(|t| (s, t)))?;
-    let owner = &l["owners"][space["id"].as_str().unwrap_or_default()];
+/// The entry showing the terminal at `address`, and who has it, if that is
+/// not the one asking.
+fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, String)> {
+    let item = items(l).find(|i| panes(i).iter().any(|p| p["terminal"]["address"] == *address))?;
+    let owner = &l["owners"][text(&item["id"])];
     if *owner == l["caller"] {
         return None;
     }
@@ -536,37 +465,51 @@ fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, &'a Value, Stri
         Some(_) => format!("Device {}\u{2026}", short_id(owner)),
         None => "That machine's user".into(),
     };
-    Some((space, tab, who))
+    Some((item, who))
 }
 
 fn done(l: Value, what: &str) -> Result<Out, RpcError> {
     Ok(Out { json: l, human: what.into() })
 }
 
-fn spaces(l: &Value) -> impl Iterator<Item = &Value> {
-    l["spaces"].as_array().into_iter().flatten()
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
 }
 
-fn tabs(s: &Value) -> impl Iterator<Item = &Value> {
-    s["tabs"].as_array().into_iter().flatten()
+fn items(l: &Value) -> impl Iterator<Item = &Value> {
+    l["items"].as_array().into_iter().flatten()
 }
 
-/// The panes of a tree that show a terminal.
-fn leaves<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
-    match node["children"].as_array().filter(|c| !c.is_empty()) {
-        Some(children) => children.iter().for_each(|c| leaves(c, out)),
-        None => out.push(node),
+/// The panes of an entry: the ends of its tree.
+fn panes(item: &Value) -> Vec<&Value> {
+    fn leaves<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+        match node["children"].as_array().filter(|c| !c.is_empty()) {
+            Some(children) => children.iter().for_each(|c| leaves(c, out)),
+            None => out.push(node),
+        }
     }
+    let mut out = Vec::new();
+    leaves(&item["root"], &mut out);
+    out
+}
+
+/// The address of a pane's terminal as people see it.
+fn address(pane: &Value) -> String {
+    shown_address(text(&pane["terminal"]["address"]))
+}
+
+fn live_address(t: &Value) -> String {
+    shown_address(text(&t["address"]))
+}
+
+/// ` "name"`, or nothing without one.
+fn named_as(item: &Value) -> String {
+    let name = shown(&item["name"]);
+    if name.is_empty() { name } else { format!(" \"{name}\"") }
 }
 
 fn short_id(id: &Value) -> String {
     shown(id).chars().take(8).collect()
-}
-
-/// Text from a layout as a terminal may print it: whoever named a Space, a
-/// tab or a pane may be on another device, and must not drive this terminal.
-fn shown(text: &Value) -> String {
-    text.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Whether `given` names this: its name, or the start of its id (any case).
@@ -583,208 +526,115 @@ fn named(what: &str, given: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// The one match, or why there is none.
-fn one<'a, T>(found: Vec<(&'a Value, T)>, what: &str, given: &str) -> Result<(&'a Value, T), RpcError> {
-    named(what, given)?;
-    let see = if matches!(what, "Space" | "tab") { "space ls" } else { "ls" };
-    match found.len() {
-        1 => Ok(found.into_iter().next().unwrap()),
-        0 => Err(RpcError::new("not_found", format!("no {what} is {given}"), format!("see `{CLI_NAME} {see}`"))),
-        _ => Err(RpcError::new(
-            "ambiguous",
-            format!("{given} names several {what}s"),
-            format!("give more of the id (see `{CLI_NAME} space ls`)"),
-        )),
-    }
+fn ambiguous(given: &str, addresses: &[&str]) -> RpcError {
+    RpcError::new("ambiguous", format!("{given} names {}", addresses.join(" and ")), "give the address")
 }
 
-fn find_space<'a>(l: &'a Value, given: &str) -> Result<&'a Value, RpcError> {
-    let found = spaces(l).filter(|s| names_it(s, "name", given)).map(|s| (s, ())).collect();
-    one(found, "Space", given).map(|(s, ())| s)
-}
-
-/// The Space of a terminal in the devices' list, and the address it was found
-/// by: an address first; else a name, as `ls` shows it (`live`) or as devices
-/// do (its pane's, its tab's or its Space's); or the start of an id.
-fn find_terminal<'a>(l: &'a Value, live: &Value, given: &str) -> Result<(&'a Value, String), RpcError> {
+/// The entry holding a terminal, and the address it was found by: an address
+/// first; else a name, as `ls` shows it (`live`) or as devices do (its
+/// pane's or its entry's); or the start of an id.
+fn find_terminal<'a>(l: &'a Value, live: &[Value], given: &str) -> Result<(&'a Value, String), RpcError> {
     named("terminal", given)?;
-    let address = |t: &Value| shown_pane(t["address"].as_str().unwrap_or_default());
-    let live: Vec<&Value> = live.as_array().into_iter().flatten().collect();
-    let mut panes = Vec::new();
-    for s in spaces(l) {
-        for t in tabs(s) {
-            let mut leaf = Vec::new();
-            leaves(&t["root"], &mut leaf);
-            panes.extend(leaf.into_iter().map(|p| (s, t, p, address(&p["terminal"]))));
-        }
-    }
+    let listed: Vec<(&Value, &Value, String)> =
+        items(l).flat_map(|i| panes(i).into_iter().map(move |p| (i, p, address(p)))).collect();
     let unlisted = |a: &str| {
-        let hint = "no device has it: anyone can type into it already";
+        let hint = format!("anyone can type into it; {CLI_NAME} show {a} puts it in the list");
         RpcError::new("not_found", format!("{a} is not in the devices' list"), hint)
     };
-    let wanted = shown_pane(given);
-    if let Some((s, _, _, a)) = panes.iter().find(|(.., a)| *a == wanted) {
-        return Ok((*s, a.clone()));
+    let wanted = shown_address(given);
+    if let Some((i, _, a)) = listed.iter().find(|(.., a)| *a == wanted) {
+        return Ok((*i, a.clone()));
     }
-    if live.iter().any(|t| address(t) == wanted) {
+    if live.iter().any(|t| live_address(t) == wanted) {
         return Err(unlisted(&wanted));
     }
-    let called: Vec<String> = live.iter().filter(|t| t["name"] == given).map(|t| address(t)).collect();
-    // The most exact match of each Space, then what no Space shows.
+    let called: Vec<String> = live.iter().filter(|t| t["name"] == given).map(live_address).collect();
+    // The most exact match of each entry, then what no entry shows.
     let mut found: Vec<(&Value, String)> = Vec::new();
-    let exact = panes.iter().filter(|(_, _, p, a)| called.contains(a) || names_it(p, "displayName", given));
-    let wider = panes.iter().filter(|(s, t, ..)| names_it(t, "name", given) || names_it(s, "name", given));
-    for (s, _, _, a) in exact.chain(wider) {
-        if !found.iter().any(|(f, _)| f["id"] == s["id"]) {
-            found.push((*s, a.clone()));
+    let exact = listed.iter().filter(|(_, p, a)| called.contains(a) || names_it(p, "displayName", given));
+    let wider = listed.iter().filter(|(i, ..)| names_it(i, "name", given));
+    for (i, _, a) in exact.chain(wider) {
+        if !found.iter().any(|(f, _)| f["id"] == i["id"]) {
+            found.push((*i, a.clone()));
         }
     }
-    let hidden: Vec<&String> = called.iter().filter(|a| !panes.iter().any(|(.., p)| p == *a)).collect();
+    let hidden: Vec<&String> = called.iter().filter(|a| !listed.iter().any(|(.., p)| p == *a)).collect();
     match (found.len(), hidden.as_slice()) {
         (1, []) => Ok(found.remove(0)),
         (0, [a]) => Err(unlisted(a)),
         (0, []) => Err(RpcError::new("not_found", format!("no terminal is {given}"), format!("see `{CLI_NAME} ls`"))),
         _ => {
             let all: Vec<&str> = found.iter().map(|(_, a)| a).chain(hidden).map(String::as_str).collect();
-            Err(RpcError::new("ambiguous", format!("{given} names {}", all.join(" and ")), "give the address"))
+            Err(ambiguous(given, &all))
         }
     }
 }
 
-/// A given pane address as people see it (on another machine, `box/t7`).
-fn shown_pane(given: &str) -> String {
+/// An address here as people see it (on another machine, `box/t7`).
+fn shown_address(given: &str) -> String {
     #[cfg(all(unix, feature = "nearshell"))]
     return crate::machine_link::shown_address(given);
     #[cfg(not(all(unix, feature = "nearshell")))]
     given.to_string()
 }
 
-/// A tab and its Space.
-fn find_tab<'a>(l: &'a Value, given: &str) -> Result<(&'a Value, &'a Value), RpcError> {
-    let found = spaces(l).flat_map(|s| tabs(s).filter(|t| names_it(t, "name", given)).map(move |t| (s, t))).collect();
-    one(found, "tab", given)
-}
-
-/// A pane that shows a terminal, and its tab.
-fn find_pane<'a>(l: &'a Value, names: &Names, given: &str) -> Result<(&'a Value, &'a Value), RpcError> {
-    let address = shown_pane(given);
-    let mut found = Vec::new();
-    for t in spaces(l).flat_map(tabs) {
-        let mut panes = Vec::new();
-        leaves(&t["root"], &mut panes);
-        for p in panes {
-            if names_it(p, "displayName", given) || names.address(&p["terminal"]) == address {
-                found.push((t, p));
-            }
+/// A pane, and the entry it is in.
+fn find_pane<'a>(l: &'a Value, given: &str) -> Result<(&'a Value, &'a Value), RpcError> {
+    named("pane", given)?;
+    let wanted = shown_address(given);
+    let all: Vec<(&Value, &Value)> = items(l).flat_map(|i| panes(i).into_iter().map(move |p| (i, p))).collect();
+    if let Some(one) = all.iter().find(|(_, p)| address(p) == wanted) {
+        return Ok(*one);
+    }
+    let found: Vec<_> = all.into_iter().filter(|(_, p)| names_it(p, "displayName", given)).collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(RpcError::new("not_found", format!("no pane is {given}"), format!("see `{CLI_NAME} ls`"))),
+        several => {
+            let all: Vec<String> = several.iter().map(|(_, p)| address(p)).collect();
+            Err(ambiguous(given, &all.iter().map(String::as_str).collect::<Vec<_>>()))
         }
     }
-    one(found, "pane", given)
-}
-
-/// How terminals are named here: this core's by address (a layout shows no
-/// other core's; one would read `core/address`).
-pub(super) struct Names {
-    here: String,
-}
-
-impl Names {
-    fn read(call: Call) -> Result<Names, RpcError> {
-        let here = call("server.status", json!({}))?["core"]["id"].as_str().unwrap_or_default().to_string();
-        Ok(Names { here })
-    }
-
-    fn address(&self, identity: &Value) -> String {
-        let (core, address) = (identity["coreID"].as_str().unwrap_or_default(), &identity["address"]);
-        let address = address.as_str().unwrap_or_default();
-        if core == self.here {
-            // Through -m, `here` is that machine's core: shown as `box/t7`.
-            #[cfg(all(unix, feature = "nearshell"))]
-            return crate::machine_link::shown_address(address);
-            #[cfg(not(all(unix, feature = "nearshell")))]
-            return address.into();
-        }
-        format!("{core}/{address}")
-    }
-}
-
-/// The layout for people: Spaces, their tabs, the panes' terminals.
-fn describe(l: &Value, names: &Names, only: Option<&Value>) -> String {
-    let mut out = Vec::new();
-    for s in spaces(l).filter(|s| only.is_none_or(|o| s["id"] == *o)) {
-        let owner = &l["owners"][s["id"].as_str().unwrap_or_default()];
-        let owner = if owner.is_string() { format!("  [device {}…]", short_id(owner)) } else { String::new() };
-        out.push(format!("{}  {}{owner}", shown(&s["name"]), short_id(&s["id"])));
-        for t in tabs(s) {
-            let zoom = if t["zoom"].is_string() { "  (zoomed)" } else { "" };
-            out.push(format!("  tab {}  {}{zoom}", shown(&t["name"]), short_id(&t["id"])));
-            let mut panes = Vec::new();
-            leaves(&t["root"], &mut panes);
-            for p in panes {
-                let name = if p["displayName"].is_string() {
-                    format!("  {}", shown(&p["displayName"]))
-                } else {
-                    String::new()
-                };
-                out.push(format!("    {}  {}{name}", short_id(&p["id"]), names.address(&p["terminal"])));
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push("no Spaces".into());
-    }
-    out.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn people_see_spaces_tabs_and_each_panes_terminal() {
-        let leaf = |id: &str, core: &str, address: &str| json!({"id": id, "terminal": {"coreID": core, "address": address, "createdMs": 1}, "children": [], "weights": []});
-        let mut logs = leaf("C2222222-0000", "here", "t4");
-        logs["displayName"] = "logs".into();
-        let root = json!({"id": "B0000000-0000", "axis": "horizontal", "weights": [1, 1],
-            "children": [leaf("C1111111-0000", "here", "t1"), logs]});
-        let l = json!({"version": 3, "owners": {"A0000000-0000": "0123456789abcdef"}, "spaces": [
-            {"id": "A0000000-0000", "name": "work", "tabs": [{"id": "D0000000-0000", "name": "", "generation": 1, "root": root, "zoom": "C1111111-0000"}]}
-        ]});
-        let names = Names { here: "here".into() };
-        assert_eq!(
-            describe(&l, &names, None),
-            "work  A0000000  [device 01234567…]\n  tab   D0000000  (zoomed)\n    C1111111  t1\n    C2222222  t4  logs"
-        );
-        assert_eq!(describe(&json!({"spaces": []}), &names, None), "no Spaces");
-        // No name drives the terminal it is printed on.
-        let evil = json!({"spaces": [{"id": "A0000000-0000", "name": "a\u{1b}]0;x\u{7}b", "tabs": [
-            {"id": "D0000000-0000", "name": "t\u{9b}2J", "root": {"id": "C0000000-0000", "displayName": "p\r\u{8}"}}]}]});
-        assert!(!describe(&evil, &names, None).contains(|c: char| c.is_control() && c != '\n'));
-        // Panes by address, name or id; Spaces by name or id, not by a short prefix.
-        assert_eq!(find_pane(&l, &names, "t4").unwrap().1["id"], "C2222222-0000");
-        assert_eq!(find_pane(&l, &names, "logs").unwrap().1["id"], "C2222222-0000");
-        assert_eq!(find_pane(&l, &names, "c111").unwrap().1["id"], "C1111111-0000");
-        assert!(find_space(&l, "a00").is_err());
-        assert_eq!(find_space(&l, "work").unwrap()["id"], "A0000000-0000");
-        for find in [find_space(&l, "").err(), find_tab(&l, " ").err(), find_pane(&l, &names, "").err()] {
-            assert_eq!(find.unwrap().kind, "usage", "an unset variable is no name");
-        }
+    fn item(id: &str, name: &str, address: &str) -> Value {
+        json!({"id": id, "name": name, "generation": 1,
+            "root": {"id": format!("P{id}"), "terminal": {"address": address}}})
     }
 
     #[test]
-    fn a_terminal_to_take_is_found_by_address_first_then_by_either_name() {
-        let space = |id: &str, name: &str, address: &str| {
-            json!({"id": id, "name": name, "tabs": [{"id": format!("D{id}"), "name": "",
-                "root": {"id": format!("P{id}"), "terminal": {"address": address}}}]})
-        };
-        // t2 is in no Space; a Space is called what t3 is; one is called `t1`.
-        let l = json!({"spaces": [space("A0000000", "work", "t1"), space("B0000000", "api", "t3"),
-            space("C0000000", "t1", "t4"), space("E0000000", "", "t5")]});
-        let live = json!([{"address": "t1", "name": "shell"}, {"address": "t2", "name": "api"},
-            {"address": "t3"}, {"address": "t4"}, {"address": "t5", "name": "loose"}, {"address": "t6", "name": "bg"}]);
-        let find =
-            |given: &str| find_terminal(&l, &live, given).map(|(s, a)| (s["id"].as_str().unwrap().to_string(), a));
+    fn a_pane_is_found_by_address_first_then_by_name_or_id() {
+        let mut logs = item("C2222222", "", "t4")["root"].clone();
+        logs["displayName"] = "logs".into();
+        let root = json!({"id": "B0000000", "children": [item("C1111111", "", "t1")["root"], logs]});
+        let mut other = item("E0000000", "api", "t5");
+        other["root"]["displayName"] = "t1".into(); // not the terminal t1
+        let l = json!({"items": [{"id": "A0000000", "name": "work", "root": root}, other]});
+        for (given, address) in [("t4", "t4"), ("logs", "t4"), ("pc111", "t1"), ("t1", "t1")] {
+            assert_eq!(find_pane(&l, given).unwrap().1["terminal"]["address"], address, "{given}");
+        }
+        assert_eq!(find_pane(&l, "").unwrap_err().kind, "usage", "an unset variable is no name");
+        assert_eq!(find_pane(&l, "work").unwrap_err().kind, "not_found");
+    }
+
+    #[test]
+    fn a_terminal_is_found_by_address_first_then_by_either_name() {
+        // t2 is in the background; an entry is called what t2 is; one is called `t1`.
+        let l = json!({"items": [item("A0000000", "work", "t1"), item("B0000000", "api", "t3"),
+            item("C0000000", "t1", "t4"), item("E0000000", "", "t5")]});
+        let live = [
+            json!({"address": "t1", "name": "shell"}),
+            json!({"address": "t2", "name": "api"}),
+            json!({"address": "t5", "name": "loose"}),
+            json!({"address": "t6", "name": "bg"}),
+        ];
+        let find = |given: &str| find_terminal(&l, &live, given).map(|(i, a)| (text(&i["id"]).to_string(), a));
         for (given, id, address) in [
-            ("t1", "A0000000", "t1"), // not the Space called t1
+            ("t1", "A0000000", "t1"), // not the entry called t1
             ("work", "A0000000", "t1"),
             ("shell", "A0000000", "t1"),
             ("loose", "E0000000", "t5"),
@@ -803,26 +653,46 @@ mod tests {
     }
 
     #[test]
-    fn a_space_is_held_by_whoever_is_not_asking() {
-        let l = |owner: Value, caller: Value| {
-            json!({"caller": caller, "owners": {"S1": owner}, "spaces": [{"id": "S1", "name": "work",
-                "tabs": [{"root": {"terminal": {"address": "t3"}}}]}]})
-        };
-        let who = |l: Value, t: &str| held(&l, &json!(t)).map(|(.., who)| who);
+    fn a_terminal_is_held_by_whoever_is_not_asking() {
+        let l = |owner: Value, caller: Value| json!({"caller": caller, "owners": {"S1": owner}, "items": [item("S1", "work", "t3")]});
+        let who = |l: Value, t: &str| held(&l, &json!(t)).map(|(_, who)| who);
         let (phone, mac) = (json!("0123456789"), json!("abcdef"));
         // This machine's user: theirs unless a device took it.
         assert_eq!(who(l(Value::Null, Value::Null), "t3"), None);
         assert_eq!(who(l(phone.clone(), Value::Null), "t3").unwrap(), "Device 01234567\u{2026}");
-        assert_eq!(who(l(phone.clone(), Value::Null), "t4"), None, "in no Space: anyone's");
+        assert_eq!(who(l(phone.clone(), Value::Null), "t4"), None, "in the background: anyone's");
         // A device: only what it took.
         assert_eq!(who(l(mac.clone(), mac.clone()), "t3"), None);
         assert_eq!(who(l(Value::Null, mac.clone()), "t3").unwrap(), "That machine's user");
         assert_eq!(who(l(phone, mac), "t3").unwrap(), "Device 01234567\u{2026}");
     }
 
+    /// A core that still keeps Spaces: nothing is changed or started there,
+    /// attaching to what runs works, and `ls` says nothing about the list.
+    #[test]
+    fn a_core_without_the_list_is_told_apart_and_nothing_starts_there() {
+        let sent = std::cell::RefCell::new(vec![]);
+        let call = |method: &str, _: Value| {
+            sent.borrow_mut().push(method.to_string());
+            Ok(match method {
+                "layout.get" => json!({"version": 1, "spaces": [], "unplaced": [], "owners": {}}),
+                _ => json!({"terminals": [{"address": "t1", "state": "live"}]}),
+            })
+        };
+        let kind = |r: Result<Out, RpcError>| r.err().unwrap().kind;
+        assert_eq!(kind(takeover("t1".into(), &call)), "core_outdated");
+        assert_eq!(kind(rename("t1".into(), "x".into(), &call)), "core_outdated");
+        assert_eq!(kind(close("t1".into(), false, &call)), "core_outdated");
+        assert_eq!(new_terminal(None, json!({}), false, &call).unwrap_err().kind, "core_outdated");
+        let mut rows = json!({"terminals": [{"address": "t1", "state": "live"}]});
+        place_rows(&mut rows, &call);
+        assert!(rows["terminals"][0].get("item").is_none());
+        assert!(sent.borrow().iter().all(|m| ["layout.get", "terminal.list"].contains(&m.as_str())), "{sent:?}");
+    }
+
     /// A core that starts the terminal but cannot show it.
     #[test]
-    fn a_terminal_no_space_could_show_is_ended_or_named() {
+    fn a_terminal_no_device_could_show_is_ended_or_named() {
         use std::cell::RefCell;
         let tried = |kind: &'static str, killable: bool| {
             let calls = RefCell::new(Vec::new());

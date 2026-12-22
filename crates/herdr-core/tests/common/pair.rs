@@ -75,6 +75,12 @@ impl Core {
         c
     }
 
+    /// A call of this machine's own user.
+    pub fn rpc(&self, method: &str, params: Value) -> Result<Value, herdr_core::rpc::RpcError> {
+        let stream = herdr_core::platform::connect(&self.root.join("run/c.sock")).unwrap();
+        herdr_core::client::call(&stream, method, params)
+    }
+
     pub fn run(&self, args: &[&str]) -> Output {
         self.cmd().args(args).output().unwrap()
     }

@@ -15,8 +15,6 @@ use std::io::{IsTerminal, Read};
 
 mod file;
 #[cfg(feature = "nearshell")]
-mod flat;
-#[cfg(feature = "nearshell")]
 mod layout;
 #[cfg(not(feature = "nearshell"))]
 mod machine;
@@ -112,19 +110,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _rest: Vec<String>,
     },
-    /// Spaces: groups of tabs of terminals, here and on machines.
-    #[cfg(feature = "nearshell")]
-    Space {
-        #[command(subcommand)]
-        action: layout::SpaceCmd,
-    },
-    /// Tabs of a Space.
-    #[cfg(feature = "nearshell")]
-    Tab {
-        #[command(subcommand)]
-        action: layout::TabCmd,
-    },
-    /// Panes of a tab: each shows a terminal.
+    /// Panes of a terminal in the list: each shows a program.
     #[cfg(feature = "nearshell")]
     Pane {
         #[command(subcommand)]
@@ -135,8 +121,40 @@ enum Cmd {
     #[cfg(feature = "nearshell")]
     Takeover {
         /// The terminal: its address, a name (as `ls` or your devices show
-        /// it), or the start of its id. Others in its group come with it.
+        /// it), or the start of its id.
         terminal: String,
+    },
+    /// Rename a terminal in the list your devices show.
+    #[cfg(feature = "nearshell")]
+    Rename {
+        /// The terminal: its address, a name, or the start of its id.
+        terminal: String,
+        /// Its new name (empty: named after its folder again).
+        name: String,
+    },
+    /// Close a terminal in the list: the programs in all its panes end.
+    #[cfg(feature = "nearshell")]
+    Close {
+        /// The terminal: its address, a name, or the start of its id.
+        terminal: String,
+    },
+    /// Move a terminal in the list (default: to the end).
+    #[cfg(feature = "nearshell")]
+    Mv {
+        /// The terminal: its address, a name, or the start of its id.
+        terminal: String,
+        /// The terminal it goes before.
+        #[arg(long)]
+        before: Option<String>,
+    },
+    /// Put a terminal that runs in the background in the list your devices show.
+    #[cfg(feature = "nearshell")]
+    Show {
+        /// The terminal: its address or its name.
+        terminal: String,
+        /// Its name in the list (default: its own, else its folder's).
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Start a program (default: the shell) in a new terminal your devices
     /// show too, and attach to it.
@@ -430,14 +448,6 @@ fn interactive(json: bool) -> bool {
 /// A call's result as the core gave it: its addresses are the core's own,
 /// ready for the next call.
 fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
-    #[cfg(feature = "nearshell")]
-    if method.starts_with("layout.") {
-        return flat::layout(method, params, &|method, params| request(paths, method, params));
-    }
-    request(paths, method, params)
-}
-
-fn request(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
     let stream = client::connect_or_start(paths)?;
     client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
 }
@@ -717,7 +727,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json, human }
         }
         Cmd::Ls(p) => {
+            #[cfg(not(feature = "nearshell"))]
             let r = call("terminal.list", to(&p))?;
+            #[cfg(feature = "nearshell")]
+            let r = {
+                let mut r = raw("terminal.list", to(&p))?;
+                layout::place_rows(&mut r, &raw);
+                for_people(r)
+            };
             let human = table(&r);
             let rows: Vec<Value> = r["terminals"].as_array().into_iter().flatten().map(short).collect();
             let mut json = json!({"terminals": rows, "hidden_finished": r["hidden_finished"]});
@@ -937,13 +954,17 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         #[cfg(feature = "nearshell")]
         Cmd::Machine { .. } => return crate::api::no_machines().map(|()| None),
         #[cfg(feature = "nearshell")]
-        Cmd::Space { action } => layout::space(action, &raw)?,
-        #[cfg(feature = "nearshell")]
-        Cmd::Tab { action } => layout::tab(action, &raw)?,
-        #[cfg(feature = "nearshell")]
         Cmd::Pane { action } => layout::pane(action, &raw)?,
         #[cfg(feature = "nearshell")]
         Cmd::Takeover { terminal } => layout::takeover(terminal, &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Rename { terminal, name } => layout::rename(terminal, name, &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Close { terminal } => layout::close(terminal, interactive(json) && surface::can_ask(), &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Mv { terminal, before } => layout::mv(terminal, before, &raw)?,
+        #[cfg(feature = "nearshell")]
+        Cmd::Show { terminal, name } => layout::show(terminal, name, &raw)?,
         #[cfg(feature = "nearshell")]
         Cmd::Open { name, bg: true, run } => layout::open_bg(name, run, json, &raw)?,
         #[cfg(feature = "nearshell")]
@@ -1316,19 +1337,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     #[cfg(not(feature = "nearshell"))]
     ("machine rm", "machine.rm"),
     #[cfg(feature = "nearshell")]
-    ("space ls", "layout.get"),
-    #[cfg(feature = "nearshell")]
     ("open", "layout.create"),
     #[cfg(feature = "nearshell")]
-    ("space new", "layout.create"),
-    #[cfg(feature = "nearshell")]
-    ("space rename", "layout.apply"),
-    #[cfg(feature = "nearshell")]
-    ("space rm", "layout.close"),
-    #[cfg(feature = "nearshell")]
-    ("space take", "layout.takeover"),
-    #[cfg(feature = "nearshell")]
     ("takeover", "layout.takeover"),
+    #[cfg(feature = "nearshell")]
+    ("rename", "layout.apply"),
+    #[cfg(feature = "nearshell")]
+    ("close", "layout.close"),
+    // `ls` says which entry of the devices' list shows each terminal.
+    #[cfg(feature = "nearshell")]
+    ("ls", "layout.get"),
 ];
 /// Methods without a command: handshake, opaque document storage, the
 /// pieces of a put between cores, and history read in segments (framed only).
