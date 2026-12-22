@@ -20,7 +20,8 @@ Terminals
   keep <t> [--off]            replace lost programs with a shell (also run --keep)
                               signal death recovers too; streams end on loss, reattach
 
-Your devices' list (ls says under LIST where a terminal is, or background)
+Your devices' list (ls says under LIST where a terminal is: #<place> and name, and
+which device has it; or background. --json adds the pane's id)
   show <t>                    put one from the background in the list (--name N)
   rename <t> <name>           its name there
   mv <t> [--before <t>]       its place there

@@ -328,7 +328,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 - `close <终端>`：结束该项全部 pane 的程序，人用时先问并写明有几个 pane；带读到的 `generation`，问完之后变了就重读再问。
 - `show <终端> [--name N]`：把后台终端放进列表末尾，名字默认取它自己的名字；已在列表里则什么也不做。
 - `pane out <pane> [--name N]`：把多个 pane 之一拆成自己的一项，紧跟在原项后面。
-- `nhc ls` 的 LIST 列与 JSON 的 `item`（`{id, name}`）说明每个活终端在哪一项；后台的写 `background`、JSON 为 `null`；core 较旧、暂时读不出列表，或终端正在关闭、刚启动时没有这个字段。
+- `nhc ls` 的 LIST 列说明每个活终端在哪一项：`#<列表中的位置> <项名> <pane 名>`，没有名字的部分省略，被设备接管时再加 `[device <指纹前 8 位>…]`；后台的写 `background`。JSON 的 `item` 为 `{id, name, place, owner, pane: {id, name, zoomed}}`：`place` 从 1 数，`owner` 是接管它的设备指纹，`null` 为本机用户；后台的为 `null`。行的顺序仍按地址与父子关系，不按列表。core 较旧、暂时读不出列表，或终端正在关闭、刚启动时没有这个字段。
 - 旧 core（没有列表，经 `-m` 才会遇到）：以上命令返回 `core_outdated` 并提示怎样更新那台机器，什么也不改、不启动；`ls`、`attach` 等照常。
 
 ## core 不管理机器

@@ -257,6 +257,8 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     assert_eq!(p.ends().0, 0);
     let owners = || layout(&w.boxed)["owners"].as_object().unwrap().len();
     assert_eq!(owners(), 1);
+    let (_, text) = person(&w.boxed, &["ls"]).ends();
+    assert!(text.contains("#1 work [device "), "{text}");
     let mut p = person(&w.mac, &["-m", "box", "attach", "t1"]);
     p.types("echo again-$((40+2))\r").sees("again-42").types("\x1c").sees("[detached");
     let (_, text) = p.ends();
@@ -560,11 +562,14 @@ fn the_list_is_shown_renamed_moved_and_closed_from_the_command_line() {
     s.json(&["run", "--bg", "--name", "job", "cat"]);
     // ls says where each is, to people and to programs.
     let (_, text) = person(&s, &["ls"]).ends();
-    assert!(text.contains("LIST") && text.contains("web") && text.contains("background"), "{text}");
+    assert!(text.contains("#1 web") && text.contains("#2 api") && text.contains("background"), "{text}");
     let rows = s.json(&["ls"])["terminals"].clone();
     let row = |t: &str| rows.as_array().unwrap().iter().find(|r| r["address"] == t).unwrap()["item"].clone();
     assert_eq!((&row("t1")["name"], row("t3")), (&json!("web"), Value::Null));
-    assert_eq!(row("t1")["id"], layout(&s)["items"][0]["id"]);
+    let l = layout(&s);
+    let first = json!({"id": l["items"][0]["id"], "name": "web", "place": 1, "owner": null,
+        "pane": {"id": l["items"][0]["root"]["id"], "name": null, "zoomed": false}});
+    assert_eq!(row("t1"), first);
 
     let (e, _) = error(s.cmd().args(["--json", "rename", "t3", "x"]).output().unwrap());
     assert!(e["kind"] == "not_found" && e["hint"].as_str().unwrap().contains("nhc show t3"), "{e}");

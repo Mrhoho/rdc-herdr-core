@@ -87,15 +87,23 @@ pub(super) fn shown(v: &Value) -> String {
     v.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect()
 }
 
-/// Which entry of the devices' list shows it, by name (Nearshell's `ls`
-/// says so); empty where that is not known.
+/// Which entry of the devices' list shows it (Nearshell's `ls` says so): its
+/// place and name, its pane's name, and the device that has it, if one does;
+/// empty where that is not known.
 fn listed(t: &Value) -> String {
     match t.get("item") {
         None => String::new(),
         Some(Value::Null) => "background".into(),
         Some(item) => {
             let name = shown(&item["name"]);
-            if name.is_empty() { shown(&item["id"]).chars().take(8).collect() } else { name }
+            let pane = shown(&item["pane"]["name"]);
+            let owner: String = shown(&item["owner"]).chars().take(8).collect();
+            let mut parts = vec![format!("#{}", item["place"])];
+            parts.extend([name, pane].into_iter().filter(|p| !p.is_empty()));
+            if !owner.is_empty() {
+                parts.push(format!("[device {owner}\u{2026}]"));
+            }
+            parts.join(" ")
         }
     }
 }

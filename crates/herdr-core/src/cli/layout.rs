@@ -219,8 +219,8 @@ pub(super) fn mv(terminal: String, before: Option<String>, call: Call) -> Result
     })
 }
 
-/// `close <terminal>`: every program in it ends. A person is asked when it
-/// holds more than one: they named one terminal.
+/// `close <terminal>`: every program in it ends. A person is asked first, and
+/// told how many panes that is: they named one terminal.
 pub(super) fn close(terminal: String, ask: bool, call: Call) -> Result<Out, RpcError> {
     let live = live(call)?;
     let mut tries = 0;
@@ -278,17 +278,24 @@ pub(super) fn show(terminal: String, name: Option<String>, call: Call) -> Result
 }
 
 /// Where each live terminal is, on `rows` of `terminal.list`: `item` is the
-/// list's entry that shows it, or null in the background. A core that has no
-/// such list leaves the rows as they are.
+/// list's entry that shows it, with its place (from 1), the pane, and the
+/// device that has it (null: that machine's user); or null in the background.
+/// A core that has no such list leaves the rows as they are.
 pub(super) fn place_rows(rows: &mut Value, call: Call) {
     let Ok(l) = list(call) else { return };
     for t in rows["terminals"].as_array_mut().into_iter().flatten().filter(|t| t["state"] == "live") {
-        let item = items(&l).find(|i| panes(i).iter().any(|p| p["terminal"]["address"] == t["address"]));
+        let item = items(&l).zip(1..).find_map(|(item, place)| {
+            let pane = panes(item).into_iter().find(|p| p["terminal"]["address"] == t["address"])?;
+            Some(
+                json!({"id": item["id"], "name": item["name"], "place": place, "owner": l["owners"][text(&item["id"])],
+                "pane": {"id": pane["id"], "name": pane["displayName"], "zoomed": item["zoom"] == pane["id"]}}),
+            )
+        });
         // One that is closing, or began just now, is in neither.
         if item.is_none() && !l["background"].as_array().into_iter().flatten().any(|b| b["address"] == t["address"]) {
             continue;
         }
-        t["item"] = item.map(|i| json!({"id": i["id"], "name": i["name"]})).unwrap_or_default();
+        t["item"] = item.unwrap_or_default();
     }
 }
 
@@ -434,8 +441,8 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     // Whether there is a terminal to attach to: attaching would fail the same.
     let t = call("terminal.get", json!({"terminal": terminal}))?;
     // The rest is only for the question. A core that cannot say who has it
-    // (another version's, or one that cannot read its list) is attached to without one, and drops what may not
-    // be typed as ever.
+    // (another version's, or one that cannot read its list) is attached to
+    // without asking; it drops what may not be typed, as ever.
     let l = match list(call) {
         Ok(l) => l,
         Err(e) if e.kind == "unavailable" => return Err(e), // the connection ended
@@ -691,6 +698,43 @@ mod tests {
         place_rows(&mut rows, &call);
         assert!(rows["terminals"][0].get("item").is_none());
         assert!(sent.borrow().iter().all(|m| ["layout.get", "terminal.list"].contains(&m.as_str())), "{sent:?}");
+    }
+
+    /// Closing ends programs: only what was read (and asked about) is closed,
+    /// and it is read again where that changed.
+    #[test]
+    fn a_terminal_is_closed_as_it_was_read_or_read_again() {
+        let sent = std::cell::RefCell::new(vec![]);
+        let call = |method: &str, p: Value| match method {
+            "layout.get" => {
+                let mut i = item("A0000000", "work", "t1");
+                i["generation"] = json!(3 + sent.borrow().len());
+                Ok(json!({"items": [i]}))
+            }
+            "layout.close" => {
+                sent.borrow_mut().push(p["expected"].clone());
+                if sent.borrow().len() == 1 { Err(RpcError::new("conflict", "", "")) } else { Ok(json!({})) }
+            }
+            _ => Ok(json!({"terminals": [{"address": "t1", "state": "live"}]})),
+        };
+        assert!(close("t1".into(), false, &call).is_ok());
+        let expected = |generation: u64| json!([{"id": "A0000000", "generation": generation}]);
+        assert_eq!(sent.into_inner(), [expected(3), expected(4)]);
+    }
+
+    /// `ls` says who has a terminal and where it is, and nothing about one
+    /// that is neither in the list nor in the background (it is closing).
+    #[test]
+    fn ls_says_where_a_terminal_is_and_who_has_it() {
+        let l = json!({"items": [item("A0000000", "", "t1"), item("B0000000", "web", "t2")],
+            "background": [{"address": "t3"}], "owners": {"B0000000": "0123456789"}});
+        let mut rows = json!({"terminals": [{"address": "t2", "state": "live"}, {"address": "t3", "state": "live"},
+            {"address": "t4", "state": "live"}, {"address": "t1", "state": "finished"}]});
+        place_rows(&mut rows, &|_, _| Ok(l.clone()));
+        let rows = rows["terminals"].as_array().unwrap();
+        assert_eq!((&rows[0]["item"]["place"], &rows[0]["item"]["owner"]), (&json!(2), &json!("0123456789")));
+        assert_eq!(rows[1].get("item"), Some(&Value::Null));
+        assert!(rows[2].get("item").is_none() && rows[3].get("item").is_none());
     }
 
     /// A core that starts the terminal but cannot show it.
