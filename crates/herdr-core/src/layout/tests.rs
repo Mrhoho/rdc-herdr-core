@@ -162,7 +162,7 @@ mod reconciling {
         }
     }
     fn seen(identity: Identity, live: bool, parent: Option<&str>, cwd: Option<&str>) -> Seen {
-        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from), pane: false, app: false }
+        Seen { identity, live, parent: parent.map(String::from), cwd: cwd.map(String::from), pane: None, app: false }
     }
     fn world<'a>(terminals: Vec<Seen>) -> World<'a> {
         World { here: "hub", home: "/home/me", terminals }
@@ -224,11 +224,11 @@ mod reconciling {
         ]);
         let mut w = w;
         // t6 was started for a pane of its own: that call places it.
-        w.terminals.push(Seen { pane: true, ..seen(id("hub", 6), true, Some("t1"), None) });
+        w.terminals.push(Seen { pane: Some(String::new()), ..seen(id("hub", 6), true, Some("t1"), None) });
         // Below a terminal placed by hand but not started by the app,
         // helpers here stay in the background (as the app's directory leaves them).
         let mut by_hand = w.terminals.iter().map(|s| Seen { app: false, ..s.clone() }).collect::<Vec<_>>();
-        by_hand.retain(|s| !s.pane);
+        by_hand.retain(|s| s.pane.is_none());
         let mut untouched = d.clone();
         assert!(!reconcile(&mut untouched, &[], &world(by_hand), &mut ids()));
         // t5 is closing: never placed again.

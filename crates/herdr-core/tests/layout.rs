@@ -814,6 +814,9 @@ fn a_list_that_cannot_be_read_for_a_while_is_waited_for() {
         ] {
             assert_eq!(phone.call(method, params)["error"]["data"]["kind"], "layout_unavailable", "{method}");
         }
+        // Only this machine's own user asks for this one.
+        let released = Conn::new(&s).call(1, "layout.release", json!({"device": DEVICE}));
+        assert_eq!(released["error"]["data"]["kind"], "layout_unavailable", "{released}");
     };
     refused(&mut phone);
     // By address everything works, for a device too.

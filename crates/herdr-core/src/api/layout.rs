@@ -1,8 +1,9 @@
 use super::*;
 use crate::layout::edit::{Conflict, Edit, Operation};
-use crate::layout::load::{self, FILE, Live};
+use crate::layout::load::{self, FILE};
 use crate::layout::model::{Background, Document, Error, Identity};
 use crate::layout::owners::Owners;
+use crate::layout::reconcile::Seen;
 use crate::layout::store::Layout;
 use crate::paths::write_atomic;
 use crate::runtime::State;
@@ -21,23 +22,30 @@ pub(crate) fn load(
     reg: &crate::terminals::Registry,
 ) -> Option<Layout> {
     let app = docs.get(APP_DOCUMENT).cloned().unwrap_or_default();
-    load::load(state, core_id, (&app.value, app.version), &live(core_id, reg))
+    load::load(state, core_id, (&app.value, app.version), &seen(core_id, reg))
 }
 
 /// The layout document of apps that kept it themselves.
 const APP_DOCUMENT: &str = "nearshell.layout";
 
-/// The live terminals, oldest first.
-fn live(core_id: &str, reg: &crate::terminals::Registry) -> Vec<Live> {
-    let live = reg.terminals.values().filter(|t| t.is_live()).map(|t| Live {
+/// The terminals here as the layout sees them, oldest first.
+fn seen(core_id: &str, reg: &crate::terminals::Registry) -> Vec<Seen> {
+    let seen = reg.terminals.values().map(|t| Seen {
         identity: identity(core_id, t),
+        live: t.is_live(),
+        parent: t.parent.clone().filter(|p| !p.contains('/')),
+        // Where its program works now, else last did, else started.
+        cwd: [t.foreground.as_ref().map(|f| &f.cwd), t.last_cwd.as_ref(), Some(&t.cwd)]
+            .into_iter()
+            .flatten()
+            .find(|c| crate::platform::is_absolute_folder(c))
+            .map(|c| crate::platform::long_path(c)),
         pane: t.labels.get(PANE_LABEL).cloned(),
-        listed: for_layout(t),
-        helper: t.parent.is_some() && !t.labels.contains_key(PANE_LABEL),
+        app: for_layout(t),
     });
-    let mut live: Vec<Live> = live.collect();
-    live.sort_by_key(|t| t.identity.created_ms);
-    live
+    let mut seen: Vec<Seen> = seen.collect();
+    seen.sort_by_key(|t| t.identity.created_ms);
+    seen
 }
 
 /// Reads a layout file that could not be read before, and takes it. Whether
@@ -48,8 +56,8 @@ fn read_again(core: &Core) -> bool {
         return true;
     }
     let app = st.docs.get(APP_DOCUMENT).cloned().unwrap_or_default();
-    let live = live(&core.info.id, &st.reg);
-    let Ok(layout) = load::attempt(&core.paths.state, &core.info.id, (&app.value, app.version), &live) else {
+    let terminals = seen(&core.info.id, &st.reg);
+    let Ok(layout) = load::attempt(&core.paths.state, &core.info.id, (&app.value, app.version), &terminals) else {
         return false;
     };
     let _ = writeln!(io::stderr(), "core: layout_read_again items={}", layout.doc.items.len());
@@ -504,29 +512,11 @@ fn background_changed(core: &Core) {
 const APP_LABEL: (&str, &str) = ("nearshell.owner", "nearshell");
 
 fn follow_terminals(core: &Core) {
-    use crate::layout::reconcile::{Seen, World, reconcile, take_out_ended};
+    use crate::layout::reconcile::{World, reconcile, take_out_ended};
     let mut st = core.lock();
     let st = &mut *st;
-    let seen: Vec<Seen> = st
-        .reg
-        .terminals
-        .values()
-        .map(|t| Seen {
-            identity: identity(&core.info.id, t),
-            live: t.is_live(),
-            parent: t.parent.clone().filter(|p| !p.contains('/')),
-            // Where its program works now, else last did, else started.
-            cwd: [t.foreground.as_ref().map(|f| &f.cwd), t.last_cwd.as_ref(), Some(&t.cwd)]
-                .into_iter()
-                .flatten()
-                .find(|c| crate::platform::is_absolute_folder(c))
-                .map(|c| crate::platform::long_path(c)),
-            pane: t.labels.contains_key(PANE_LABEL),
-            app: for_layout(t),
-        })
-        .collect();
     let home = crate::platform::long_path(&crate::platform::home());
-    let world = World { here: &core.info.id, home: &home, terminals: seen };
+    let world = World { here: &core.info.id, home: &home, terminals: seen(&core.info.id, &st.reg) };
     let mut doc = st.layout.doc.clone();
     if !reconcile(&mut doc, &st.layout.closing, &world, &mut new_uuid) {
         return;
@@ -699,6 +689,7 @@ pub(super) async fn layout_release(call: Ctx<'_>, p: LayoutReleaseParams) -> Res
         return Err(RpcError::new("denied", "only this machine's own user releases a device", ""));
     }
     let mut st = call.lock();
+    check_read(&st)?;
     if st.owners.release(&p.device) {
         owners_changed(call, &mut st);
     }

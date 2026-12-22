@@ -8,7 +8,7 @@
 //! would take its items for the real ones, and forget what they keep of those.
 use super::convert::OldLayout;
 use super::model::*;
-use super::reconcile::{only_here, prune};
+use super::reconcile::{Seen, by_address, join, only_here, prune};
 use super::store::Layout;
 use crate::paths::write_atomic;
 use serde::de::DeserializeOwned;
@@ -20,23 +20,13 @@ use std::path::Path;
 pub const FILE: &str = "items.json";
 const OLD_FILE: &str = "layout.json";
 const BAD_FILE: &str = "items.json.bad";
+/// Where a bad file goes when something that cannot be removed has that name.
+const BAD_FILE_TOO: &str = "items.json.bad.2";
 
 /// How often a start reads a file that cannot be read just now, and how long
 /// it waits between (ms).
 const TRIES: u32 = 5;
 const WAIT: u64 = 100;
-
-/// A live terminal, as far as its labels and parent say where it belongs.
-pub struct Live {
-    pub identity: Identity,
-    /// The pane it was started for, if a label names one.
-    pub pane: Option<String>,
-    /// Started for the layout: a list made again from the terminals shows it.
-    pub listed: bool,
-    /// Started by another terminal, and not for a pane: it joins that one's
-    /// item when the layout is next reconciled.
-    pub helper: bool,
-}
 
 enum Found<T> {
     Missing,
@@ -54,12 +44,12 @@ struct Old {
 }
 
 /// `app`: the app's layout document and its version, for cores so old that
-/// the app kept the layout. `live`: oldest first. None: a file cannot be
+/// the app kept the layout. `terminals`: oldest first. None: a file cannot be
 /// read just now, and `attempt` is to be called again later.
-pub fn load(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> Option<Layout> {
+pub fn load(state: &Path, core_id: &str, app: (&Value, u64), terminals: &[Seen]) -> Option<Layout> {
     let mut tries = 1;
     let why = loop {
-        match attempt(state, core_id, app, live) {
+        match attempt(state, core_id, app, terminals) {
             Ok(layout) => return Some(layout),
             Err(_) if tries < TRIES => {
                 tries += 1;
@@ -74,7 +64,7 @@ pub fn load(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> O
 
 /// As `load`, once; an error where a file cannot be read just now, with
 /// nothing written.
-pub fn attempt(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -> Result<Layout, io::ErrorKind> {
+pub fn attempt(state: &Path, core_id: &str, app: (&Value, u64), terminals: &[Seen]) -> Result<Layout, io::ErrorKind> {
     let read = match read::<Layout>(&state.join(FILE)) {
         Found::Unread(why) => return Err(why),
         Found::Read(l) if l.doc.validate().is_err() => Found::Bad,
@@ -89,7 +79,7 @@ pub fn attempt(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -
         // An older core has run since: what it added comes in too.
         (Found::Read(mut l), Old { version: Some(v), list, .. }) if l.converted != Some(v) => {
             if let Some((doc, closing)) = list {
-                add(&mut l, doc, closing, live);
+                add(&mut l, doc, closing, terminals);
                 log(format_args!("layout_merged items={}", l.doc.items.len()));
             }
             l.converted = Some(v);
@@ -105,13 +95,13 @@ pub fn attempt(state: &Path, core_id: &str, app: (&Value, u64), live: &[Live]) -
             let version_now = version.unwrap_or(0).saturating_add(u64::from(found));
             (Layout { version: version_now, doc, closing, converted: version }, found)
         }
-        (Found::Missing, Old { version, .. }) => (rebuilt(live, version, Vec::new(), "old_unreadable"), true),
+        (Found::Missing, Old { version, .. }) => (rebuilt(terminals, version, Vec::new(), "old_unreadable"), true),
         (Found::Bad, Old { version, list, .. }) => {
             // The bad file keeps a name of its own; it is replaced only then,
             // so a stop at any point finds one of the two under `FILE`.
             set_aside(state).map_err(|e| e.kind())?;
             let closing = list.map(|(_, closing)| closing).unwrap_or_default();
-            (rebuilt(live, version, closing, "unreadable"), true)
+            (rebuilt(terminals, version, closing, "unreadable"), true)
         }
         (Found::Unread(why), _) => return Err(why),
     };
@@ -155,22 +145,26 @@ fn read_old(state: &Path, core_id: &str, (app, app_version): (&Value, u64)) -> O
 }
 
 fn set_aside(state: &Path) -> io::Result<()> {
-    let (from, to) = (state.join(FILE), state.join(BAD_FILE));
-    let _ = std::fs::remove_file(&to);
-    if from.is_dir() {
-        return std::fs::rename(&from, &to);
-    }
-    // A second name needs no room on a full disk.
-    std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+    let from = state.join(FILE);
+    let to = |name: &str| {
+        let to = state.join(name);
+        let _ = std::fs::remove_file(&to);
+        if from.is_dir() {
+            return std::fs::rename(&from, &to);
+        }
+        // A second name needs no room on a full disk.
+        std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+    };
+    to(BAD_FILE).or_else(|_| to(BAD_FILE_TOO))
 }
 
 /// Each terminal started for the layout in an item of its own, but those that
 /// were closing; splits, names and the order are lost. Helpers join again
 /// when the layout is next reconciled.
-fn rebuilt(live: &[Live], old_version: Option<u64>, closing: Vec<Identity>, reason: &str) -> Layout {
+fn rebuilt(terminals: &[Seen], old_version: Option<u64>, closing: Vec<Identity>, reason: &str) -> Layout {
     let version = old_version.unwrap_or(0).saturating_add(1);
     let mut layout = Layout { version, converted: old_version, closing, ..Default::default() };
-    for t in live.iter().filter(|t| t.listed && !layout.closing.contains(&t.identity)) {
+    for t in terminals.iter().filter(|t| t.live && t.app && !layout.closing.contains(&t.identity)) {
         alone(&mut layout.doc, &t.identity, t.pane.as_deref());
     }
     layout.doc.assign_colors();
@@ -220,20 +214,34 @@ fn made_id(kind: &str, identity: &Identity) -> String {
 }
 
 /// Adds what `layout` does not have yet; what it has stays as it is.
-fn add(layout: &mut Layout, mut doc: Document, closing: Vec<Identity>, live: &[Live]) {
+fn add(layout: &mut Layout, mut doc: Document, closing: Vec<Identity>, terminals: &[Seen]) {
     // Closed here, but that core shows it again: in use, not to be ended.
     layout.closing.retain(|t| !doc.identities().contains(&t));
     let known: HashSet<Identity> = layout.doc.identities().into_iter().chain(&layout.closing).cloned().collect();
     prune(&mut doc, |t| !known.contains(t));
     let mut ids: HashSet<String> = layout.doc.items.iter().filter_map(|i| i.was_space.clone()).collect();
+    let mut left: Vec<Identity> = Vec::new();
     for mut item in doc.items {
         item.was_space = item.was_space.filter(|id| ids.insert(id.clone()));
         let shown: Vec<Identity> = item.root.identities().into_iter().cloned().collect();
-        // Panes added to an item it already has (its ids are taken) stand
-        // alone; helpers are left for that item to take in.
+        // Panes added to an item it already has: its ids are taken.
         if !push(&mut layout.doc, item) {
-            let helper = |t: &&Identity| live.iter().any(|l| l.helper && l.identity == **t);
-            shown.iter().filter(|t| !helper(t)).for_each(|t| alone(&mut layout.doc, t, None));
+            left.extend(shown);
+        }
+    }
+    // Each goes beside the terminal that started it, as it would have here,
+    // else stands alone: shown there, it is shown here too.
+    let by_address = by_address(terminals);
+    left.sort_by_key(|t| t.created_ms);
+    for t in left {
+        let mut kinds = ["pane", "branch"].into_iter();
+        let mut new_id = || made_id(kinds.next().unwrap_or_default(), &t);
+        let mut joined = layout.doc.clone();
+        let seen = by_address.get(t.address.as_str()).filter(|s| s.identity == t);
+        if seen.is_some_and(|s| join(&mut joined, &by_address, s, &mut new_id)) && joined.validate().is_ok() {
+            layout.doc = joined;
+        } else {
+            alone(&mut layout.doc, &t, None);
         }
     }
     layout.doc.assign_colors();

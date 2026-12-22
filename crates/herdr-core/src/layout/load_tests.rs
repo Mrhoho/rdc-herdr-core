@@ -20,7 +20,7 @@ impl Dir {
         self.0.join(name).exists()
     }
     /// A start, no app document, `live` running.
-    fn start(&self, live: &[Live]) -> Layout {
+    fn start(&self, live: &[Seen]) -> Layout {
         let layout = load(&self.0, "c", (&Value::Null, 0), live).expect("a list");
         assert_eq!(layout.doc.validate(), Ok(()));
         layout
@@ -52,11 +52,14 @@ fn old() -> Value {
 fn addresses(l: &Layout) -> Vec<&str> {
     l.doc.identities().into_iter().map(|i| i.address.as_str()).collect()
 }
-fn labelled(n: u64, pane: Option<String>) -> Live {
-    Live { identity: terminal(n), pane, listed: true, helper: false }
+/// Live, started by the app; `pane`: for that one.
+fn labelled(n: u64, pane: Option<String>) -> Seen {
+    Seen { pane, app: true, ..loose(n, None) }
 }
-fn helper(n: u64) -> Live {
-    Live { identity: terminal(n), pane: None, listed: false, helper: true }
+/// Live, started by `parent` or by hand.
+fn loose(n: u64, parent: Option<&str>) -> Seen {
+    let parent = parent.map(String::from);
+    Seen { identity: terminal(n), live: true, parent, cwd: None, pane: None, app: false }
 }
 
 #[test]
@@ -188,20 +191,27 @@ fn what_an_older_core_put_back_for_a_while_added_comes_in_too() {
     mine.closing = vec![terminal(2)];
     alone(&mut mine.doc, &terminal(8), None);
     d.write(FILE, &serde_json::to_value(&mine).unwrap());
-    // The older core ran: a new tab (t5), a split of t1's (t6), t2 still used.
+    // The older core ran: a new tab (t5), t2 still used, and in t1's tab a
+    // split (t6), t1's own helper (t7) and one put there by hand (t10), whose
+    // parent (t11) is in the background.
     let mut theirs = old();
     theirs["version"] = 20.into();
     theirs["spaces"][1]["tabs"].as_array_mut().unwrap().push(tab(5));
-    let split =
-        json!({"id": uuid(50), "axis": "vertical", "weights": [1, 1], "children": [tab(1)["root"], tab(6)["root"]]});
-    theirs["spaces"][0]["tabs"][0]["root"] = split;
+    let children: Vec<Value> = [1, 6, 7, 10].map(|n| tab(n)["root"].clone()).into();
+    theirs["spaces"][0]["tabs"][0]["root"] =
+        json!({"id": uuid(50), "axis": "vertical", "weights": [1, 1, 1, 1], "children": children});
     d.write(OLD_FILE, &theirs);
-    // t7 joined t1's tab there by itself: t1's item takes it in again.
-    theirs["spaces"][0]["tabs"][0]["root"]["children"].as_array_mut().unwrap().push(tab(7)["root"].clone());
-    theirs["spaces"][0]["tabs"][0]["root"]["weights"] = json!([1, 1, 1]);
-    d.write(OLD_FILE, &theirs);
-    let got = d.start(&[helper(7)]);
-    assert_eq!(addresses(&got), ["t1", "t3", "t8", "t6", "t2", "t5"]);
+    let live = [
+        labelled(1, Some(uuid(1))),
+        Seen { parent: Some("t1".into()), ..labelled(6, Some(uuid(6))) },
+        loose(7, Some("t1")),
+        loose(10, Some("t11")),
+        loose(11, None),
+    ];
+    let got = d.start(&live);
+    // The helper is beside its parent again, the others stand alone.
+    assert_eq!(addresses(&got), ["t1", "t7", "t3", "t8", "t2", "t5", "t6", "t10"]);
+    assert_eq!((got.doc.items.len(), got.doc.items[0].root.children.len()), (7, 2));
     assert_eq!((got.doc.items[0].name.as_str(), got.converted), ("renamed", Some(20)));
     assert_eq!(got.closing, vec![terminal(9)]);
     assert!(got.version > 20);
@@ -232,7 +242,7 @@ fn a_list_made_again_leaves_out_what_was_being_closed_and_what_no_one_listed() {
     let d = Dir::new();
     d.write(OLD_FILE, &old());
     d.write(FILE, &json!("broken"));
-    let got = d.start(&[labelled(1, None), helper(2), labelled(9, None)]);
+    let got = d.start(&[labelled(1, None), loose(2, Some("t1")), labelled(9, None)]);
     assert_eq!((addresses(&got), got.closing.clone()), (vec!["t1"], vec![terminal(9)]));
 }
 
@@ -259,6 +269,22 @@ fn whatever_stands_in_the_files_place_the_core_can_write_again() {
     let got = d.start(&[labelled(1, None)]);
     assert_eq!(addresses(&got), ["t1"]);
     assert_eq!(d.start(&[]), got, "written");
+}
+
+/// The last copy of a list no one can read yet is never written over.
+#[test]
+fn a_bad_file_is_replaced_only_once_it_has_another_name() {
+    let d = Dir::new();
+    std::fs::write(d.0.join(FILE), b"broken").unwrap();
+    let block = |name: &str| std::fs::create_dir_all(d.0.join(name).join("x")).unwrap();
+    block(BAD_FILE);
+    block(BAD_FILE_TOO);
+    assert_eq!(load(&d.0, "c", (&Value::Null, 0), &[labelled(1, None)]), None);
+    assert_eq!(d.bytes(FILE), b"broken");
+    // One name is enough.
+    std::fs::remove_dir_all(d.0.join(BAD_FILE_TOO)).unwrap();
+    assert_eq!(addresses(&d.start(&[labelled(1, None)])), ["t1"]);
+    assert_eq!(d.bytes(BAD_FILE_TOO), b"broken");
 }
 
 /// A file the system does not give just now (here: a link to itself) is not

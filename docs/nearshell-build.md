@@ -163,7 +163,7 @@ core 与 holder 启动时关掉本进程的执行速度限速（`SetProcessInfor
 
 ### 程序环境
 
-`Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。终端的目录在建终端时（`run`、布局等调用方给的 cwd；在拿 core 的锁之前展开一次，存下的、显示的与子进程的工作目录和 `PWD` 是同一个值）、前台程序的 cwd 与 home 都先展开 8.3 短路径；列表项 自动名与 home 的比较在 Windows 上不区分大小写。
+`Path` 不区分大小写：所有大小写变体合并为唯一一个 `Path`，`<根>\bin` 在最前，按不区分大小写去重，以 `;` 连接；`NEARSHELL_HC` 指向 `<根>\bin\nhc.exe`；没有 `Path` 时只有 `<根>\bin`，不补 Unix 默认目录。终端的目录在建终端时（`run`、布局等调用方给的 cwd；在拿 core 的锁之前展开一次，存下的、显示的与子进程的工作目录和 `PWD` 是同一个值）、前台程序的 cwd 与 home 都先展开 8.3 短路径；列表项自动名与 home 的比较在 Windows 上不区分大小写。
 
 ### framed 连接的输入结束
 
@@ -282,12 +282,12 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 |---|---|
 | `items.json` 可读 | 直接用 |
 | 没有 `items.json` | 读旧 core 的 `layout.json`（Space → tab）转换：每个 tab 成为一项，id、树、zoom、代数不变，按原顺序；仍在跟随 App 文档 `nearshell.layout` 的先按它最后读一次。名字、颜色规则见 `src/layout/convert.rs`。`layout.json` 从不改动，换回旧 core 时它按原样打开。写不进 `items.json` 时先在内存里用，下次启动重做，结果相同（`layout_converted`、`layout_save_failed`） |
-| `items.json` 内容损坏、不合规则或是个目录 | 另存为 `items.json.bad`（再次损坏时取代上一份），不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；`layout.json` 里正在关闭的不列出；分割、名字与顺序丢失（`layout_rebuilt`） |
+| `items.json` 内容损坏、不合规则或是个目录 | 另存为 `items.json.bad`（再次损坏时取代上一份；这个名字被非空目录占着时用 `items.json.bad.2`），不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；`layout.json` 里正在关闭的不列出；分割、名字与顺序丢失（`layout_rebuilt`） |
 | 没有 `items.json`，`layout.json` 内容损坏或不合规则 | 同样由标签重建；`layout.json` 留在原处 |
-| `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭；多出的若是已有项里程序起的子终端，由对账并回父终端所在的项（`layout_merged`） |
+| `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭；已有项里多出的 pane，若是程序起的子终端且父终端在列表里就并入父终端所在的项，其余（包括手工放进去的、放不下的）各成一项（`layout_merged`） |
 | 文件在，但系统暂时不给读（权限、IO、句柄用尽等），或坏文件无法另存 | 不当作损坏：每 100 ms 重试，共 5 次；仍不行 core 照常启动，见下（`layout_unread`）。`items.json` 可读而只有 `layout.json` 读不出时直接用前者，合并留到下次启动 |
 
-暂时读不出期间没有布局：`layout.get`、`apply`、`create`、`close`、`takeover` 一律返回 `layout_unavailable`，什么也不改、不启动，两个文件都不写，也不发 `layout` 事件。不给临时列表，是因为其中的项 id 与真列表不同，客户端会据此丢掉自己按 id 记下的内容（固定、最近、归属）；客户端收到这个码应保留原来的列表，等 `layout` 事件或自己重试。终端不受影响：`terminal.list`、`run`、`send`、`attach`（`nhc ls`、`run`、`attach`）照常按地址使用，此时不属于任何一项，谁都可以输入。core 每 2 秒再读一次，读到后布局恢复（`layout_read_again`）、版本加一并发 `layout` 事件，归属同 core 刚启动时一样全归本机；期间新起的终端留在后台或并入父终端。
+暂时读不出期间没有布局：`layout.get`、`apply`、`create`、`close`、`takeover`、`release` 一律返回 `layout_unavailable`（此时没有归属可还），什么也不改、不启动，两个文件都不写，也不发 `layout` 事件。不给临时列表，是因为其中的项 id 与真列表不同，客户端会据此丢掉自己按 id 记下的内容（固定、最近、归属）；客户端收到这个码应保留原来的列表，等 `layout` 事件或自己重试。终端不受影响：`terminal.list`、`run`、`send`、`attach`（`nhc ls`、`run`、`attach`）照常按地址使用，此时不属于任何一项，谁都可以输入。core 每 2 秒再读一次，读到后布局恢复（`layout_read_again`）、版本加一并发 `layout` 事件，归属同 core 刚启动时一样全归本机；期间新起的终端留在后台或并入父终端。
 
 | 方法 | 作用 | 错误 |
 |---|---|---|
@@ -297,7 +297,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 | `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`layout_unavailable`、`client_outdated` |
 | `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`layout_unavailable`、`client_outdated` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
-| `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied` |
+| `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied`、`layout_unavailable` |
 
 编辑操作：`newItem`（可带 `insertAfter`、`automaticName`）、`split`（`zoomNewPane`）、`weights`、`swap`、`move`（`moveBefore`；源项空了就消失）、`detach`（把多个 pane 之一拆成自己的一项，紧跟在原项后面）、`zoom`、`renamePane`、`clearPaneName`、`renameItem`（空名字恢复自动名）、`reorderItem`。
 

@@ -14,8 +14,9 @@ pub struct Seen {
     pub parent: Option<String>,
     /// Where it works now (absolute), if known.
     pub cwd: Option<String>,
-    /// Started for a pane (`layout.create`): placed by that call, never as a helper.
-    pub pane: bool,
+    /// The pane it was started for (`layout.create`), as its label says:
+    /// placed by that call, never as a helper.
+    pub pane: Option<String>,
     /// Started by the app or for a pane: its helpers here may join it.
     pub app: bool,
 }
@@ -102,64 +103,83 @@ pub(super) fn prune(doc: &mut Document, keeps: impl Fn(&Identity) -> bool) {
 /// an item join it: as one more equal pane of a horizontal row, or beside
 /// its tree, never past an item's pane or depth bounds or the list's nodes.
 fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id: &mut dyn FnMut() -> String) {
-    let by_address: HashMap<&str, &Seen> = world.terminals.iter().map(|s| (s.identity.address.as_str(), s)).collect();
+    let by_address = by_address(&world.terminals);
     let mut order: Vec<&Seen> = world.terminals.iter().filter(|s| s.live).collect();
     order.sort_by_key(|s| s.identity.address.clone());
     // None is met twice: what joins below need not be added.
     let placed: HashSet<Identity> = doc.identities().into_iter().cloned().collect();
     for seen in order {
-        if seen.pane || placed.contains(&seen.identity) || closing.contains(&seen.identity) {
+        if placed.contains(&seen.identity) || closing.contains(&seen.identity) {
             continue;
         }
-        let mut visited = HashSet::new();
-        let mut ancestor = seen.parent.as_deref();
-        let mut home = None;
-        // A helper joins only below something the app started (any
-        // terminal may be placed by hand).
-        let mut rooted = seen.app;
-        while let Some(address) = ancestor {
-            if !visited.insert(address) {
-                break;
-            }
-            let Some(parent) = by_address.get(address) else { break };
-            rooted |= parent.app;
-            if home.is_none() {
-                home = doc.items.iter().position(|i| i.root.identities().contains(&&parent.identity));
-            }
-            if home.is_some() && rooted {
-                break;
-            }
-            ancestor = parent.parent.as_deref();
-        }
-        let Some(i) = home.filter(|_| rooted) else { continue };
-        let nodes = doc.nodes();
-        let item = &mut doc.items[i];
-        let row = item.root.axis == Some(Axis::Horizontal);
-        if nodes + if row { 1 } else { 2 } > NODES_MAX
-            || item.root.identities().len() >= PANES_PER_ITEM
-            || !(row || depth(&item.root) < DEPTH_MAX)
-        {
-            continue;
-        }
-        let leaf = Node::leaf(new_id(), seen.identity.clone());
-        if row {
-            let share = item.root.weights.iter().sum::<f64>() / item.root.weights.len() as f64;
-            item.root.children.push(leaf);
-            item.root.weights.push(share);
-        } else {
-            let old = std::mem::replace(&mut item.root, leaf.clone());
-            item.root = Node {
-                id: new_id(),
-                terminal: None,
-                axis: Some(Axis::Horizontal),
-                children: vec![old, leaf],
-                weights: vec![1.0, 1.0],
-                adoption: None,
-                display_name: None,
-            };
-        }
-        item.generation = item.generation.saturating_add(1);
+        join(doc, &by_address, seen, new_id);
     }
+}
+
+pub(super) fn by_address(terminals: &[Seen]) -> HashMap<&str, &Seen> {
+    terminals.iter().map(|s| (s.identity.address.as_str(), s)).collect()
+}
+
+/// Adds `seen` (in the background) to the item of the terminal that started
+/// it, if there is one and it has room. Whether it did.
+pub(super) fn join(
+    doc: &mut Document,
+    by_address: &HashMap<&str, &Seen>,
+    seen: &Seen,
+    new_id: &mut dyn FnMut() -> String,
+) -> bool {
+    if seen.pane.is_some() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut ancestor = seen.parent.as_deref();
+    let mut home = None;
+    // A helper joins only below something the app started (any
+    // terminal may be placed by hand).
+    let mut rooted = seen.app;
+    while let Some(address) = ancestor {
+        if !visited.insert(address) {
+            break;
+        }
+        let Some(parent) = by_address.get(address) else { break };
+        rooted |= parent.app;
+        if home.is_none() {
+            home = doc.items.iter().position(|i| i.root.identities().contains(&&parent.identity));
+        }
+        if home.is_some() && rooted {
+            break;
+        }
+        ancestor = parent.parent.as_deref();
+    }
+    let Some(i) = home.filter(|_| rooted) else { return false };
+    let nodes = doc.nodes();
+    let item = &mut doc.items[i];
+    let row = item.root.axis == Some(Axis::Horizontal);
+    if nodes + if row { 1 } else { 2 } > NODES_MAX
+        || item.root.identities().len() >= PANES_PER_ITEM
+        || !(row || depth(&item.root) < DEPTH_MAX)
+    {
+        return false;
+    }
+    let leaf = Node::leaf(new_id(), seen.identity.clone());
+    if row {
+        let share = item.root.weights.iter().sum::<f64>() / item.root.weights.len() as f64;
+        item.root.children.push(leaf);
+        item.root.weights.push(share);
+    } else {
+        let old = std::mem::replace(&mut item.root, leaf.clone());
+        item.root = Node {
+            id: new_id(),
+            terminal: None,
+            axis: Some(Axis::Horizontal),
+            children: vec![old, leaf],
+            weights: vec![1.0, 1.0],
+            adoption: None,
+            display_name: None,
+        };
+    }
+    item.generation = item.generation.saturating_add(1);
+    true
 }
 
 fn depth(n: &Node) -> usize {
