@@ -158,8 +158,15 @@ fn the_layout_places_terminals_retries_safely_and_survives_a_restart() {
     // changes take no place in their sequence.
     assert!(event["params"].get("seq").is_none());
     c.call(6, "doc.set", json!({"name": "marker", "value": 1, "version": 0}));
-    let first = all.event(|_| true);
-    assert_eq!((first["params"]["type"].clone(), first["params"]["seq"].clone()), (json!("doc"), json!(seq + 1)));
+    // (Before it, possibly the terminal's own events, as its program starts.)
+    for place in seq + 1.. {
+        let next = all.event(|_| true)["params"].clone();
+        assert_eq!(next["seq"], place, "{next}");
+        assert_ne!(next["type"], "layout");
+        if next["type"] == "doc" {
+            break;
+        }
+    }
 
     s.restart();
     let after = Conn::new(&s).call(7, "layout.get", list())["result"].clone();
