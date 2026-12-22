@@ -81,7 +81,7 @@ pub struct State {
     pub gates: HashMap<u32, crate::input::Gate>,
     pub queues: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
     pub sends: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
-    pub foreground: HashMap<u32, Vec<oneshot::Sender<i32>>>,
+    pub foreground: HashMap<u32, Vec<oneshot::Sender<proto::Foreground>>>,
     /// Kitty key flags programs set on Windows terminals, until cleared.
     pub kitty: HashMap<u32, crate::kitty::Residue>,
     /// Waits matching output: they get every byte viewers get.
@@ -757,13 +757,12 @@ impl Core {
                     }
                 }
                 proto::FOREGROUND_IS => {
-                    let (pgid, alone) =
-                        proto::parse::<proto::Foreground>(&payload).map_or((-1, false), |f| (f.pgid, f.alone));
+                    let front = proto::parse(&payload).unwrap_or(proto::Foreground::front(-1));
                     if let Some(residue) = st.kitty.get_mut(&id) {
-                        residue.alone = alone;
+                        residue.alone = front.alone;
                     }
                     for tx in st.foreground.remove(&id).unwrap_or_default() {
-                        let _ = tx.send(pgid);
+                        let _ = tx.send(front);
                     }
                 }
                 proto::BYE => {

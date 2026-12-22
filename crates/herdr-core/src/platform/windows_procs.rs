@@ -1,41 +1,80 @@
 //! Windows: processes through a ToolHelp snapshot. A pseudo console has no
 //! process groups: a walk's "group" is the program in front and everything
 //! it started. A kept walk holds while its agent runs with the same start
-//! time; a walk that found none is trusted for a few rounds. Windows keeps a
-//! parent's pid in its children after the parent ends, and reuses pids: a
-//! "child" started before its parent is another process's, and not walked.
+//! time. Windows keeps a parent's pid in its children after the parent ends,
+//! and reuses pids: a "child" started before its parent is another process's,
+//! and not walked.
+//!
+//! A snapshot lists every process on the machine (milliseconds, whatever the
+//! terminals do), so a round takes one at most, and an idle terminal must not
+//! ask for one often. A walk that found no agent is done again within
+//! `SETTLE_ROUNDS` once the terminal's job gained or lost a process, or when
+//! that is not known. While its job stays the same only a program that left
+//! the job (`CREATE_BREAKAWAY_FROM_JOB`, an administrator's) can be new: the
+//! walk is then done again ever more rarely, up to `QUIET_ROUNDS` apart, but
+//! within `SETTLE_ROUNDS` once the terminal printed something: a program that
+//! draws is not idle, and an agent draws as it starts.
+//! These walks fall on the same rounds in every terminal, and share the
+//! snapshot. A shell alone in its job is not walked at all (`at_prompt`).
 
 use crate::agents::{Found, Proc, Procs, SETTLE_ROUNDS, Watch};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 
-/// One snapshot of (parent, pid, exe name), taken at most once a round.
-struct Snapshot {
-    at: Instant,
-    procs: Vec<(u32, u32, String)>,
+/// The longest a walk that found none is kept in a terminal whose job stays
+/// the same (16 s). A power of two, as `SETTLE_ROUNDS`: rounds coincide.
+const QUIET_ROUNDS: u64 = 32;
+
+/// What the holder says of a terminal's job.
+struct Members {
+    now: Option<u64>,
+    /// The round it last changed.
+    changed: u64,
+    /// When the terminal last printed, and the round that told it.
+    output: Option<Instant>,
+    printed: u64,
+    seen: u64,
 }
 
 #[derive(Default)]
 pub struct AgentProcs {
     /// The walk under way: its root stands in for a group.
     root: i32,
-    snapshot: Option<Snapshot>,
-    /// Terminal → the agent its last walk found (pid, start), or none.
-    kept: HashMap<u32, Option<(i32, u64)>>,
+    /// This round's (parent, pid, exe name) of every process, once asked for.
+    snapshot: Option<Vec<(u32, u32, String)>>,
+    /// Terminal → the agent its last walk found (pid, start), or the round
+    /// of a walk that found none.
+    kept: HashMap<u32, Result<(i32, u64), u64>>,
     /// The walk under way: the start time of each process it read.
     starts: HashMap<i32, u64>,
+    members: HashMap<u32, Members>,
+    round: u64,
+    /// Snapshots taken so far.
+    snapshots: u64,
 }
 
 impl AgentProcs {
     fn snapshot(&mut self) -> &[(u32, u32, String)] {
-        if self.snapshot.as_ref().is_none_or(|s| s.at.elapsed() >= Duration::from_millis(250)) {
-            self.snapshot = Some(Snapshot { at: Instant::now(), procs: unsafe { processes() } });
-        }
-        &self.snapshot.as_ref().unwrap().procs
+        self.snapshot.get_or_insert_with(|| {
+            self.snapshots += 1;
+            unsafe { processes() }
+        })
+    }
+
+    /// Whether terminal `id`'s walk of round `walked`, which found none, is due again.
+    fn due(&self, id: u32, walked: u64) -> bool {
+        let every = match self.members.get(&id) {
+            Some(m) if m.now.is_some() && m.printed <= walked => {
+                let quiet = (self.round - m.changed).clamp(SETTLE_ROUNDS, QUIET_ROUNDS);
+                1 << quiet.ilog2() // rounded down to a power of two
+            }
+            _ => SETTLE_ROUNDS,
+        };
+        self.round.is_multiple_of(every)
     }
 }
 
@@ -103,10 +142,28 @@ impl Procs for AgentProcs {
 }
 
 impl Watch for AgentProcs {
-    fn holds(&mut self, id: u32, _found: Option<&Found>, since: u64) -> bool {
+    fn members(&mut self, id: u32, now: Option<u64>, output: Option<Instant>) {
+        let round = self.round + 1; // told before the round
+        let m = self.members.entry(id).or_insert(Members { now, changed: round, output, printed: 0, seen: round });
+        if m.now != now {
+            (m.now, m.changed) = (now, round);
+        }
+        if m.output != output {
+            (m.output, m.printed) = (output, round);
+        }
+        m.seen = round;
+    }
+
+    fn round(&mut self) {
+        self.round += 1;
+        self.snapshot = None;
+        self.members.retain(|_, m| m.seen == self.round);
+    }
+
+    fn holds(&mut self, id: u32, _found: Option<&Found>, _since: u64) -> bool {
         match self.kept.get(&id) {
-            Some(Some((pid, start))) => started(*pid) == Some(*start),
-            Some(None) => since < SETTLE_ROUNDS,
+            Some(Ok((pid, start))) => started(*pid) == Some(*start),
+            Some(Err(walked)) => !self.due(id, *walked),
             None => false,
         }
     }
@@ -114,7 +171,7 @@ impl Watch for AgentProcs {
     fn walked(&mut self, id: u32, _group: i32, found: Option<&Found>) {
         self.root = 0;
         self.starts.clear();
-        self.kept.insert(id, found.map(|f| (f.pid, f.start)));
+        self.kept.insert(id, found.map(|f| (f.pid, f.start)).ok_or(self.round));
     }
 
     fn forget(&mut self, id: u32) {
@@ -127,6 +184,152 @@ impl Watch for AgentProcs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::Detector;
+    use std::time::Duration;
+
+    /// Rounds over `terms` (all with the program `front` in front), each
+    /// terminal's holder saying what `members` gives for (terminal, round),
+    /// and the terminal printing in each round `prints` names.
+    /// Returns the rounds that took a snapshot, and how many each terminal walked.
+    fn rounds(
+        terms: u32,
+        rounds: u64,
+        front: i32,
+        members: impl Fn(u32, u64) -> Option<u64>,
+        prints: impl Fn(u32, u64) -> bool,
+    ) -> (Vec<u64>, HashMap<u32, Vec<u64>>) {
+        let mut d = Detector::new(AgentProcs::default());
+        let (mut taken, mut walked) = (Vec::new(), HashMap::<u32, Vec<u64>>::new());
+        let ids: Vec<u32> = (1..=terms).collect();
+        let (start, mut output) = (Instant::now(), HashMap::new());
+        for round in 1..=rounds {
+            // Terminal n starts at round n: their first walks do not coincide.
+            let live = &ids[..ids.len().min(round as usize)];
+            for &id in live {
+                if prints(id, round) {
+                    output.insert(id, start + Duration::from_millis(500 * round));
+                }
+                d.members(id, members(id, round), output.get(&id).copied());
+            }
+            d.round(live);
+            let before = d.watch().snapshots;
+            for &id in live {
+                if d.ask(id, front, false).is_none() {
+                    assert_eq!(d.walk(id, front), None);
+                    walked.entry(id).or_default().push(round);
+                }
+            }
+            match d.watch().snapshots - before {
+                0 => {}
+                1 => taken.push(round),
+                n => panic!("{n} snapshots in round {round}"),
+            }
+        }
+        (taken, walked)
+    }
+
+    fn silent(_: u32, _: u64) -> bool {
+        false
+    }
+
+    /// A program that is no agent and starts nothing, to have in front.
+    struct Idle(std::process::Child, std::path::PathBuf);
+    impl Idle {
+        fn new(name: &str) -> Idle {
+            let dir = std::env::temp_dir().join(format!("ns-idle-{name}-{}", std::process::id()));
+            Idle(waiting(&dir, "idle.exe"), dir)
+        }
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[test]
+    fn idle_terminals_share_a_rare_snapshot_however_many_they_are() {
+        let idle = Idle::new("share");
+        let quiet = |id: u32, _| Some(id as u64);
+        // Ten minutes of rounds.
+        let (one, _) = rounds(1, 1200, idle.pid(), quiet, silent);
+        let (many, walked) = rounds(12, 1200, idle.pid(), quiet, silent);
+        // Past the start, one each QUIET_ROUNDS, and the same ones for all.
+        let settled = |taken: &[u64]| taken.iter().copied().filter(|r| *r > 100).collect::<Vec<_>>();
+        let expected: Vec<u64> = (101..=1200u64).filter(|r| r.is_multiple_of(QUIET_ROUNDS)).collect();
+        assert_eq!(settled(&one), expected);
+        assert_eq!(settled(&many), expected, "no more for 12 terminals than for one");
+        assert!(walked.values().all(|w| settled(w) == expected), "{walked:?}");
+        // While they start: each one's first walk, and the shared ones between.
+        assert!(many.len() - expected.len() <= 12 + 100 / SETTLE_ROUNDS as usize, "{many:?}");
+    }
+
+    #[test]
+    fn a_change_in_a_terminals_job_is_walked_as_soon_as_ever() {
+        let idle = Idle::new("change");
+        // Quiet for long, then a process joins terminal 1's job at `at`:
+        // walked within SETTLE_ROUNDS, terminal 2 is not.
+        for at in (700..700 + QUIET_ROUNDS).step_by(5) {
+            let (_, walked) = rounds(2, 740, idle.pid(), |id, round| Some((id == 1 && round >= at) as u64), silent);
+            let next = walked[&1].iter().find(|r| **r >= at).unwrap();
+            assert!(next - at < SETTLE_ROUNDS, "changed at {at}, walked at {next}");
+            assert!(walked[&2].iter().all(|r| *r < 100 || r.is_multiple_of(QUIET_ROUNDS)), "{walked:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_is_not_known_or_keeps_changing_is_walked_as_before_by_shared_snapshots() {
+        let idle = Idle::new("unknown");
+        for members in [|_: u32, _: u64| None, |_: u32, round: u64| Some(round)] {
+            let (taken, walked) = rounds(6, 400, idle.pid(), members, silent);
+            for walks in walked.values() {
+                assert!(walks.windows(2).all(|w| w[1] - w[0] <= SETTLE_ROUNDS), "{walks:?}");
+            }
+            assert!(taken.iter().all(|r| *r < 10 || r.is_multiple_of(SETTLE_ROUNDS)), "{taken:?}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_left_the_job_waits_no_longer_than_the_job_was_quiet() {
+        let idle = Idle::new("left");
+        let (_, walked) = rounds(1, 400, idle.pid(), |_, _| Some(1), silent);
+        for w in walked[&1].windows(2) {
+            // Started right after walk w[0], in a job unchanged since round 1.
+            assert!(w[1] - w[0] <= (w[1] - 1).clamp(SETTLE_ROUNDS, QUIET_ROUNDS), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn output_is_walked_as_soon_as_a_change_in_the_job() {
+        let idle = Idle::new("output");
+        // The job never changes: an agent that left it is told by its drawing.
+        for at in (700..700 + QUIET_ROUNDS).step_by(5) {
+            let (_, walked) = rounds(2, 740, idle.pid(), |_, _| Some(1), |id, round| id == 1 && round == at);
+            let next = walked[&1].iter().find(|r| **r >= at).unwrap();
+            assert!(next - at < SETTLE_ROUNDS, "printed at {at}, walked at {next}");
+            assert!(walked[&2].iter().all(|r| *r < 100 || r.is_multiple_of(QUIET_ROUNDS)), "{walked:?}");
+        }
+    }
+
+    #[test]
+    fn output_adds_one_walk_and_a_steady_one_no_more_than_a_changing_job() {
+        let idle = Idle::new("steady");
+        let settled = |every: u64, terms: u32| {
+            let prints = |id: u32, round: u64| (round + id as u64).is_multiple_of(every);
+            let (taken, _) = rounds(terms, 1300, idle.pid(), |_, _| Some(1), prints);
+            taken.into_iter().filter(|r| *r > 100).count() as u64
+        };
+        // Ten minutes of rounds. Once a minute: one more snapshot each time.
+        let quiet = 1200 / QUIET_ROUNDS;
+        assert!(settled(120, 1) <= quiet + 1 + 1200 / 120);
+        // Every round, in one terminal or many: one each SETTLE_ROUNDS.
+        assert_eq!(settled(1, 1), 1200 / SETTLE_ROUNDS);
+        assert_eq!(settled(1, 6), 1200 / SETTLE_ROUNDS);
+    }
 
     #[test]
     fn a_walk_names_an_agent_the_program_in_front_started() {
@@ -171,16 +374,14 @@ mod tests {
         let mut parent = waiting(&dir, "host.exe");
         let mut procs = AgentProcs::default();
         let table = vec![(1, parent.id(), "host.exe".into()), (parent.id(), older.id(), "codex.exe".into())];
-        // Taken "later": not replaced by a real one while the walk runs.
-        let later = Instant::now() + Duration::from_secs(3600);
-        procs.snapshot = Some(Snapshot { at: later, procs: table });
+        procs.snapshot = Some(table);
         assert_eq!(crate::agents::walk(&mut procs, 1, parent.id() as i32), None);
         procs.walked(1, 0, None);
         // Started after it, the same child is its.
         // Another copy: the first one's file is in use while it runs.
         let mut younger = waiting(&dir.join("again"), "codex.exe");
         let table = vec![(1, parent.id(), "host.exe".into()), (parent.id(), younger.id(), "codex.exe".into())];
-        procs.snapshot = Some(Snapshot { at: later, procs: table });
+        procs.snapshot = Some(table);
         let found = crate::agents::walk(&mut procs, 1, parent.id() as i32).map(|f| (f.key, f.pid));
         assert_eq!(found, Some(("codex", younger.id() as i32)));
         for child in [&mut older, &mut parent, &mut younger] {

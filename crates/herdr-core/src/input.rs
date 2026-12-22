@@ -578,14 +578,35 @@ impl Core {
 
     /// The process group in the foreground of terminal `id`, or -1.
     pub(crate) async fn foreground(&self, id: u32) -> i32 {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut st = self.lock();
-            st.foreground.entry(id).or_default().push(tx);
-            let Some(link) = st.link(id) else { return -1 };
-            link.send(&proto::frame(proto::FOREGROUND, id, &[]));
+        self.fronts(vec![id]).await[0].1.pgid
+    }
+
+    /// What is in front of each terminal: none where its holder does not
+    /// answer. Asked all at once, so a holder answers them in one go, not one
+    /// wake-up of both sides after another; and all have the same second to
+    /// answer, so a stuck holder's terminals delay the others' once, not each.
+    pub(crate) async fn fronts(&self, ids: Vec<u32>) -> Vec<(u32, proto::Foreground)> {
+        let asked: Vec<_> = ids.into_iter().map(|id| (id, self.ask_front(id))).collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut fronts = Vec::with_capacity(asked.len());
+        for (id, answer) in asked {
+            let front = match answer {
+                // One that is there is read, however late its turn comes.
+                Some(rx) => tokio::time::timeout_at(deadline, rx).await.ok().and_then(Result::ok),
+                None => None,
+            };
+            fronts.push((id, front.unwrap_or(proto::Foreground::front(-1))));
         }
-        tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(-1)
+        fronts
+    }
+
+    /// Asks terminal `id`'s holder what is in front; None: no holder to ask.
+    fn ask_front(&self, id: u32) -> Option<tokio::sync::oneshot::Receiver<proto::Foreground>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut st = self.lock();
+        st.foreground.entry(id).or_default().push(tx);
+        st.link(id)?.send(&proto::frame(proto::FOREGROUND, id, &[]));
+        Some(rx)
     }
 }
 

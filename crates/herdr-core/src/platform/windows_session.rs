@@ -24,7 +24,8 @@ pub fn check_autostart() -> Result<(), RpcError> {
         "unavailable",
         message,
         format!(
-            "open Herdr on that Windows machine, or run '{CLI_NAME} server start' there in a normal desktop terminal; then reconnect"
+            "{}, or run '{CLI_NAME} server start' there in a normal desktop terminal; then reconnect",
+            crate::branding::REACH_WINDOWS_MACHINE
         ),
     ))
 }

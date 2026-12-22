@@ -275,6 +275,15 @@ fn paths_at(name: &Path) -> crate::paths::Paths {
     crate::paths::Paths { socket: name.into(), holder_socket: name.into(), state: dir.clone(), config: dir }
 }
 
+/// Hints name what this machine has: Nearshell's devices, no Herdr app.
+#[test]
+fn no_hint_sends_the_user_to_herdr() {
+    for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::NotFound] {
+        let e = super::connect_error(&kind.into(), true).unwrap();
+        assert!(e.hint.contains("from Nearshell") && !e.hint.contains("Herdr"), "{}", e.hint);
+    }
+}
+
 /// Stop, restart and install ask whether a core runs: one that is there but
 /// refuses this caller is said so, never taken for none.
 #[test]
@@ -319,7 +328,10 @@ fn making_a_held_name_says_whose_it_is() {
     let (name, _p) = forged("held-forged-h");
     assert_eq!(kind(super::listen(&name).map(drop).unwrap_err()), "pipe_name_taken");
     let (name, _p) = forged("held-forged-c");
-    assert_eq!(kind(make_async(&name).unwrap_err()), "pipe_name_taken");
+    // `serve` reports it as a client does: the code, and what to do about it.
+    let said = crate::server::serve_error(make_async(&name).unwrap_err());
+    assert_eq!(said.kind, "pipe_name_taken");
+    assert!(!said.hint.is_empty(), "{said:?}");
     let elevated = |n: &str| {
         let name = pipe(n);
         let p = make(&name, &pipe_sddl(&sid, "HI"));

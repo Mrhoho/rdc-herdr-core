@@ -3,6 +3,8 @@
 //! draw programs themselves. A Nearshell build also names the coding agent
 //! running in the foreground group (`crate::agents`).
 
+#[cfg(feature = "nearshell")]
+use crate::holder_proto::Foreground as Front;
 use crate::runtime::Core;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -61,64 +63,150 @@ pub fn about(pid: i32) -> Option<Foreground> {
 /// its memory. None for a 32-bit process, whose own copy of them lives elsewhere.
 #[cfg(windows)]
 pub fn about(pid: i32) -> Option<Foreground> {
-    use std::ffi::c_void;
-    use std::mem::{MaybeUninit, size_of};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::*;
+    Open::new(pid)?.read()
+}
 
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid as u32) };
-    if raw.is_null() {
-        return None;
-    }
-    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let h = process.as_raw_handle() as HANDLE;
-    let mut wow64 = 0;
-    if unsafe { IsWow64Process(h, &mut wow64) } == 0 || wow64 != 0 {
-        return None;
-    }
-    let read = |at: *const c_void, into: *mut c_void, len: usize| {
-        let mut n = 0;
-        unsafe { ReadProcessMemory(h, at, into, len, &mut n) != 0 && n == len }
-    };
-    fn value<T>(read: impl Fn(*const c_void, *mut c_void, usize) -> bool, at: *const c_void) -> Option<T> {
-        let mut v = MaybeUninit::<T>::uninit();
-        read(at, v.as_mut_ptr().cast(), size_of::<T>()).then(|| unsafe { v.assume_init() })
-    }
-    let text = |s: UNICODE_STRING| -> Option<Vec<u16>> {
-        let mut buf = vec![0u16; s.Length as usize / 2];
-        read(s.Buffer.cast(), buf.as_mut_ptr().cast(), buf.len() * 2).then_some(buf)
-    };
+/// A process open to be read, and what it said last (its image path, command
+/// line and folder as Windows keeps them, and what they came to).
+#[cfg(windows)]
+struct Open {
+    pid: i32,
+    process: std::os::windows::io::OwnedHandle,
+    /// Where its environment block is.
+    peb: usize,
+    last: Option<([Vec<u16>; 3], Foreground)>,
+}
 
-    let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let size = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
-    let status =
-        unsafe { NtQueryInformationProcess(h, ProcessBasicInformation, (&raw mut basic).cast(), size, &mut 0) };
-    if status != 0 || basic.PebBaseAddress.is_null() {
-        return None;
-    }
-    let peb: PEB = value(read, basic.PebBaseAddress.cast())?;
-    let params: RTL_USER_PROCESS_PARAMETERS = value(read, peb.ProcessParameters.cast())?;
-    // CurrentDirectory.DosPath: right after the standard handles, in what the SDK calls Reserved2.
-    let dir: UNICODE_STRING = value(read, peb.ProcessParameters.cast::<u8>().wrapping_add(0x38).cast())?;
-    let mut cwd = String::from_utf16(&text(dir)?).ok()?;
-    if cwd.len() > 3 && cwd.ends_with('\\') {
-        cwd.pop(); // Windows keeps C:\dir\; only a drive's root has one
-    }
-    // Nearshell: never an 8.3 short name (`RUNNER~1`) where a client shows or compares it.
-    #[cfg(feature = "nearshell")]
-    let cwd = crate::platform::long_path(&cwd);
-    let image = String::from_utf16(&text(params.ImagePathName)?).ok()?;
-    let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
+#[cfg(windows)]
+impl Open {
+    fn new(pid: i32) -> Option<Open> {
+        use std::mem::size_of;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::*;
 
-    let argv = crate::platform::split_command_line(text(params.CommandLine)?)
-        .ok()?
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    Some(Foreground::new(pid, name, argv, cwd))
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid as u32) };
+        if raw.is_null() {
+            return None;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let h = process.as_raw_handle() as HANDLE;
+        let mut wow64 = 0;
+        if unsafe { IsWow64Process(h, &mut wow64) } == 0 || wow64 != 0 {
+            return None;
+        }
+        let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
+        let status =
+            unsafe { NtQueryInformationProcess(h, ProcessBasicInformation, (&raw mut basic).cast(), size, &mut 0) };
+        if status != 0 || basic.PebBaseAddress.is_null() {
+            return None;
+        }
+        Some(Open { pid, process, peb: basic.PebBaseAddress as usize, last: None })
+    }
+
+    /// What it says now: read each time, worked out again only when it changed.
+    fn read(&mut self) -> Option<Foreground> {
+        use std::ffi::c_void;
+        use std::mem::{MaybeUninit, offset_of, size_of};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::{PEB, RTL_USER_PROCESS_PARAMETERS};
+
+        let h = self.process.as_raw_handle() as HANDLE;
+        let read = |at: usize, into: *mut c_void, len: usize| {
+            let mut n = 0;
+            unsafe { ReadProcessMemory(h, at as *const c_void, into, len, &mut n) != 0 && n == len }
+        };
+        fn value<T>(read: impl Fn(usize, *mut c_void, usize) -> bool, at: usize) -> Option<T> {
+            let mut v = MaybeUninit::<T>::uninit();
+            read(at, v.as_mut_ptr().cast(), size_of::<T>()).then(|| unsafe { v.assume_init() })
+        }
+        let text = |s: UNICODE_STRING| -> Option<Vec<u16>> {
+            let mut buf = vec![0u16; s.Length as usize / 2];
+            read(s.Buffer as usize, buf.as_mut_ptr().cast(), buf.len() * 2).then_some(buf)
+        };
+        let at: usize = value(read, self.peb + offset_of!(PEB, ProcessParameters))?;
+        let params: RTL_USER_PROCESS_PARAMETERS = value(read, at)?;
+        // CurrentDirectory.DosPath: right after the standard handles, in what the SDK calls Reserved2.
+        const DIR: usize = 0x38;
+        const { assert!(DIR + size_of::<UNICODE_STRING>() <= size_of::<RTL_USER_PROCESS_PARAMETERS>()) };
+        let dir: UNICODE_STRING = unsafe { (&raw const params).byte_add(DIR).cast::<UNICODE_STRING>().read() };
+        let said = [text(params.ImagePathName)?, text(params.CommandLine)?, text(dir)?];
+        if let Some((last, about)) = &self.last
+            && *last == said
+        {
+            return Some(about.clone());
+        }
+
+        let [image, line, dir] = &said;
+        let mut cwd = String::from_utf16(dir).ok()?;
+        if cwd.len() > 3 && cwd.ends_with('\\') {
+            cwd.pop(); // Windows keeps C:\dir\; only a drive's root has one
+        }
+        // Nearshell: never an 8.3 short name (`RUNNER~1`) where a client shows or compares it.
+        #[cfg(feature = "nearshell")]
+        let cwd = crate::platform::long_path(&cwd);
+        let image = String::from_utf16(image).ok()?;
+        let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
+        let argv = crate::platform::split_command_line(line.clone())
+            .ok()?
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let about = Foreground::new(self.pid, name, argv, cwd);
+        self.last = Some((said, about.clone()));
+        Some(about)
+    }
+}
+
+/// Reads the programs in front, sample after sample.
+#[cfg(not(windows))]
+#[derive(Default)]
+struct Fronts {}
+
+#[cfg(not(windows))]
+impl Fronts {
+    fn about(&mut self, pid: i32) -> Option<Foreground> {
+        about(pid)
+    }
+
+    fn sampled(&mut self) {}
+}
+
+/// Reads the programs in front, sample after sample: one still in front stays
+/// open (Windows gives its pid to no other meanwhile), so an idle terminal
+/// costs a few reads of its memory.
+#[cfg(windows)]
+#[derive(Default)]
+struct Fronts {
+    open: std::collections::HashMap<i32, Open>,
+    asked: Vec<i32>,
+}
+
+#[cfg(windows)]
+impl Fronts {
+    fn about(&mut self, pid: i32) -> Option<Foreground> {
+        use std::collections::hash_map::Entry;
+        self.asked.push(pid);
+        let open = match self.open.entry(pid) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(Open::new(pid)?),
+        };
+        let now = open.read();
+        if now.is_none() {
+            self.open.remove(&pid); // ended, or not readable yet
+        }
+        now
+    }
+
+    /// After a sample: those no longer in front are closed.
+    fn sampled(&mut self) {
+        let asked = std::mem::take(&mut self.asked);
+        self.open.retain(|pid, _| asked.contains(pid));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -365,21 +453,31 @@ fn cmd_stays<'a>(args: impl Iterator<Item = &'a str>) -> bool {
     true
 }
 
+/// Whether nothing but the terminal's own shell runs, so there is no agent to
+/// look for. Where the front cannot tell a shell from its jobs (Windows), only
+/// when its holder found the shell alone.
+#[cfg(feature = "nearshell")]
+fn at_prompt(front: &Front, now: Option<&Foreground>, program: Option<u32>) -> bool {
+    (crate::platform::foreground_tracks_jobs() || front.alone)
+        && now.is_some_and(|n| Some(n.pid as u32) == program && shell_root(n))
+}
+
 impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = crate::tuning::ms("HC_FOREGROUND_MS", 500);
         #[cfg(feature = "nearshell")]
         let mut agents = Some(crate::agents::Detector::new(crate::platform::AgentProcs::default()));
+        let mut fronts = Fronts::default();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<(u32, Option<u32>)> =
-                self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| (t.id(), t.pid)).collect();
+            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             let mut samples = Vec::with_capacity(live.len());
-            for (id, _program) in live {
-                let pgid = self.foreground(id).await;
-                samples.push((id, pgid, (pgid > 0).then(|| about(pgid)).flatten()));
+            for (id, front) in self.fronts(live).await {
+                let pgid = front.pgid;
+                samples.push((id, front, (pgid > 0).then(|| fronts.about(pgid)).flatten()));
             }
+            fronts.sampled();
             #[cfg(feature = "nearshell")]
             {
                 agents = self.name_agents(agents.take(), &mut samples).await;
@@ -395,23 +493,23 @@ impl Core {
     /// so they run off this event loop, which also writes every client's
     /// output. Gives the detector back (a new one if a walk panicked).
     #[cfg(feature = "nearshell")]
-    async fn name_agents(
+    pub(crate) async fn name_agents(
         &self,
         agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
-        samples: &mut [(u32, i32, Option<Foreground>)],
+        samples: &mut [(u32, Front, Option<Foreground>)],
     ) -> Option<crate::agents::Detector<crate::platform::AgentProcs>> {
         let mut agents = agents.unwrap_or_else(|| crate::agents::Detector::new(crate::platform::AgentProcs::default()));
+        let programs: Vec<Option<u32>> = {
+            let st = self.lock();
+            samples.iter().for_each(|(id, f, _)| agents.members(*id, f.members, st.last_output.get(id).copied()));
+            samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
+        };
         agents.round(&samples.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
         let mut found = Vec::with_capacity(samples.len());
         let mut walks = Vec::new();
-        let programs: Vec<Option<u32>> = {
-            let st = self.lock();
-            samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
-        };
-        for (i, ((id, pgid, now), program)) in samples.iter().zip(programs).enumerate() {
-            let at_shell = crate::platform::foreground_tracks_jobs()
-                && now.as_ref().is_some_and(|n| Some(n.pid as u32) == program && shell_root(n));
-            let group = if now.is_some() { *pgid } else { -1 };
+        for (i, ((id, front, now), program)) in samples.iter().zip(programs).enumerate() {
+            let at_shell = at_prompt(front, now.as_ref(), program);
+            let group = if now.is_some() { front.pgid } else { -1 };
             match agents.ask(*id, group, at_shell) {
                 Some(known) => found.push(known),
                 None => {
@@ -494,6 +592,41 @@ mod tests {
         assert!(procargs_head(std::process::id() as i32, 8).first().is_some_and(|w| !w.is_empty()));
     }
 
+    /// A program still in front is not opened again, and its folder is read
+    /// each time; one no longer in front is closed.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_front_stays_open_until_another_is() {
+        use std::os::windows::io::AsRawHandle;
+        let mut fronts = Fronts::default();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/q", "/k"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let first = fronts.about(pid).unwrap();
+        assert_eq!(Some(&first), about(pid).as_ref());
+        fronts.sampled();
+        let handle = fronts.open[&pid].process.as_raw_handle();
+        let root = std::env::var("SystemRoot").unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), format!("cd /d {root}\r\n").as_bytes()).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !fronts.about(pid).unwrap().cwd.eq_ignore_ascii_case(&root) {
+            assert!(std::time::Instant::now() < end, "its folder: {:?}", fronts.about(pid));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fronts.sampled();
+        assert_eq!(fronts.open[&pid].process.as_raw_handle(), handle, "not opened again");
+        fronts.about(std::process::id() as i32).unwrap();
+        fronts.sampled();
+        assert!(!fronts.open.contains_key(&pid), "no longer in front");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(fronts.about(pid), None);
+    }
+
     #[test]
     fn windows_shells_are_roots_unless_given_something_to_run() {
         let root = |line: &[&str]| windows_shell_root(line[0], &line.iter().map(|w| w.to_string()).collect::<Vec<_>>());
@@ -549,6 +682,24 @@ mod tests {
         ] {
             assert!(!root(line), "{line:?}");
         }
+    }
+
+    #[cfg(feature = "nearshell")]
+    #[test]
+    fn a_shell_is_at_its_prompt_when_nothing_else_can_run() {
+        let front = |alone| Front { alone, ..Front::front(7) };
+        let at = |alone, name: &str, arg: &str, program| {
+            let now = Foreground::new(7, name.into(), vec![name.into(), arg.into()], "/".into());
+            at_prompt(&front(alone), Some(&now), Some(program))
+        };
+        let (shell, flag) = if cfg!(windows) { ("cmd.exe", "/d") } else { ("sh", "-i") };
+        assert!(at(true, shell, flag, 7));
+        // Windows: a program may run behind a shell in front, unless it is alone.
+        assert_eq!(at(false, shell, flag, 7), !cfg!(windows));
+        assert!(!at(true, shell, flag, 8), "not the terminal's own shell");
+        assert!(!at(true, "node", "x.js", 7), "not a shell");
+        assert!(!at(true, shell, if cfg!(windows) { "/c" } else { "-c" }, 7), "given something to run");
+        assert!(!at_prompt(&front(true), None, Some(7)));
     }
 
     #[test]

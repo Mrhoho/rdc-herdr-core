@@ -100,7 +100,7 @@ pub struct HeldTerminal {
     pub exit: Option<Exit>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Foreground {
     /// -1 when there is none or the terminal is gone.
     pub pgid: i32,
@@ -108,6 +108,16 @@ pub struct Foreground {
     /// runs in its job. False when not known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    /// Windows: stands for the processes in the terminal's job, and changes
+    /// when one joins or leaves. None when not known (also an older holder's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<u64>,
+}
+
+impl Foreground {
+    pub fn front(pgid: i32) -> Foreground {
+        Foreground { pgid, alone: false, members: None }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,4 +163,18 @@ pub fn read(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
 
 pub fn parse<T: serde::de::DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
     serde_json::from_slice(payload).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_holders_foreground_knows_no_members() {
+        let old: Foreground = parse(br#"{"pgid":7,"alone":true}"#).unwrap();
+        assert_eq!(old, Foreground { pgid: 7, alone: true, members: None });
+        assert_eq!(serde_json::to_string(&Foreground::front(-1)).unwrap(), r#"{"pgid":-1}"#);
+        let new = Foreground { members: Some(u64::MAX), ..old };
+        assert_eq!(parse::<Foreground>(&serde_json::to_vec(&new).unwrap()).unwrap(), new);
+    }
 }
