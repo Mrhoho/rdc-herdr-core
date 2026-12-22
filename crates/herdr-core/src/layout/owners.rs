@@ -128,6 +128,13 @@ impl Owners {
         };
     }
 
+    /// The list was replaced by another: `new` names each of its items and
+    /// the old one whose owner it keeps. The others are this machine's user's.
+    pub fn carry_over(&mut self, new: Vec<(String, Option<String>)>) {
+        let old = std::mem::take(&mut self.items);
+        self.items = new.into_iter().filter_map(|(id, from)| Some((id, old.get(&from?)?.clone()))).collect();
+    }
+
     /// Every item `device` owns goes back to this machine's user: it may no
     /// longer connect. Whether any did.
     pub fn release(&mut self, device: &str) -> bool {
@@ -185,6 +192,23 @@ impl Owners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owners_follow_their_items_into_a_list_that_replaces_this_one() {
+        let mut o = Owners::default();
+        o.take("a", Some("p"), 5);
+        o.take("b", Some("q"), 9);
+        let from = |id: &str| Some(id.to_string());
+        // Names may cross; one with no single owner before is no device's.
+        o.carry_over(vec![
+            ("b".into(), from("a")),
+            ("x".into(), from("b")),
+            ("y".into(), None),
+            ("z".into(), from("n")),
+        ]);
+        assert_eq!(o.list().into_iter().collect::<Vec<_>>(), [("b".into(), "p".into()), ("x".into(), "q".into())]);
+        assert_eq!(o.next_expiry(), Some(5 + AWAY), "away since then");
+    }
 
     #[test]
     fn an_item_goes_back_once_its_device_has_been_away_long_enough() {

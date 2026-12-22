@@ -105,8 +105,9 @@ fn join_helpers(doc: &mut Document, closing: &[Identity], world: &World, new_id:
     let by_address: HashMap<&str, &Seen> = world.terminals.iter().map(|s| (s.identity.address.as_str(), s)).collect();
     let mut order: Vec<&Seen> = world.terminals.iter().filter(|s| s.live).collect();
     order.sort_by_key(|s| s.identity.address.clone());
+    // None is met twice: what joins below need not be added.
+    let placed: HashSet<Identity> = doc.identities().into_iter().cloned().collect();
     for seen in order {
-        let placed: HashSet<Identity> = doc.identities().into_iter().cloned().collect();
         if seen.pane || placed.contains(&seen.identity) || closing.contains(&seen.identity) {
             continue;
         }

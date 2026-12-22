@@ -282,16 +282,19 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 |---|---|
 | `items.json` 可读 | 直接用 |
 | 没有 `items.json` | 读旧 core 的 `layout.json`（Space → tab）转换：每个 tab 成为一项，id、树、zoom、代数不变，按原顺序；仍在跟随 App 文档 `nearshell.layout` 的先按它最后读一次。名字、颜色规则见 `src/layout/convert.rs`。`layout.json` 从不改动，换回旧 core 时它按原样打开。写不进 `items.json` 时先在内存里用，下次启动重做，结果相同（`layout_converted`、`layout_save_failed`） |
-| `items.json` 读不出或不合规则 | 另存为 `items.json.bad`，不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；分割、名字与顺序丢失（`layout_rebuilt`） |
-| 没有 `items.json`，`layout.json` 读不出或不合规则 | 同样由标签重建；`layout.json` 留在原处 |
-| `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭（`layout_merged`） |
+| `items.json` 内容损坏、不合规则或是个目录 | 另存为 `items.json.bad`（再次损坏时取代上一份），不回到更早的 `layout.json`，而是由带 `nearshell.pane` 或 `nearshell.owner` 标签的活终端各建一项（pane id 沿用标签），子终端由对账并回，其余在后台；`layout.json` 里正在关闭的不列出；分割、名字与顺序丢失（`layout_rebuilt`） |
+| 没有 `items.json`，`layout.json` 内容损坏或不合规则 | 同样由标签重建；`layout.json` 留在原处 |
+| `layout.json` 的版本与转换时记下的（`converted`）不同 | 换回过旧 core：`items.json` 已有的保持不变，旧布局里多出的项与终端加进来，那边仍显示的不再当作待关闭；多出的若是已有项里程序起的子终端，由对账并回父终端所在的项（`layout_merged`） |
+| 文件在，但系统暂时不给读（权限、IO、句柄用尽等），或坏文件无法另存 | 不当作损坏：每 100 ms 重试，共 5 次；仍不行就照常启动，见下（`layout_unread`）。`items.json` 可读而只有 `layout.json` 读不出时直接用前者，合并留到下次启动 |
+
+暂时读不出期间，列表由标签临时重建，只在内存里，两个文件都不写。`layout.get`、接管、输入、`nhc run` 与接入照常；改列表的请求（`layout.apply`、`create`、`close`）一律返回 `layout_unavailable` 且什么也不改，因为改在临时列表上的内容读到文件后就会丢。core 每 2 秒再读一次，读到就换成文件里的列表（`layout_read_again`）、发 `layout` 事件；某一项的终端此前都归同一个设备时，该项沿用这个归属，否则归本机。期间新起的终端留在后台或并入父终端。
 
 | 方法 | 作用 | 错误 |
 |---|---|---|
 | `layout.get {items: true}` | `{version, items, background, owners}`：`background` 是本机没有 pane 显示、也不在关闭中的活终端 | `client_outdated` |
-| `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的项及其 `generation`（排序改用 `order` 比较）；新建、分割与拆出若结果已在就当作已完成 | `conflict`、`invalid_params`、`capacity`、`not_owner`、`client_outdated` |
-| `layout.create {edit, run}` | 在本机起一个终端并显示在新的一项或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留在后台，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 另有 `invalid_params`（`run.on` 指向别的机器）、`spawn_failed` |
-| `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`client_outdated` |
+| `layout.apply {edits}` | 一组编辑全部成功或都不改；每个编辑列出它改的项及其 `generation`（排序改用 `order` 比较）；新建、分割与拆出若结果已在就当作已完成 | `conflict`、`invalid_params`、`capacity`、`not_owner`、`layout_unavailable`、`client_outdated` |
+| `layout.create {edit, run}` | 在本机起一个终端并显示在新的一项或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留在后台，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 与 `layout.apply` 相同，另有 `invalid_params`（`run.on` 指向别的机器）、`spawn_failed` |
+| `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`layout_unavailable`、`client_outdated` |
 | `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`client_outdated` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
 | `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied` |
@@ -310,7 +313,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 ### 归属
 
-- 每一项默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建一项时归它；本机用户的连接接管则归还本机。`detach` 拆出的项继承原项的归属与离开计时，不论谁拆；`move` 只在归属相同的两项之间，否则 `not_owner`，整组编辑不做。归属只在内存里，core 重启后（包括把旧布局转换成列表的那次启动）全部归本机。归属变化时布局版本加一并发 `layout` 事件。
+- 每一项默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建一项时归它；本机新建的归本机，即使同一次调用里刚腾出的 id 原属设备；本机用户的连接接管则归还本机。`detach` 拆出的项继承原项的归属与离开计时，不论谁拆；`move` 只在归属相同的两项之间，否则 `not_owner`，整组编辑不做。归属只在内存里，core 重启后（包括把旧布局转换成列表的那次启动）全部归本机。归属变化时布局版本加一并发 `layout` 事件。
 - 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的项归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
 - 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算该项归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了项）立即生效，无需重新 attach。后台终端谁都可以输入。
 - 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的项时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。

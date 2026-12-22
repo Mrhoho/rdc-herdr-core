@@ -729,8 +729,10 @@ fn an_older_layout_and_a_damaged_one_keep_every_program() {
         run(&mut c, json!({"argv": ["cat"], "no_parent": true, "labels": {"nearshell.pane": pane}}));
     }
     run(&mut c, json!({"argv": ["cat"], "no_parent": true}));
+    // One the app started without a pane.
+    run(&mut c, json!({"argv": ["cat"], "no_parent": true, "labels": {"nearshell.owner": "nearshell"}}));
     let before = pids(&mut c);
-    assert_eq!(before.len(), 4);
+    assert_eq!(before.len(), 5);
     let terminals = c.call(2, "layout.get", list())["result"]["background"].clone();
     let at = |a: &str| terminals.as_array().unwrap().iter().find(|t| t["address"] == a).unwrap().clone();
     let leaf = |id: &str, a: &str| json!({"id": id, "terminal": at(a), "children": [], "weights": []});
@@ -749,7 +751,7 @@ fn an_older_layout_and_a_damaged_one_keep_every_program() {
     assert_eq!(got["items"][0]["id"], ITEM);
     assert_eq!((&got["items"][0]["name"], &got["items"][1]["name"]), (&json!("work"), &json!("work · logs")));
     assert_eq!((&got["items"][0]["wasSpace"], &got["items"][1]["generation"]), (&json!(BRANCH), &json!(2)));
-    assert_eq!(got["background"], json!([at("t4")]));
+    assert_eq!(got["background"], json!([at("t4"), at("t5")]));
     assert_eq!(pids(&mut c), before);
     assert_eq!(std::fs::read(state.join("layout.json")).unwrap(), file, "left for the older core");
     c.call(4, "terminal.send", json!({"terminal": "t1", "text": "still-here"}));
@@ -758,15 +760,121 @@ fn an_older_layout_and_a_damaged_one_keep_every_program() {
         read["result"]["text"].as_str().unwrap().contains("still-here").then_some(())
     });
 
-    // The file is damaged: those started for a pane get an item each, the
-    // others are in the background.
+    // The file is damaged: those started for a pane or by the app get an item
+    // each, the others are in the background.
     std::fs::write(state.join("items.json"), b"{\"version\": 9, \"items\": [{").unwrap();
     s.restart();
     let mut c = Conn::new(&s);
     let got = c.call(6, "layout.get", list())["result"].clone();
     let panes: Vec<&Value> = got["items"].as_array().unwrap().iter().map(|i| &i["root"]["id"]).collect();
-    assert_eq!(panes, [PANE, SPLIT, PANE3]);
+    assert_eq!(panes[..3], [PANE, SPLIT, PANE3]);
+    assert_eq!((panes.len(), &got["items"][3]["root"]["terminal"]), (4, &at("t5")));
     assert_eq!(got["background"], json!([at("t4")]));
     assert_eq!(pids(&mut c), before);
     assert!(state.join("items.json.bad").exists());
+}
+
+/// Its list is on disk but cannot be read for a while: a stand-in shows every
+/// terminal, no change is taken that would be lost, and then the list is back
+/// as it was, with who had what.
+#[cfg(unix)]
+#[test]
+fn a_list_that_cannot_be_read_for_a_while_is_waited_for() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    let sleep = json!({"argv": ["sleep", "100"]});
+    let edit = json!({"operation": {"newItem": {"item": ITEM, "name": "work", "pane": PANE}}});
+    c.call(1, "layout.create", json!({"edit": edit, "run": sleep}));
+    let split = json!({"operation": {"split": {"item": ITEM, "pane": PANE, "newPane": SPLIT, "axis": "vertical", "branch": BRANCH}},
+        "expected": [{"id": ITEM, "generation": 1}]});
+    let made = c.call(2, "layout.create", json!({"edit": split, "run": sleep}))["result"].clone();
+    let (file, away) = (state(&s).join("items.json"), state(&s).join("away"));
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::rename(&file, &away).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    s.restart();
+
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let shown = phone.call("layout.get", list())["result"].clone();
+    let items = shown["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{shown}");
+    let (first, second) = (items[0]["id"].clone(), items[1]["id"].clone());
+    let edit = json!({"operation": {"renameItem": {"item": first, "name": "x"}}, "expected": [{"id": first, "generation": 1}]});
+    let new = json!({"operation": {"newItem": {"item": ITEM2, "name": "", "pane": PANE3}}});
+    for (method, params) in [
+        ("layout.apply", json!({"edits": [edit]})),
+        ("layout.create", json!({"edit": new, "run": sleep})),
+        ("layout.close", json!({"items": [first]})),
+    ] {
+        assert_eq!(phone.call(method, params)["error"]["data"]["kind"], "layout_unavailable", "{method}");
+    }
+    // Typing goes on: who may is not on disk.
+    for item in [first, second] {
+        assert!(phone.call("layout.takeover", json!({"item": item}))["result"].is_object());
+    }
+    assert!(std::fs::read_link(&file).is_ok(), "nothing was written over it");
+    assert_eq!(std::fs::read(&away).unwrap(), saved);
+
+    std::fs::rename(&away, &file).unwrap();
+    soon("the list as it was", || (phone.call("layout.get", list())["result"]["items"] == made["items"]).then_some(()));
+    let back = phone.call("layout.get", list())["result"].clone();
+    assert_eq!(back["owners"], json!({ITEM: DEVICE}));
+    assert!(back["version"].as_u64() > shown["version"].as_u64(), "clients hear of it");
+    let edit =
+        json!({"operation": {"renameItem": {"item": ITEM, "name": "x"}}, "expected": [{"id": ITEM, "generation": 2}]});
+    assert_eq!(phone.call("layout.apply", json!({"edits": [edit]}))["result"]["items"][0]["name"], "x");
+}
+
+/// A list may be over the size edits are held to (an older one converted):
+/// ended terminals leave it all the same, and edits can only make it smaller.
+#[test]
+fn a_list_over_its_size_still_loses_ended_terminals() {
+    let s = Core::start();
+    let mut c = Conn::new(&s);
+    let sleep = json!({"argv": ["sleep", "100"]});
+    for (item, pane) in [(ITEM, PANE), (ITEM2, PANE3), (BRANCH, SPLIT)] {
+        let edit = json!({"operation": {"newItem": {"item": item, "name": "w", "pane": pane}}});
+        c.call(1, "layout.create", json!({"edit": edit, "run": sleep}));
+    }
+    // A name is bounded in characters, not in bytes.
+    let long = format!("e{}", "\u{301}".repeat(1000)).repeat(60);
+    let file = state(&s).join("items.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for i in 0..2 {
+        saved["items"][i]["root"]["displayName"] = long.clone().into();
+    }
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    s.restart();
+    let mut c = Conn::new(&s);
+    let rename =
+        json!({"operation": {"renameItem": {"item": ITEM, "name": "x"}}, "expected": [{"id": ITEM, "generation": 1}]});
+    assert_eq!(c.call(2, "layout.apply", json!({"edits": [rename]}))["error"]["data"]["kind"], "capacity");
+    // t4, a child of t1, has no room beside it; t3 ends, and the list is still too big.
+    c.call(3, "terminal.run", json!({"argv": ["sleep", "100"], "parent": "t1"}));
+    c.call(4, "terminal.kill", json!({"terminal": "t3"}));
+    soon("t3 out of the list", || {
+        let l = c.call(5, "layout.get", list())["result"].clone();
+        (l["items"].as_array().unwrap().len() == 2 && l["background"][0]["address"] == "t4").then_some(())
+    });
+}
+
+/// An item id emptied and used again in one call names a new item: its
+/// maker's, not the old one's owner's.
+#[test]
+fn an_item_made_under_an_id_freed_in_the_same_call_is_its_makers() {
+    let s = Core::start();
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let mut mac = Framed::new(&s.socket(), None);
+    let sleep = json!({"argv": ["sleep", "100"]});
+    for (item, pane) in [(ITEM, PANE), (ITEM2, PANE3)] {
+        let edit = json!({"operation": {"newItem": {"item": item, "name": "w", "pane": pane}}});
+        phone.call("layout.create", json!({"edit": edit, "run": sleep}));
+    }
+    s.cli(&["run", "--bg", "sleep", "100"]);
+    let loose = mac.call("layout.get", list())["result"]["background"][0].clone();
+    let away = json!({"operation": {"move": {"source": ITEM, "destination": ITEM2, "pane": PANE, "beside": PANE3,
+        "axis": "horizontal", "branch": BRANCH}}, "expected": [{"id": ITEM, "generation": 1}, {"id": ITEM2, "generation": 1}]});
+    let again = json!({"operation": {"newItem": {"item": ITEM, "name": "mine", "pane": SPLIT, "identity": loose}}});
+    let got = mac.call("layout.apply", json!({"edits": [away, again]}));
+    assert_eq!(got["result"]["owners"], json!({ITEM2: DEVICE}), "{got}");
 }

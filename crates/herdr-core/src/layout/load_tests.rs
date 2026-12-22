@@ -19,10 +19,10 @@ impl Dir {
     fn has(&self, name: &str) -> bool {
         self.0.join(name).exists()
     }
-    /// A start, no app document, `labelled` live.
-    fn start(&self, labelled: &[Labelled]) -> Layout {
-        let layout = load(&self.0, "c", (&Value::Null, 0), labelled);
-        assert_eq!(layout.doc.validate(), Ok(()));
+    /// A start, no app document, `live` running.
+    fn start(&self, live: &[Live]) -> Layout {
+        let Loaded { layout, unread } = load(&self.0, "c", (&Value::Null, 0), live);
+        assert_eq!((layout.doc.validate(), unread), (Ok(()), false));
         layout
     }
 }
@@ -52,8 +52,11 @@ fn old() -> Value {
 fn addresses(l: &Layout) -> Vec<&str> {
     l.doc.identities().into_iter().map(|i| i.address.as_str()).collect()
 }
-fn labelled(n: u64, pane: Option<String>) -> Labelled {
-    Labelled { identity: terminal(n), pane }
+fn labelled(n: u64, pane: Option<String>) -> Live {
+    Live { identity: terminal(n), pane, listed: true, helper: false }
+}
+fn helper(n: u64) -> Live {
+    Live { identity: terminal(n), pane: None, listed: false, helper: true }
 }
 
 #[test]
@@ -111,14 +114,14 @@ fn a_layout_that_still_followed_the_app_takes_its_document_a_last_time() {
     for (core, version, shown) in [("c", 3, "t4"), ("c", 2, "t1"), ("other", 3, "t1")] {
         let d = Dir::new();
         d.write(OLD_FILE, &following);
-        let got = load(&d.0, "c", (&app(core), version), &[]);
+        let got = load(&d.0, "c", (&app(core), version), &[]).layout;
         assert_eq!(addresses(&got)[0], shown, "{core} {version}");
         // Then it is this core's: a later document changes nothing.
-        assert_eq!(load(&d.0, "c", (&app("c"), 9), &[]), got);
+        assert_eq!(load(&d.0, "c", (&app("c"), 9), &[]).layout, got);
     }
     // A core that never had a layout file.
     let d = Dir::new();
-    let got = load(&d.0, "c", (&app("c"), 1), &[]);
+    let got = load(&d.0, "c", (&app("c"), 1), &[]).layout;
     assert_eq!((addresses(&got), got.closing.clone()), (vec!["t4"], vec![terminal(5), terminal(6)]));
 }
 
@@ -193,7 +196,11 @@ fn what_an_older_core_put_back_for_a_while_added_comes_in_too() {
         json!({"id": uuid(50), "axis": "vertical", "weights": [1, 1], "children": [tab(1)["root"], tab(6)["root"]]});
     theirs["spaces"][0]["tabs"][0]["root"] = split;
     d.write(OLD_FILE, &theirs);
-    let got = d.start(&[]);
+    // t7 joined t1's tab there by itself: t1's item takes it in again.
+    theirs["spaces"][0]["tabs"][0]["root"]["children"].as_array_mut().unwrap().push(tab(7)["root"].clone());
+    theirs["spaces"][0]["tabs"][0]["root"]["weights"] = json!([1, 1, 1]);
+    d.write(OLD_FILE, &theirs);
+    let got = d.start(&[helper(7)]);
     assert_eq!(addresses(&got), ["t1", "t3", "t8", "t6", "t2", "t5"]);
     assert_eq!((got.doc.items[0].name.as_str(), got.converted), ("renamed", Some(20)));
     assert_eq!(got.closing, vec![terminal(9)]);
@@ -215,7 +222,72 @@ fn a_converted_list_over_the_edit_bound_is_kept_whole() {
         })
         .collect();
     d.write(OLD_FILE, &json!({"version": 1, "owned": true, "spaces": [{"id": uuid(999), "name": "s", "tabs": tabs}]}));
-    let got = load(&d.0, &core, (&Value::Null, 0), &[]);
+    let got = load(&d.0, &core, (&Value::Null, 0), &[]).layout;
     assert_eq!((got.doc.items.len(), Layout::fits(&got.doc)), (256, Err(Error::Capacity)));
-    assert_eq!(load(&d.0, &core, (&Value::Null, 0), &[]), got);
+    assert_eq!(load(&d.0, &core, (&Value::Null, 0), &[]).layout, got);
+}
+
+#[test]
+fn a_list_made_again_leaves_out_what_was_being_closed_and_what_no_one_listed() {
+    let d = Dir::new();
+    d.write(OLD_FILE, &old());
+    d.write(FILE, &json!("broken"));
+    let got = d.start(&[labelled(1, None), helper(2), labelled(9, None)]);
+    assert_eq!((addresses(&got), got.closing.clone()), (vec!["t1"], vec![terminal(9)]));
+}
+
+#[test]
+fn another_cores_terminals_never_get_into_the_list() {
+    let mut mixed = old();
+    mixed["spaces"][0]["tabs"][0]["root"]["terminal"]["coreID"] = "other".into();
+    mixed["closing"][0]["coreID"] = "other".into();
+    let d = Dir::new();
+    d.write(OLD_FILE, &mixed);
+    let got = d.start(&[]);
+    assert_eq!((addresses(&got), got.closing.len()), (vec!["t2", "t3"], 0));
+    let saved: Layout = serde_json::from_slice(&d.bytes(FILE)).unwrap();
+    assert_eq!(saved, got);
+}
+
+#[test]
+fn whatever_stands_in_the_files_place_the_core_can_write_again() {
+    let d = Dir::new();
+    d.write(OLD_FILE, &json!({"version": u64::MAX, "owned": true, "spaces": []}));
+    assert_eq!(d.start(&[]).version, u64::MAX);
+    std::fs::remove_file(d.0.join(FILE)).unwrap();
+    std::fs::create_dir(d.0.join(FILE)).unwrap();
+    let got = d.start(&[labelled(1, None)]);
+    assert_eq!(addresses(&got), ["t1"]);
+    assert_eq!(d.start(&[]), got, "written");
+}
+
+/// A file the system does not give just now (here: a link to itself) is not
+/// a damaged one.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_just_now_is_neither_replaced_nor_given_up() {
+    for name in [FILE, OLD_FILE] {
+        let d = Dir::new();
+        d.write(OLD_FILE, &old());
+        let good = if name == FILE { d.start(&[]) } else { Layout::default() };
+        let (path, away) = (d.0.join(name), d.0.join("away"));
+        std::fs::rename(&path, &away).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let stand_in = load(&d.0, "c", (&Value::Null, 0), &[labelled(1, None), labelled(2, None)]);
+        assert!(stand_in.unread, "{name}");
+        assert_eq!(addresses(&stand_in.layout), ["t1", "t2"]);
+        assert!(!d.has(BAD_FILE) && std::fs::read_link(&path).is_ok() && (name == FILE || !d.has(FILE)), "{name}");
+        // Readable before the last try: as if nothing had been.
+        let back = std::thread::spawn({
+            let (path, away) = (path.clone(), away.clone());
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(WAIT * 3 / 2));
+                std::fs::rename(&away, &path).unwrap();
+            }
+        });
+        let got = d.start(&[]);
+        back.join().unwrap();
+        assert_eq!(addresses(&got), ["t1", "t2", "t3"]);
+        assert!(name == OLD_FILE || got == good);
+    }
 }

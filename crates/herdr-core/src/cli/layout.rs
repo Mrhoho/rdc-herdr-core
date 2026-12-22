@@ -400,10 +400,10 @@ pub(super) fn open_bg(name: Option<String>, run: NewPane, json: bool, call: Call
 }
 
 /// Bare `nhc`'s "new": as `open` does, or as before where the list has no
-/// room or the core there is older.
+/// room or cannot be read just now, or the core there is older.
 pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
     match new_terminal(None, run.clone(), true, call) {
-        Err(e) if matches!(e.kind.as_str(), "capacity" | "core_outdated") => {
+        Err(e) if matches!(e.kind.as_str(), "capacity" | "core_outdated" | "layout_unavailable") => {
             let r = call("terminal.run", run)?;
             let t = for_people(r.clone())["address"].as_str().unwrap_or("?").to_string();
             eprintln!("[{CLI_NAME}] {t} runs, but your devices do not show it ({}): {CLI_NAME} attach {t}", e.kind);
