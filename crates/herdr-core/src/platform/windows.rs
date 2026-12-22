@@ -306,14 +306,15 @@ pub fn connect_error(error: &io::Error, existing_only: bool) -> Option<crate::rp
             "unavailable",
             format!("the Windows core exists but this process cannot access its pipe: {error}"),
             format!(
-                "if it was started elevated or over SSH, stop it with '{CLI_NAME} server stop' in an elevated terminal on that Windows machine, then open Herdr or run '{CLI_NAME} server start' in a normal desktop terminal"
+                "if it was started elevated or over SSH, stop it with '{CLI_NAME} server stop' in an elevated terminal on that Windows machine, then {} or run '{CLI_NAME} server start' in a normal desktop terminal",
+                crate::branding::REACH_WINDOWS
             ),
         ))
     } else if existing_only {
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core is not reachable: {error}"),
-            format!("open Herdr on that Windows machine, or run '{CLI_NAME} server start' there"),
+            format!("{}, or run '{CLI_NAME} server start' there", crate::branding::REACH_WINDOWS_MACHINE),
         ))
     } else {
         None

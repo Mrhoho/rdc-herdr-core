@@ -50,11 +50,12 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// `serve`'s error as a command reports it: its refusal as given, else internal.
+/// `serve`'s error as a command reports it: its refusal as given, a name
+/// someone else listens at as a client says it, else internal.
 pub fn serve_error(e: io::Error) -> RpcError {
     match e.get_ref().and_then(|e| e.downcast_ref::<Refused>()) {
         Some(Refused(refused)) => refused.clone(),
-        None => RpcError::internal(e.to_string()),
+        None => platform::refusal(&e).unwrap_or_else(|| RpcError::internal(e.to_string())),
     }
 }
 

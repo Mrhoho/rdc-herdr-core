@@ -9,6 +9,15 @@ pub const VERSION_PREFIX: &str = "nhc ";
 #[cfg(not(feature = "nearshell"))]
 pub const VERSION_PREFIX: &str = "hc ";
 
+/// What brings up a Windows machine's core besides its own command: opening
+/// Herdr there; Nearshell has no app on Windows, its devices connect to it.
+pub const REACH_WINDOWS: &str = if cfg!(feature = "nearshell") { "connect to it from Nearshell" } else { "open Herdr" };
+pub const REACH_WINDOWS_MACHINE: &str = if cfg!(feature = "nearshell") {
+    "connect to that Windows machine from Nearshell"
+} else {
+    "open Herdr on that Windows machine"
+};
+
 pub fn text(source: &str) -> String {
     if !cfg!(feature = "nearshell") {
         return source.into();
@@ -31,6 +40,7 @@ pub fn text(source: &str) -> String {
     out.push_str(&source[end..]);
     out.replace("~/.config/herdr-core", CONFIG_DIR)
         .replace("Tests need their own `HC_SESSION` and scratch XDG paths.", TESTS)
+        .replace("open Herdr on that Windows\nmachine", "connect to that Windows\nmachine from Nearshell")
         .replace("latest release, at least X, or a build", "use Nearshell to update its bundled core")
         // Machines are Nearshell's node service's: no `machine` command here.
         .replace(
