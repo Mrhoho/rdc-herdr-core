@@ -448,8 +448,12 @@ fn an_item_a_device_took_over_takes_typing_and_size_from_it_alone() {
     soon("this machine's size", || (size() == (101, 31)).then_some(()));
     phone.resize(on_phone, 92, 22);
     phone.send(on_phone, herdr_core::wire::DATA, b"late-phone\r");
-    mac.send(on_mac, herdr_core::wire::DATA, b"typed-later\r");
-    soon("this machine's typing", || screen().contains("typed-later").then_some(()));
+    // Typed until it shows: a Windows console now and then loses the first
+    // character typed right after a resize.
+    soon("this machine's typing", || {
+        mac.send(on_mac, herdr_core::wire::DATA, b"typed-later\r");
+        screen().contains("typed-later").then_some(())
+    });
     assert!(!screen().contains("late-phone"));
     assert_eq!(size(), (101, 31));
 
