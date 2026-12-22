@@ -393,8 +393,9 @@ The user's devices show one list of terminals, each with one or more panes.
 `nhc open` is for a program the user will use and see on a phone; `nhc run`
 is for one that finishes and gives its result. What you `run` from a listed
 terminal joins it by itself; otherwise a `run` is not in the list. To start
-something in the list yourself: `nhc open --bg -- <program>` (it prints the
-address; piped, the record `run --bg` gives). Without `--bg`, `open` attaches
+something in the list yourself: `nhc open --bg -- <program>` (piped, it
+prints the record `run --bg` gives: use its `address`; `--name` only names it
+on the devices). Without `--bg`, `open` attaches
 and needs a person's terminal. `nhc server stop` asks only a person at a
 terminal; it ends every program, so never stop the core yourself.
 

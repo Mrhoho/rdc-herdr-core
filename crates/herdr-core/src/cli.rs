@@ -132,7 +132,8 @@ enum Cmd {
     /// user types into it then.
     #[cfg(feature = "nearshell")]
     Takeover {
-        /// The terminal: an address in it, its name, or the start of its id.
+        /// The terminal: its address, a name (as `ls` or your devices show
+        /// it), or the start of its id. Others in its group come with it.
         terminal: String,
     },
     /// Start a program (default: the shell) in a new terminal your devices

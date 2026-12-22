@@ -143,7 +143,14 @@ fn open_shows_a_program_in_a_new_space_and_attaches_to_it() {
 
     // --bg needs none: a script gets its record, a person its address.
     let bg = s.json(&["open", "--bg", "--name", "logs", "sleep", "300"]);
-    assert_eq!((bg["state"].as_str(), bg["parent"].is_null()), (Some("live"), true), "{bg}");
+    assert_eq!(
+        (bg["state"].as_str(), bg["name"].as_str(), bg["agent"].as_str()),
+        (Some("live"), Some("logs"), Some("sleep")),
+        "{bg}"
+    );
+    let run = s.json(&["run", "--bg", "--name", "task", "sleep", "300"]);
+    let fields = |r: &Value| r.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(fields(&bg), fields(&run), "the record run --bg gives");
     let address = bg["address"].as_str().unwrap().to_string();
     assert_eq!(spaces(&layout(&s))[1], ("logs".to_string(), vec![vec![address]]));
     let (code, text) = person(&s, &["open", "--bg", "sleep", "300"]).ends();
@@ -300,6 +307,57 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     p.ends();
 }
 
+/// Taking a terminal takes its whole group (a Space with several tabs, which
+/// older apps make), and says so; a name is never guessed at.
+#[test]
+fn taking_a_terminal_says_what_was_taken() {
+    let w = World::new();
+    w.mac.json(&["-m", "box", "open", "--bg", "--name", "work", "cat"]);
+    w.mac.json(&["-m", "box", "tab", "new", "work", "--name", "two", "cat"]);
+    let owners = || layout(&w.boxed)["owners"].as_object().unwrap().len();
+    let mut p = person(&w.boxed, &["attach", "t2"]);
+    p.sees("has t2 \"two\"").sees("It comes with 1 more in its group.").sees("[y/N]").types("\x04");
+    assert_eq!((p.ends().0, owners()), (130, 1));
+    let (code, text) = person(&w.boxed, &["takeover", "two"]).ends();
+    assert!(code == 0 && text.contains("taken over t2, with 1 more in its group"), "{code}: {text}");
+    assert_eq!(owners(), 0);
+    // The name `ls` shows and the one devices show are two terminals here.
+    w.boxed.json(&["run", "--bg", "--name", "work", "cat"]);
+    let (e, _) = error(w.mac.cmd().args(["--json", "-m", "box", "takeover", "work"]).output().unwrap());
+    assert!(e["kind"] == "ambiguous" && e["message"].as_str().unwrap().contains("box/t1 and box/t3"), "{e}");
+    let (e, code) = error(w.boxed.cmd().args(["--json", "takeover", ""]).output().unwrap());
+    assert_eq!((e["kind"].as_str(), code, owners()), (Some("usage"), 2, 0), "{e}");
+}
+
+/// No room for another in the list: the picker's "new" still gives a shell.
+#[test]
+fn new_in_the_picker_works_without_room_in_the_list() {
+    let s = Core::new("");
+    s.json(&["open", "--bg", "cat"]);
+    let l = layout(&s);
+    let (space, tab) = (l["spaces"][0]["id"].clone(), &l["spaces"][0]["tabs"][0]);
+    let stream = herdr_core::platform::connect(&s.root.join("run/c.sock")).unwrap();
+    // The layout is limited in bytes, a name in characters: one of many bytes fills it.
+    let fill = |bytes: usize| {
+        let edit = json!({"operation": {"renameSpace": {"space": space, "name": format!("e{}", "\u{301}".repeat(bytes / 2)),
+            "tabs": [tab["id"]]}}, "expected": [{"id": tab["id"], "generation": tab["generation"]}]});
+        herdr_core::client::call(&stream, "layout.apply", json!({"edits": [edit]}))
+    };
+    let full = (0..200).map(|n| 208 * 1024 - n * 100).find(|bytes| fill(*bytes).is_ok());
+    assert!(full.is_some());
+    let (code, text) = person(&s, &["open", "cat"]).ends();
+    assert!(code != 0 && text.contains("too big"), "{code}: {text}");
+    assert_eq!(terminals(&s), 1, "open left nothing");
+    let mut cmd = s.cmd();
+    cmd.env("SHELL", "/bin/sh");
+    let mut p = Person::runs(cmd);
+    p.sees("new").types("\r").sees("your devices do not show it (capacity)");
+    std::thread::sleep(Duration::from_millis(700));
+    p.types("\x1c").sees("[detached from t");
+    assert_eq!(p.ends().0, 0);
+    assert_eq!((terminals(&s), unplaced(&s)), (2, 1));
+}
+
 /// The list catches signals while it is up; the question after it must end by
 /// Ctrl+C or a kill as any does, and the attach after that by its own rules.
 #[test]
@@ -331,6 +389,25 @@ fn a_question_after_the_list_ends_by_ctrl_c_or_a_kill() {
             assert_eq!(ended.signal(), Some(signal), "{args:?} {how:?}");
         }
     }
+    // Under nohup a HUP stays ignored at the question.
+    let mut cmd = w.boxed.cmd();
+    // SAFETY: an async-signal-safe call between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let mut p = Person::runs(cmd);
+    p.sees("t1").types("\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    p.types("\r").sees("[y/N]");
+    // SAFETY: signals to the test's own child.
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGHUP) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(p.child.try_wait().unwrap().is_none(), "a HUP it was to ignore ended it");
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGTERM) };
+    assert_eq!(p.child.wait().unwrap().signal(), Some(libc::SIGTERM));
     // Watching after the question: a kill gives the terminal back first.
     let mut p = person(&w.boxed, &[]);
     p.sees("t1").types("\x1b[B");

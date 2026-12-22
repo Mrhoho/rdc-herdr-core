@@ -305,7 +305,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 ### CLI
 
-`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <终端>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。`space` 与 `tab` 对人隐藏，照常可用；`takeover <终端>` 接受其中任一 pane 的地址、名字或 id 前缀。给人的说法见[命令面](#命令面)。
+`nhc space ls|new|rename|rm|mv`、`nhc tab ls|new|rename|rm`、`nhc pane split|rm|swap|zoom|rename|mv`、`nhc takeover <终端>`，都经上面的 RPC，按读到的 `generation` 构造编辑，遇 `conflict` 重读重试最多 3 次。Space 与 tab 用名字或 id 前缀（至少 4 个字符）指定，pane 还可以用它显示的终端地址；`new`、`split` 的尾部参数是要运行的程序（默认 shell），`--on <机器>` 与 `-m` 同义（在那台机器自己的布局里，见下节）。没有 tab 移动：布局只支持 pane 在 tab 之间移动（`pane mv`）。`space` 与 `tab` 对人隐藏，照常可用；`takeover <终端>` 先按 pane 的终端地址找，再按名字（`nhc ls` 的 NAME，或布局里 pane、tab、Space 的名字）与 id 前缀找；几个终端都对得上时报 `ambiguous` 并列出地址，不在布局里的终端报 `not_found` 并说明本来就没人占用。接管以 Space 为单位，输出写明地址与一起接管的个数。空名字一律报 `usage`。给人的说法见[命令面](#命令面)。
 
 ## core 不管理机器
 
@@ -350,7 +350,7 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 “人”指 stdin 与 stdout 都是终端且没有 `--json`。其余情形（脚本、管道、`--json`）的行为与输出形状不变。
 
 - `nhc open [--name N] [程序…]`：新建终端（一个新 Space）运行程序（默认 shell）并接入。没有终端可接时返回 `usage`，什么也不启动，提示用 `--bg`。接入失败时程序仍在，错误提示给出地址。
-- `nhc open --bg`：同样新建，不接入，打印 `tN started`；非交互或 `--json` 时输出与 `run --bg` 相同的终端记录，脚本与 Agent 用它。
+- `nhc open --bg`：同样新建，不接入，打印 `tN started`；非交互或 `--json` 时输出与 `run --bg` 字段相同的精简记录，脚本与 Agent 用它。`name` 是各设备列表里的名字，不要求唯一，也不是 `<t>` 能用的终端名；后续命令用 `address`。
 - 不带命令的 `nhc` 列表里的 `new…` 不是命令，不在表里，行为同 `open`：新建终端起 shell 并接入。布局仍跟随 App 的 document（错误码 `following`）或布局已满（`capacity`）时退回普通终端并说明各设备看不到它。
 - `run` 同上游，不建 Space，环境也照旧；在 Space 里的终端启动时仍并入那个终端的 tab。区别：要能操作并在手机上看到用 `open`，跑完拿结果用 `run`。不在 Space 的终端照常列在 `nhc` 的列表与 `nhc ls` 里。
 - 创建类命令（`open`、`new…`、`space new`、`tab new`、`pane split`）的 `layout.create` 失败时，CLI 按 pane 标签找到已启动的终端并结束、移除；清理不成则在提示里给出它的地址。core 已不在时不再发请求（那会启动另一个 core），提示用 `nhc ls` 查看。

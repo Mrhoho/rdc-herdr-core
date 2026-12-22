@@ -333,11 +333,16 @@ pub(super) fn pane(action: PaneCmd, call: Call) -> Result<Out, RpcError> {
 }
 
 /// `takeover <terminal>`: from now on only this machine's user types into it
-/// (with `-m`, only this device).
+/// (with `-m`, only this device). What shares its Space comes with it.
 pub(super) fn takeover(terminal: String, call: Call) -> Result<Out, RpcError> {
     let l = call("layout.get", json!({}))?;
-    let s = find_terminal(&l, &Names::read(call)?, &terminal)?;
-    done(call("layout.takeover", json!({"space": s["id"]}))?, "taken over")
+    let live = call("terminal.list", json!({}))?;
+    let (s, address) = find_terminal(&l, &live["terminals"], &terminal)?;
+    let with = match tabs(s).count() {
+        0 | 1 => String::new(),
+        n => format!(", with {} more in its group", n - 1),
+    };
+    done(call("layout.takeover", json!({"space": s["id"]}))?, &format!("taken over {address}{with}"))
 }
 
 fn axis(down: bool) -> &'static str {
@@ -439,13 +444,18 @@ pub(super) fn open(paths: &Paths, name: Option<String>, run: NewPane, json: bool
     Ok(())
 }
 
-/// `open --bg`: the same terminal, not attached; the record `run --bg` gives.
+/// `open --bg`: the same terminal, not attached; the record `run --bg` gives,
+/// its name the one devices show.
 pub(super) fn open_bg(name: Option<String>, run: NewPane, json: bool, call: Call) -> Result<Out, RpcError> {
-    let address = new_terminal(name, run.params(), interactive(json), call)?;
+    let address = new_terminal(name.clone(), run.params(), interactive(json), call)?;
     // Whatever reading it back says (it may have ended), it was started.
     let r = call("terminal.get", json!({"terminal": address})).unwrap_or_else(|_| json!({"address": address}));
     let human = format!("{} started", for_people(r.clone())["address"].as_str().unwrap_or("?"));
-    Ok(Out { json: r, human })
+    let mut json = short(&r);
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        json["name"] = name.into();
+    }
+    Ok(Out { json, human })
 }
 
 /// Bare `nhc`'s "new": as `open` does, or as before where the app still
@@ -564,8 +574,17 @@ fn names_it(item: &Value, name_key: &str, given: &str) -> bool {
     item[name_key] == given || (given.len() >= 4 && id.to_lowercase().starts_with(&given.to_lowercase()))
 }
 
+/// An empty name (a script's unset variable) would match what has no name.
+fn named(what: &str, given: &str) -> Result<(), RpcError> {
+    if given.trim().is_empty() {
+        return Err(RpcError::new("usage", format!("which {what}? the name given is empty"), ""));
+    }
+    Ok(())
+}
+
 /// The one match, or why there is none.
 fn one<'a, T>(found: Vec<(&'a Value, T)>, what: &str, given: &str) -> Result<(&'a Value, T), RpcError> {
+    named(what, given)?;
     let see = if matches!(what, "Space" | "tab") { "space ls" } else { "ls" };
     match found.len() {
         1 => Ok(found.into_iter().next().unwrap()),
@@ -573,7 +592,7 @@ fn one<'a, T>(found: Vec<(&'a Value, T)>, what: &str, given: &str) -> Result<(&'
         _ => Err(RpcError::new(
             "ambiguous",
             format!("{given} names several {what}s"),
-            format!("give its address, or more of the id (see `{CLI_NAME} {see}`)"),
+            format!("give more of the id (see `{CLI_NAME} space ls`)"),
         )),
     }
 }
@@ -583,22 +602,52 @@ fn find_space<'a>(l: &'a Value, given: &str) -> Result<&'a Value, RpcError> {
     one(found, "Space", given).map(|(s, ())| s)
 }
 
-/// The Space of a terminal in the list: by the address of one of its panes,
-/// by its name (its tab's, or its Space's), or by the start of an id.
-fn find_terminal<'a>(l: &'a Value, names: &Names, given: &str) -> Result<&'a Value, RpcError> {
-    let address = shown_pane(given);
-    let is = |s: &&Value| {
-        names_it(s, "name", given)
-            || tabs(s).any(|t| {
-                let mut panes = Vec::new();
-                leaves(&t["root"], &mut panes);
-                names_it(t, "name", given)
-                    || panes
-                        .iter()
-                        .any(|p| names_it(p, "displayName", given) || names.address(&p["terminal"]) == address)
-            })
+/// The Space of a terminal in the devices' list, and the address it was found
+/// by: an address first; else a name, as `ls` shows it (`live`) or as devices
+/// do (its pane's, its tab's or its Space's); or the start of an id.
+fn find_terminal<'a>(l: &'a Value, live: &Value, given: &str) -> Result<(&'a Value, String), RpcError> {
+    named("terminal", given)?;
+    let address = |t: &Value| shown_pane(t["address"].as_str().unwrap_or_default());
+    let live: Vec<&Value> = live.as_array().into_iter().flatten().collect();
+    let mut panes = Vec::new();
+    for s in spaces(l) {
+        for t in tabs(s) {
+            let mut leaf = Vec::new();
+            leaves(&t["root"], &mut leaf);
+            panes.extend(leaf.into_iter().map(|p| (s, t, p, address(&p["terminal"]))));
+        }
+    }
+    let unlisted = |a: &str| {
+        let hint = "no device has it: anyone can type into it already";
+        RpcError::new("not_found", format!("{a} is not in the devices' list"), hint)
     };
-    one(spaces(l).filter(is).map(|s| (s, ())).collect(), "terminal", given).map(|(s, ())| s)
+    let wanted = shown_pane(given);
+    if let Some((s, _, _, a)) = panes.iter().find(|(.., a)| *a == wanted) {
+        return Ok((*s, a.clone()));
+    }
+    if live.iter().any(|t| address(t) == wanted) {
+        return Err(unlisted(&wanted));
+    }
+    let called: Vec<String> = live.iter().filter(|t| t["name"] == given).map(|t| address(t)).collect();
+    // The most exact match of each Space, then what no Space shows.
+    let mut found: Vec<(&Value, String)> = Vec::new();
+    let exact = panes.iter().filter(|(_, _, p, a)| called.contains(a) || names_it(p, "displayName", given));
+    let wider = panes.iter().filter(|(s, t, ..)| names_it(t, "name", given) || names_it(s, "name", given));
+    for (s, _, _, a) in exact.chain(wider) {
+        if !found.iter().any(|(f, _)| f["id"] == s["id"]) {
+            found.push((*s, a.clone()));
+        }
+    }
+    let hidden: Vec<&String> = called.iter().filter(|a| !panes.iter().any(|(.., p)| p == *a)).collect();
+    match (found.len(), hidden.as_slice()) {
+        (1, []) => Ok(found.remove(0)),
+        (0, [a]) => Err(unlisted(a)),
+        (0, []) => Err(RpcError::new("not_found", format!("no terminal is {given}"), format!("see `{CLI_NAME} ls`"))),
+        _ => {
+            let all: Vec<&str> = found.iter().map(|(_, a)| a).chain(hidden).map(String::as_str).collect();
+            Err(RpcError::new("ambiguous", format!("{given} names {}", all.join(" and ")), "give the address"))
+        }
+    }
 }
 
 /// A given pane address as people see it (on another machine, `box/t7`).
@@ -715,11 +764,41 @@ mod tests {
         assert_eq!(find_pane(&l, &names, "c111").unwrap().1["id"], "C1111111-0000");
         assert!(find_space(&l, "a00").is_err());
         assert_eq!(find_space(&l, "work").unwrap()["id"], "A0000000-0000");
-        // A terminal of the list by any of its panes, or by name.
-        for given in ["t1", "t4", "logs", "work", "d000", "A0000000"] {
-            assert_eq!(find_terminal(&l, &names, given).unwrap()["id"], "A0000000-0000", "{given}");
+        for find in [find_space(&l, "").err(), find_tab(&l, " ").err(), find_pane(&l, &names, "").err()] {
+            assert_eq!(find.unwrap().kind, "usage", "an unset variable is no name");
         }
-        assert_eq!(find_terminal(&l, &names, "t9").unwrap_err().kind, "not_found");
+    }
+
+    #[test]
+    fn a_terminal_to_take_is_found_by_address_first_then_by_either_name() {
+        let space = |id: &str, name: &str, address: &str| {
+            json!({"id": id, "name": name, "tabs": [{"id": format!("D{id}"), "name": "",
+                "root": {"id": format!("P{id}"), "terminal": {"address": address}}}]})
+        };
+        // t2 is in no Space; a Space is called what t3 is; one is called `t1`.
+        let l = json!({"spaces": [space("A0000000", "work", "t1"), space("B0000000", "api", "t3"),
+            space("C0000000", "t1", "t4"), space("E0000000", "", "t5")]});
+        let live = json!([{"address": "t1", "name": "shell"}, {"address": "t2", "name": "api"},
+            {"address": "t3"}, {"address": "t4"}, {"address": "t5", "name": "loose"}, {"address": "t6", "name": "bg"}]);
+        let find =
+            |given: &str| find_terminal(&l, &live, given).map(|(s, a)| (s["id"].as_str().unwrap().to_string(), a));
+        for (given, id, address) in [
+            ("t1", "A0000000", "t1"), // not the Space called t1
+            ("work", "A0000000", "t1"),
+            ("shell", "A0000000", "t1"),
+            ("loose", "E0000000", "t5"),
+            ("b000", "B0000000", "t3"),
+        ] {
+            assert_eq!(find(given).unwrap(), (id.to_string(), address.to_string()), "{given}");
+        }
+        let e = find("api").unwrap_err();
+        assert_eq!((e.kind.as_str(), e.message.as_str()), ("ambiguous", "api names t3 and t2"));
+        for given in ["t2", "bg"] {
+            let e = find(given).unwrap_err();
+            assert!(e.kind == "not_found" && e.message.contains("not in the devices' list"), "{given}: {}", e.message);
+        }
+        assert_eq!(find("t9").unwrap_err().message, "no terminal is t9");
+        assert_eq!(find("").unwrap_err().kind, "usage");
     }
 
     #[test]
