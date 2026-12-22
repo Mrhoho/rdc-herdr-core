@@ -820,3 +820,46 @@ async fn output_to_an_attached_viewer_never_reaches_the_notifier() {
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A holder link nobody reads but the test, and a terminal on it for each `n`.
+fn on_link(core: &Core, instance: &str, n: usize) -> (Vec<u32>, mpsc::Receiver<Vec<u8>>) {
+    let (writer, frames) = mpsc::channel();
+    let (bye, _) = mpsc::channel();
+    let mut st = core.lock();
+    st.holders.push(Link { writer, pid: 0, instance: instance.into(), current: true, bye, bye_rx: None });
+    let ids = (0..n).map(|_| {
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let id = st.reg.create(new, 0).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some(instance.into());
+        id
+    });
+    (ids.collect(), frames)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_holder_delays_the_others_answers_once_not_for_each_of_its_terminals() {
+    let (core, root) = test_core();
+    let (stuck, asked_stuck) = on_link(&core, "stuck", 10);
+    let (well, asked_well) = on_link(&core, "well", 2);
+    let start = tokio::time::Instant::now();
+    let ids = [stuck.clone(), well.clone()].concat();
+    let asking = tokio::spawn({
+        let core = core.clone();
+        async move { core.fronts(ids).await }
+    });
+    tokio::task::yield_now().await;
+    let asked = |frames: &mpsc::Receiver<Vec<u8>>| frames.try_iter().filter(|f| f[0] == proto::FOREGROUND).count();
+    assert_eq!((asked(&asked_stuck), asked(&asked_well)), (10, 2), "all asked before any answered");
+    for id in &well {
+        for tx in core.lock().foreground.remove(id).unwrap() {
+            tx.send(proto::Foreground::front(*id as i32)).unwrap();
+        }
+    }
+    let fronts = asking.await.unwrap();
+    let took = start.elapsed();
+    drop(core);
+    remove_root(&root);
+    let expected: Vec<_> = stuck.iter().map(|id| (*id, -1)).chain(well.iter().map(|id| (*id, *id as i32))).collect();
+    assert_eq!(fronts.iter().map(|(id, f)| (*id, f.pgid)).collect::<Vec<_>>(), expected);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}

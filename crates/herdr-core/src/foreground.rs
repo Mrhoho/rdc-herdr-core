@@ -5,7 +5,6 @@
 
 #[cfg(feature = "nearshell")]
 use crate::holder_proto::Foreground as Front;
-use crate::input::front_answer;
 use crate::runtime::Core;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -472,14 +471,9 @@ impl Core {
         let mut fronts = Fronts::default();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<(u32, Option<u32>)> =
-                self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| (t.id(), t.pid)).collect();
+            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             let mut samples = Vec::with_capacity(live.len());
-            // Asked all at once: the holder answers them in one go, not one
-            // wake-up of both sides after another.
-            let asked: Vec<_> = live.into_iter().map(|(id, _program)| (id, self.ask_front(id))).collect();
-            for (id, answer) in asked {
-                let front = front_answer(answer).await;
+            for (id, front) in self.fronts(live).await {
                 let pgid = front.pgid;
                 samples.push((id, front, (pgid > 0).then(|| fronts.about(pgid)).flatten()));
             }

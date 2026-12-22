@@ -606,6 +606,10 @@ processes it already knows is kept: the holder opens only those new in a
 job, the core only a program new in front, and both keep them open while
 they stay (their pids are then not reused).
 
+On every platform a sample asks all holders at once, and all have one second
+together to answer: a stuck holder delays a sample by that second, however many
+terminals it has.
+
 ## Agent notifications
 
 Nearshell builds keep agent notifications and advertise the hello feature
