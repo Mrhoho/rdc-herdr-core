@@ -746,6 +746,8 @@ pub struct Pty {
     output: File,
     job: OwnedHandle,
     pid: u32,
+    /// What `foreground` read of the job before.
+    seen: std::sync::Mutex<super::windows_foreground::Seen>,
 }
 
 pub struct Process {
@@ -983,7 +985,7 @@ pub fn spawn_pty(
         // The console holds its own ends now.
         drop((in_r, out_w));
         let process = Process { pid: pi.dwProcessId, handle, console: console.clone() };
-        Ok((Pty { console, input, output, job, pid: pi.dwProcessId }, process))
+        Ok((Pty { console, input, output, job, pid: pi.dwProcessId, seen: Default::default() }, process))
     }
 }
 
@@ -1007,7 +1009,8 @@ impl Pty {
     /// No process groups on a pseudo console: a known shell's newest child,
     /// else the terminal's first process; and what its job says of the rest.
     pub fn foreground(&self) -> crate::holder_proto::Foreground {
-        super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid)
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid, &mut seen)
     }
 
     /// Ctrl+C through the console for an interrupt; anything harder ends the
