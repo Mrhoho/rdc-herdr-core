@@ -434,10 +434,10 @@ pub(super) fn open(paths: &Paths, name: Option<String>, run: NewPane, json: bool
 }
 
 /// Bare `nhc`'s "new": in a new Space too, or as before where the app still
-/// keeps the layout.
+/// keeps the layout or it has no room.
 pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
     match new_space(None, run.clone(), call) {
-        Err(e) if e.kind == "following" => {
+        Err(e) if matches!(e.kind.as_str(), "following" | "capacity") => {
             let r = call("terminal.run", run)?;
             let t = for_people(r.clone())["address"].as_str().unwrap_or("?").to_string();
             eprintln!("[{CLI_NAME}] {t} runs, but no Space shows it ({}): {CLI_NAME} attach {t}", e.kind);
@@ -461,6 +461,9 @@ fn session_env() -> std::collections::BTreeMap<String, String> {
 /// Before a person's `attach`: when someone else has the terminal's Space,
 /// what they type would go nowhere. Says who has it and offers to take it.
 pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError> {
+    if !surface::can_ask() {
+        return Ok(());
+    }
     let l = match call("layout.get", json!({})) {
         Ok(l) => l,
         Err(e) if e.kind == "unknown_method" => return Ok(()), // a core older than Spaces
@@ -475,7 +478,7 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     }
     let t = call("terminal.get", json!({"terminal": terminal}))?;
     let Some((space, who)) = held(&l, &t["address"]) else { return Ok(()) };
-    let name = space["name"].as_str().unwrap_or_default();
+    let name = shown(&space["name"]);
     eprintln!("{who} has the Space \"{name}\": you can watch, but what you type goes nowhere.");
     if surface::confirmed("Take it over? They can no longer type into it.")? {
         call("layout.takeover", json!({"space": space["id"]}))?;
@@ -497,7 +500,7 @@ fn held<'a>(l: &'a Value, address: &Value) -> Option<(&'a Value, String)> {
         return None;
     }
     let who = match owner.as_str() {
-        Some(device) => format!("Device {}\u{2026}", device.get(..8).unwrap_or(device)),
+        Some(_) => format!("Device {}\u{2026}", short_id(owner)),
         None => "That machine's user".into(),
     };
     Some((space, who))
@@ -524,7 +527,13 @@ fn leaves<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
 }
 
 fn short_id(id: &Value) -> String {
-    id.as_str().unwrap_or_default().chars().take(8).collect()
+    shown(id).chars().take(8).collect()
+}
+
+/// Text from a layout as a terminal may print it: whoever named a Space, a
+/// tab or a pane may be on another device, and must not drive this terminal.
+fn shown(text: &Value) -> String {
+    text.as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Whether `given` names this: its name, or the start of its id (any case).
@@ -607,18 +616,20 @@ impl Names {
 fn describe(l: &Value, names: &Names, only: Option<&Value>) -> String {
     let mut out = Vec::new();
     for s in spaces(l).filter(|s| only.is_none_or(|o| s["id"] == *o)) {
-        let owner = match l["owners"][s["id"].as_str().unwrap_or_default()].as_str() {
-            Some(device) => format!("  [device {}…]", &device[..device.len().min(8)]),
-            None => String::new(),
-        };
-        out.push(format!("{}  {}{owner}", s["name"].as_str().unwrap_or_default(), short_id(&s["id"])));
+        let owner = &l["owners"][s["id"].as_str().unwrap_or_default()];
+        let owner = if owner.is_string() { format!("  [device {}…]", short_id(owner)) } else { String::new() };
+        out.push(format!("{}  {}{owner}", shown(&s["name"]), short_id(&s["id"])));
         for t in tabs(s) {
             let zoom = if t["zoom"].is_string() { "  (zoomed)" } else { "" };
-            out.push(format!("  tab {}  {}{zoom}", t["name"].as_str().unwrap_or_default(), short_id(&t["id"])));
+            out.push(format!("  tab {}  {}{zoom}", shown(&t["name"]), short_id(&t["id"])));
             let mut panes = Vec::new();
             leaves(&t["root"], &mut panes);
             for p in panes {
-                let name = p["displayName"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
+                let name = if p["displayName"].is_string() {
+                    format!("  {}", shown(&p["displayName"]))
+                } else {
+                    String::new()
+                };
                 out.push(format!("    {}  {}{name}", short_id(&p["id"]), names.address(&p["terminal"])));
             }
         }
@@ -649,6 +660,10 @@ mod tests {
             "work  A0000000  [device 01234567…]\n  tab   D0000000  (zoomed)\n    C1111111  t1\n    C2222222  t4  logs"
         );
         assert_eq!(describe(&json!({"spaces": []}), &names, None), "no Spaces");
+        // No name drives the terminal it is printed on.
+        let evil = json!({"spaces": [{"id": "A0000000-0000", "name": "a\u{1b}]0;x\u{7}b", "tabs": [
+            {"id": "D0000000-0000", "name": "t\u{9b}2J", "root": {"id": "C0000000-0000", "displayName": "p\r\u{8}"}}]}]});
+        assert!(!describe(&evil, &names, None).contains(|c: char| c.is_control() && c != '\n'));
         // Panes by address, name or id; Spaces by name or id, not by a short prefix.
         assert_eq!(find_pane(&l, &names, "t4").unwrap().1["id"], "C2222222-0000");
         assert_eq!(find_pane(&l, &names, "logs").unwrap().1["id"], "C2222222-0000");

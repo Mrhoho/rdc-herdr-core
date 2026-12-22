@@ -29,6 +29,22 @@ impl Person {
         Person { pty, child, seen: Vec::new() }
     }
 
+    /// In a session of its own on that terminal, as a terminal window starts
+    /// it: Ctrl+C there is a signal.
+    fn runs_in_a_window(mut cmd: Command) -> Person {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: two async-signal-safe calls between fork and exec, on its stdin.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+        Person::runs(cmd)
+    }
+
     fn sees(&mut self, want: &str) -> &mut Person {
         self.pty.until(&mut self.seen, want);
         self
@@ -273,6 +289,52 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     std::thread::sleep(Duration::from_millis(700));
     p.types("\x1c").sees("[detached from box/t1]");
     p.ends();
+}
+
+/// The list catches signals while it is up; the question after it must end by
+/// Ctrl+C or a kill as any does, and the attach after that by its own rules.
+#[test]
+fn a_question_after_the_list_ends_by_ctrl_c_or_a_kill() {
+    use std::os::unix::process::ExitStatusExt;
+    let w = World::new();
+    let mut p = person(&w.mac, &["-m", "box", "open", "--name", "wo\u{7}rk", "sh"]);
+    p.types("echo made-$((40+2))\r").sees("made-42").types("\x1c").sees("[detached from box/t1]");
+    p.ends();
+    for (args, down) in [(&[][..], "\x1b[B"), (&["attach"], "")] {
+        for (how, signal) in [("\x03", libc::SIGINT), ("", libc::SIGTERM)] {
+            let mut cmd = w.boxed.cmd();
+            cmd.args(args);
+            let mut p = Person::runs_in_a_window(cmd);
+            p.sees("t1").types(down);
+            std::thread::sleep(Duration::from_millis(200));
+            // The name without its control character.
+            p.types("\r").sees("the Space \"work\"").sees("[y/N]");
+            if how.is_empty() {
+                // SAFETY: a signal to the test's own child.
+                unsafe { libc::kill(p.child.id() as i32, signal) };
+            }
+            p.types(how);
+            // Reading on: macOS keeps a session's leader until its terminal is read.
+            let ended = eventually("the question to end", || {
+                p.pty.drain(&mut p.seen);
+                p.child.try_wait().unwrap()
+            });
+            assert_eq!(ended.signal(), Some(signal), "{args:?} {how:?}");
+        }
+    }
+    // Watching after the question: a kill gives the terminal back first.
+    let mut p = person(&w.boxed, &[]);
+    p.sees("t1").types("\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    p.types("\r").sees("[y/N]").types("\r").sees("made-42");
+    // SAFETY: as above.
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGTERM) };
+    let ended = eventually("the attach to end", || {
+        p.pty.drain(&mut p.seen);
+        p.child.try_wait().unwrap()
+    });
+    assert_eq!(ended.signal(), None, "it left by itself");
+    assert!(p.pty.cooked());
 }
 
 /// The core is started outside the desktop login: what a person starts from

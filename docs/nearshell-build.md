@@ -335,7 +335,7 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 
 状态：已实现（2026-12-22），由 `src/cli/surface.rs`、`src/cli/layout.rs`、`src/platform/systemd.rs` 的单元测试与 `tests/nhc_commands.rs` 验证。
 
-`nhc` 与上游 `hc` 是同一套代码；只有 Nearshell 构建按 `src/cli/surface.rs` 的 `SURFACE` 表决定给人看哪些命令，默认构建的命令、帮助与行为同上游。每条命令必须在表里且只有一行，合并上游带来的新命令没有归类时单元测试失败。总帮助是单独的 `src/help_nhc.txt`，测试核对它与表一致。
+`nhc` 与上游 `hc` 是同一套代码；只有 Nearshell 构建按 `src/cli/surface.rs` 的 `SURFACE` 表决定给人看哪些命令，默认构建的命令、帮助与行为同上游。每条命令必须在表里且只有一行，合并上游带来的新命令或新子命令没有归类时单元测试失败（给已有命令加选项不会提醒）。总帮助是单独的 `src/help_nhc.txt`，测试核对它与表一致，并记着上游 `src/help.txt` 的摘要：合并后摘要变了就失败，先人工比对两份、搬过适用的改动，再更新摘要。
 
 | 类 | 命令 | 行为 |
 |---|---|---|
@@ -348,10 +348,10 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 “人”指 stdin 与 stdout 都是终端且没有 `--json`。其余情形（脚本、管道、`--json`）的行为与输出形状不变。
 
 - `nhc open [--name N] [程序…]`：在新 Space 里启动程序（默认 shell）并接入。没有终端可接时返回 `usage`，什么也不启动，提示用 `nhc space new`。接入失败时程序仍在它的 Space 里，错误提示给出地址。
-- 不带命令的 `nhc` 列表里的 `new…` 不是命令，不在表里，行为同 `open`：在新 Space 起 shell 并接入。布局仍跟随 App 的 document（错误码 `following`）时退回普通终端并说明它不在任何 Space。
+- 不带命令的 `nhc` 列表里的 `new…` 不是命令，不在表里，行为同 `open`：在新 Space 起 shell 并接入。布局仍跟随 App 的 document（错误码 `following`）或布局已满（`capacity`）时退回普通终端并说明它不在任何 Space。
 - `run` 同上游，不建 Space，环境也照旧；在 Space 里的终端启动时仍并入那个终端的 tab。区别：要能操作并在手机上看到用 `open`，跑完拿结果用 `run`。不在 Space 的终端照常列在 `nhc` 的列表与 `nhc ls` 里。
 - 创建类命令（`open`、`new…`、`space new`、`tab new`、`pane split`）的 `layout.create` 失败时，CLI 按 pane 标签找到已启动的终端并结束、移除；清理不成则在提示里给出它的地址。core 已不在时不再发请求（那会启动另一个 core），提示用 `nhc ls` 查看。
-- 人用 `attach`（或在列表里选一个）接入时，若它的 Space 由别人占用（本机用户遇到设备接管，或 `-m` 时设备遇到那台机器的用户或另一台设备），先说明输入不会生效，并问是否接管：是则 `layout.takeover` 后接入，否则只观看，Ctrl+D 取消（退出码 130）。`--observe` 与非交互不问。`layout.get` 的 `caller` 是发起连接声明的设备，用来判断是不是自己；经 `-m` 连到没有这个字段的旧 core 时不问。
+- 人用 `attach`（或在列表里选一个）接入时，若它的 Space 由别人占用（本机用户遇到设备接管，或 `-m` 时设备遇到那台机器的用户或另一台设备），先说明输入不会生效，并问是否接管：是则 `layout.takeover` 后接入，否则只观看，Ctrl+D 取消（退出码 130）。`--observe` 与非交互不问。`layout.get` 的 `caller` 是发起连接声明的设备，用来判断是不是自己；经 `-m` 时没有这个字段（旧 core，或连接没有声明设备）就不问。问题写到 stderr，stderr 不是终端时接管与停止都不问，照原来执行。名字里的控制字符不打印。
 - `server stop` 的问题写明会结束几个终端；答否为 `cancelled`（130），core 不动。
 
 ### 登录会话的环境

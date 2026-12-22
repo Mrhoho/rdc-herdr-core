@@ -878,6 +878,14 @@ pub mod console {
         }
     }
 
+    /// Undoes `catch_termination`, for reading a line: a signal ends us again.
+    #[cfg(feature = "nearshell")]
+    pub fn release_termination() {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+    }
+
     pub fn terminated() -> bool {
         TERMINATED.load(std::sync::atomic::Ordering::SeqCst)
     }

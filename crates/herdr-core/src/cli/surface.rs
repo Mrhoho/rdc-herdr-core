@@ -21,8 +21,8 @@ pub(super) enum Class {
 }
 use Class::*;
 
-/// A command with subcommands is one row, or `<command> <subcommand>` for
-/// each. Bare `nhc` is not a command; its `new` does as `open` does.
+/// A command with subcommands has a row for each, `<command> <subcommand>`,
+/// unless all of it is hidden or refused. Bare `nhc` is not a command; its `new` does as `open` does.
 pub(super) const SURFACE: &[(&str, Class)] = &[
     ("run", Kept),
     ("ls", Kept),
@@ -39,16 +39,31 @@ pub(super) const SURFACE: &[(&str, Class)] = &[
     ("wait", Kept),
     ("put", Kept),
     ("exec", Kept),
-    ("file", Kept),
+    ("file read", Kept),
+    ("file write", Kept),
+    ("file edit", Kept),
     ("templates", Kept),
     ("server start", Kept),
     ("server status", Kept),
     ("server restart", Kept),
     ("server stop", Confirmed),
     ("open", Added),
-    ("space", Added),
-    ("tab", Added),
-    ("pane", Added),
+    ("space ls", Added),
+    ("space new", Added),
+    ("space rename", Added),
+    ("space rm", Added),
+    ("space mv", Added),
+    ("space take", Added),
+    ("tab ls", Added),
+    ("tab new", Added),
+    ("tab rename", Added),
+    ("tab rm", Added),
+    ("pane split", Added),
+    ("pane rm", Added),
+    ("pane swap", Added),
+    ("pane zoom", Added),
+    ("pane rename", Added),
+    ("pane mv", Added),
     ("takeover", Added),
     ("update", Refused),
     ("machine", Refused),
@@ -72,6 +87,9 @@ pub(super) fn offered(cmd: clap::Command) -> clap::Command {
 
 /// `server stop` typed by a person: every program in a terminal ends with it.
 pub(super) fn confirm_stop(paths: &Paths) -> Result<(), RpcError> {
+    if !can_ask() {
+        return Ok(());
+    }
     let Some(stream) = client::existing(paths)? else { return Ok(()) };
     let status = client::call(&stream, "server.status", json!({}))?;
     let ends = match status["live"].as_u64() {
@@ -87,8 +105,18 @@ pub(super) fn confirm_stop(paths: &Paths) -> Result<(), RpcError> {
     Err(cancelled())
 }
 
+/// Whether a question would be seen: it goes to stderr.
+pub(super) fn can_ask() -> bool {
+    std::io::stderr().is_terminal()
+}
+
 /// Asks at this terminal. Anything but yes is no; no answer at all (Ctrl+D) cancels.
 pub(super) fn confirmed(question: &str) -> Result<bool, RpcError> {
+    // The picker before us left signals to its loop; nothing looks at them here.
+    crate::platform::console::release_termination();
+    if crate::attach::terminated() {
+        return Err(cancelled());
+    }
     eprint!("{question} [y/N] ");
     let mut answer = String::new();
     if std::io::stdin().read_line(&mut answer).map_err(|e| RpcError::internal(e.to_string()))? == 0 {
@@ -109,12 +137,9 @@ mod tests {
         let mut commands = Vec::new();
         for c in Cli::command().get_subcommands() {
             let name = c.get_name().to_string();
-            let prefix = format!("{name} ");
-            if SURFACE.iter().any(|(n, _)| n.starts_with(&prefix)) {
-                commands.extend(c.get_subcommands().map(|sub| format!("{prefix}{}", sub.get_name())));
-            } else {
-                commands.push(name);
-            }
+            let whole = SURFACE.iter().any(|(n, class)| *n == name && matches!(class, Hidden | Refused));
+            let subs = c.get_subcommands().map(|sub| format!("{name} {}", sub.get_name()));
+            if whole || !c.has_subcommands() { commands.push(name) } else { commands.extend(subs) }
         }
         for c in &commands {
             assert_eq!(row(c), 1, "`{c}` must be in SURFACE once: decide what Nearshell does with it");
@@ -142,6 +167,20 @@ mod tests {
             assert_eq!(shown.iter().any(|n| n == name), offered, "`{name}` in the command list");
         }
         assert!(crate::branding::text(SKILL).contains("nhc open"));
+    }
+
+    /// `help_nhc.txt` is written by hand beside upstream's `help.txt`. When a
+    /// merge changes that one, carry over what holds for nhc too, then record
+    /// its new digest here.
+    #[test]
+    fn upstreams_help_is_the_one_ours_was_checked_against() {
+        use sha2::Digest;
+        let upstream = include_str!("../help.txt").replace("\r\n", "\n");
+        let digest: String = sha2::Sha256::digest(upstream).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            digest, "1f0856a2c1d087f6c90025719462df8a8dfc8cfa67126f2ee009e4169bfc128e",
+            "help.txt changed: compare it with help_nhc.txt, then update this digest"
+        );
     }
 
     #[test]
