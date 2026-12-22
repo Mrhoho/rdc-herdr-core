@@ -279,7 +279,7 @@ fn a_command_says_first_that_it_is_in_the_background_and_attach_does_not() {
     let sent = log();
     let method = |line: &str| Some(serde_json::from_str::<Value>(line).ok()?["method"].as_str()?.to_string());
     let methods: Vec<String> = sent.lines().filter_map(method).take(4).collect();
-    assert_eq!(methods, ["layout.presence", "layout.get", "terminal.get", "hello"]);
+    assert_eq!(methods, ["layout.presence", "terminal.get", "layout.get", "hello"]);
 
     // A machine out of reach is dialed once, with its reason.
     let before = w.spawned().len();

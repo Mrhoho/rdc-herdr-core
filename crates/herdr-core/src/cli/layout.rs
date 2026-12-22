@@ -459,10 +459,10 @@ pub(super) fn open_bg(name: Option<String>, run: NewPane, json: bool, call: Call
 }
 
 /// Bare `nhc`'s "new": as `open` does, or as before where the app still
-/// keeps the layout or it has no room.
+/// keeps the layout, it has no room, or the core's layout is another version's.
 pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
     match new_terminal(None, run.clone(), true, call) {
-        Err(e) if matches!(e.kind.as_str(), "following" | "capacity") => {
+        Err(e) if matches!(e.kind.as_str(), "following" | "capacity" | "unknown_method" | "client_outdated") => {
             let r = call("terminal.run", run)?;
             let t = for_people(r.clone())["address"].as_str().unwrap_or("?").to_string();
             eprintln!("[{CLI_NAME}] {t} runs, but your devices do not show it ({}): {CLI_NAME} attach {t}", e.kind);
@@ -489,11 +489,15 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     if !surface::can_ask() {
         return Ok(());
     }
+    // Whether there is a terminal to attach to: attaching would fail the same.
+    let t = call("terminal.get", json!({"terminal": terminal}))?;
+    // The rest is only for the question. A core that cannot say who has it
+    // (another version's) is attached to without one, and drops what may not
+    // be typed as ever.
     let l = match call("layout.get", json!({})) {
         Ok(l) => l,
-        Err(e) if e.kind == "unknown_method" => return Ok(()), // a core older than Spaces
-        // Not reached: attaching would only try the same again.
-        Err(e) => return Err(e),
+        Err(e) if e.kind == "unavailable" => return Err(e), // the connection ended
+        Err(_) => return Ok(()),
     };
     // An older core on another machine does not say which device we are there.
     if (on_this_machine() && l["owners"].as_object().is_none_or(|o| o.is_empty()))
@@ -501,7 +505,6 @@ pub(super) fn offer_takeover(terminal: &str, call: Call) -> Result<(), RpcError>
     {
         return Ok(());
     }
-    let t = call("terminal.get", json!({"terminal": terminal}))?;
     let Some((space, tab, who)) = held(&l, &t["address"]) else { return Ok(()) };
     let address = for_people(t.clone())["address"].as_str().unwrap_or("?").to_string();
     let name = [tab, space].into_iter().map(|n| shown(&n["name"])).find(|n| !n.is_empty());
