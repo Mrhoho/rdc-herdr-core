@@ -19,8 +19,22 @@ pub struct World {
     pub guardian: guardian::Guardian,
 }
 
+/// Starts a program just copied into place. Another test's fork may hold the
+/// copy open for writing for a moment longer (Linux: ETXTBSY).
+pub fn unbusy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match start() {
+            Err(e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(26) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r.unwrap(),
+        }
+    }
+}
+
 pub fn build_info(bin: &Path) -> Value {
-    value(os::clear_env(&mut Command::new(bin)).args(["build-info", "--json"]).output().unwrap())
+    value(unbusy(|| os::clear_env(&mut Command::new(bin)).args(["build-info", "--json"]).output()))
 }
 
 impl World {
@@ -83,7 +97,7 @@ impl World {
 
     /// `<bin> --json <args>`.
     pub fn cli_as(&self, bin: &Path, args: &[&str]) -> Output {
-        self.command(bin).arg("--json").args(args).output().unwrap()
+        unbusy(|| self.command(bin).arg("--json").args(args).output())
     }
 
     pub fn cli(&self, args: &[&str]) -> Output {
