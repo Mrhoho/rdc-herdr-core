@@ -23,9 +23,17 @@ struct Person {
 }
 
 impl Person {
-    fn runs(mut cmd: Command) -> Person {
-        let pty = Pty::new(100, 30);
-        let child = cmd.stdin(pty.tty()).stdout(pty.tty()).stderr(pty.tty()).spawn().unwrap();
+    fn runs(cmd: Command) -> Person {
+        Person::on(Pty::new(100, 30), cmd, None)
+    }
+
+    fn runs_with_stderr(cmd: Command, stderr: std::process::Stdio) -> Person {
+        Person::on(Pty::new(100, 30), cmd, Some(stderr))
+    }
+
+    fn on(pty: Pty, mut cmd: Command, stderr: Option<std::process::Stdio>) -> Person {
+        let stderr = stderr.unwrap_or_else(|| pty.tty().into());
+        let child = cmd.stdin(pty.tty()).stdout(pty.tty()).stderr(stderr).spawn().unwrap();
         Person { pty, child, seen: Vec::new() }
     }
 
@@ -33,9 +41,13 @@ impl Person {
     /// it: Ctrl+C there is a signal.
     fn runs_in_a_window(mut cmd: Command) -> Person {
         use std::os::unix::process::CommandExt;
-        // SAFETY: two async-signal-safe calls between fork and exec, on its stdin.
+        // SAFETY: async-signal-safe calls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
+                // Not what a background job running these tests ignores.
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -259,6 +271,15 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     let (_, text) = p.ends();
     assert!(!text.contains("lost-42"), "{text}");
     assert_eq!(owners(), 1);
+    // Not asked (nobody would see it): watching all the same.
+    let mut cmd = w.boxed.cmd();
+    cmd.args(["attach", "t1"]);
+    let mut p = Person::runs_with_stderr(cmd, std::process::Stdio::null());
+    p.sees("again-42").types("echo unasked-$((40+2))\r");
+    std::thread::sleep(Duration::from_millis(500));
+    p.types("\x1c");
+    let (code, text) = p.ends();
+    assert!(code == 0 && !text.contains("unasked-42"), "{code}: {text}");
     // Only watching: no question.
     let mut p = person(&w.boxed, &["attach", "--observe", "t1"]);
     p.sees("again-42").types("\x1c").sees("[detached from t1]");
@@ -278,6 +299,107 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     std::thread::sleep(Duration::from_millis(700));
     p.types("\x1c").sees("[detached from box/t1]");
     p.ends();
+}
+
+/// Puts itself in front of `core`: what asks about the layout gets `kind` for
+/// an answer (none: the connection ends), all else is the core's own. Dropped,
+/// the core has its socket back, to be stopped by.
+fn without_layout(core: &Core, kind: Option<&'static str>) -> impl Drop + use<> {
+    struct Back(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let _ = std::fs::rename(&self.0, &self.1);
+        }
+    }
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let (front, real) = (core.root.join("run/c.sock"), core.root.join("run/real.sock"));
+    std::fs::rename(&front, &real).unwrap();
+    let listener = UnixListener::bind(&front).unwrap();
+    let back = Back(real.clone(), front);
+    let serve = move |client: UnixStream, core: UnixStream| -> std::io::Result<()> {
+        let (mut asks, mut answers) = (BufReader::new(client.try_clone()?), BufReader::new(core.try_clone()?));
+        let mut line = String::new();
+        while asks.read_line(&mut line)? > 0 {
+            let ask: Value = serde_json::from_str(&line)?;
+            if ask["method"].as_str().unwrap_or_default().starts_with("layout.") {
+                let Some(kind) = kind else { return Ok(()) };
+                let e = json!({"code": -32000, "message": "not here", "data": {"kind": kind, "hint": ""}});
+                writeln!(&client, "{}", json!({"jsonrpc": "2.0", "id": ask["id"], "error": e}))?;
+            } else {
+                (&core).write_all(line.as_bytes())?;
+                let mut answer = String::new();
+                answers.read_line(&mut answer)?;
+                (&client).write_all(answer.as_bytes())?;
+            }
+            if ask["params"]["framed"] == true {
+                // Frames from here on, both ways.
+                let (mut to, end) = (core.try_clone()?, core.try_clone()?);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut asks, &mut to);
+                    let _ = end.shutdown(std::net::Shutdown::Write);
+                });
+                std::io::copy(&mut answers, &mut &client)?;
+                return client.shutdown(std::net::Shutdown::Both);
+            }
+            line.clear();
+        }
+        Ok(())
+    };
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let real = real.clone();
+            std::thread::spawn(move || UnixStream::connect(real).and_then(|core| serve(client, core)));
+        }
+    });
+    back
+}
+
+/// Who has a terminal is asked only to say so: a core that answers that
+/// question some other way is attached to all the same.
+#[test]
+fn attaching_does_not_need_to_know_who_has_the_terminal() {
+    for kind in ["client_outdated", "unknown_method", "layout_unavailable", "an_error_of_later"] {
+        let w = World::new();
+        w.boxed.json(&["run", "--bg", "sh"]);
+        let _front = without_layout(&w.boxed, Some(kind));
+        for (core, args, pick) in [
+            (&w.boxed, &["attach", "t1"][..], ""),
+            (&w.boxed, &["attach"], "\r"),
+            (&w.boxed, &[], "\x1b[B\r"),
+            (&w.mac, &["-m", "box", "attach", "t1"], ""),
+            (&w.mac, &["-m", "box"], "\x1b[B\r"),
+        ] {
+            let mut p = person(core, args);
+            if !pick.is_empty() {
+                p.sees("t1").types(pick);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            p.types("echo in-$((40+2))\r").sees("in-42").types("clear\r\x1c").sees("[detached from");
+            let (code, text) = p.ends();
+            assert!(code == 0 && !text.contains("[y/N]") && !text.contains("not here"), "{kind} {args:?}: {text}");
+        }
+        if kind == "an_error_of_later" {
+            continue;
+        }
+        // The list's "new" runs its shell and says devices do not show it.
+        for (core, args) in [(&w.boxed, &[][..]), (&w.mac, &["-m", "box"])] {
+            let mut p = person(core, args);
+            p.sees("new").types("\r").sees(&format!("your devices do not show it ({kind})"));
+            std::thread::sleep(Duration::from_millis(700));
+            p.types("\x1c").sees("[detached from");
+            assert_eq!(p.ends().0, 0);
+        }
+    }
+    // A connection that ends there is no answer.
+    let s = Core::new("");
+    s.json(&["run", "--bg", "sh"]);
+    let _front = without_layout(&s, None);
+    let (code, text) = person(&s, &["attach", "t1"]).ends();
+    assert!(code == 5 && text.contains("error:"), "{code}: {text}");
+    // Nor is there anything to attach to where there is no such terminal.
+    let (code, text) = person(&s, &["attach", "t9"]).ends();
+    assert!(code == 3 && text.contains("t9"), "{code}: {text}");
 }
 
 /// Taking a terminal takes it alone, whatever was made beside it, and says
