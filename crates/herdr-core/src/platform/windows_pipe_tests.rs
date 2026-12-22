@@ -327,12 +327,11 @@ fn making_a_held_name_says_whose_it_is() {
     };
     let (name, _p) = forged("held-forged-h");
     assert_eq!(kind(super::listen(&name).map(drop).unwrap_err()), "pipe_name_taken");
+    let (name, _p) = forged("held-forged-c");
     // `serve` reports it as a client does: the code, and what to do about it.
     let said = crate::server::serve_error(make_async(&name).unwrap_err());
     assert_eq!(said.kind, "pipe_name_taken");
     assert!(!said.hint.is_empty(), "{said:?}");
-    let (name, _p) = forged("held-forged-c");
-    assert_eq!(kind(make_async(&name).unwrap_err()), "pipe_name_taken");
     let elevated = |n: &str| {
         let name = pipe(n);
         let p = make(&name, &pipe_sddl(&sid, "HI"));
