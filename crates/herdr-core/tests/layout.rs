@@ -542,6 +542,17 @@ fn an_owner_change_that_cannot_be_saved_still_reaches_clients() {
     assert_eq!(std::fs::read(&saved).unwrap(), before, "nothing was saved");
     assert_eq!(mac.call(2, "layout.get", list())["result"]["version"].as_u64(), Some(version));
 
+    // A change that cannot be saved is refused whole: no item, no owner for
+    // it, and its terminal still in the background.
+    s.cli(&["run", "--bg", "cat"]);
+    let loose = phone.call("layout.get", list())["result"]["background"][0].clone();
+    let edit = json!({"operation": {"newItem": {"item": ITEM2, "name": "x", "pane": PANE3, "identity": loose}}});
+    let refused = phone.call("layout.apply", json!({"edits": [edit]}));
+    assert_eq!(refused["error"]["data"]["kind"], "internal", "{refused}");
+    let same = phone.call("layout.get", list())["result"].clone();
+    assert_eq!((&same["items"], &same["owners"]), (&placed["items"], &json!({})));
+    assert_eq!(same["background"], json!([loose]));
+
     // Saved again, the next change is newer than what clients heard.
     std::fs::remove_dir(&blocked).unwrap();
     let taken = phone.call("layout.takeover", json!({"item": ITEM}))["result"].clone();
