@@ -389,6 +389,16 @@ and RPC restart `environment` are rejected, and `restart_environment` is not adv
 These restrictions do not apply to upstream/default builds. Launcher and
 App integration details are in `docs/nearshell-build.md` in the source tree.
 
+The user's devices show one list of terminals, each with one or more panes.
+`nhc open` is for a program the user will use and see on a phone; `nhc run`
+is for one that finishes and gives its result. What you `run` from a listed
+terminal joins it by itself; otherwise a `run` is not in the list. To start
+something in the list yourself: `nhc open --bg -- <program>` (piped, it
+prints the record `run --bg` gives: use its `address`; `--name` only names it
+on the devices). Without `--bg`, `open` attaches
+and needs a person's terminal. `nhc server stop` asks only a person at a
+terminal; it ends every program, so never stop the core yourself.
+
 There is no `nhc machine`: Nearshell keeps machines in its node service
 (the app, or `nearshell-node --mac machine` on a Mac), and the core reaches
 none itself (`machines_moved`). The machine paragraphs under "Other machines
@@ -402,8 +412,8 @@ send t7 hi` equals `nhc send box/t7 hi`. One command reaches one machine
 (`cross_machine` otherwise); with `-m` nothing defaults to your terminal, so
 give the address. Human output prefixes box's addresses (`box/t7`); `--json`
 is box's own answer plus `"machine": "box"`. `not_owner` means someone
-else has that Space there (box's own user, or another device): tell the
-user and stop. Take it (`nhc -m box space take <space>`) only when the user
+else has that terminal there (box's own user, or another device): tell the
+user and stop. Take it (`nhc -m box takeover t7`) only when the user
 asks: it takes input away from whoever has it at once. Exit codes:
 `machine_unknown` (no machine has that name) 4; the connection ended while
 the command ran (`unavailable`) 5; box could not be reached 1, its kind

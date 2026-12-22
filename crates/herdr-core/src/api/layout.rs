@@ -121,12 +121,14 @@ fn result(core: &Core, st: &State) -> LayoutResult {
         spaces: st.layout.doc.spaces.clone(),
         unplaced: unplaced(core, st).into_iter().map(|u| u.identity).collect(),
         owners: st.owners.list(),
+        caller: None,
     }
 }
 
 pub(super) async fn layout_get(core: Ctx<'_>, _: Empty) -> Result<LayoutResult, RpcError> {
+    let caller = core.declared().map(|d| d.device.clone());
     let st = core.lock();
-    Ok(result(core, &st))
+    Ok(LayoutResult { caller, ..result(core, &st) })
 }
 
 /// Layout calls change the layout here only once it no longer follows an
@@ -243,7 +245,7 @@ fn done(doc: &Document, edit: &Edit) -> bool {
 }
 
 /// The label that ties a terminal to the pane it was started for.
-const PANE_LABEL: &str = "nearshell.pane";
+pub(crate) const PANE_LABEL: &str = "nearshell.pane";
 
 pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Result<LayoutResult, RpcError> {
     let LayoutCreateParams { mut edit, mut run } = p;
@@ -344,7 +346,7 @@ fn here(core: &Core, on: Option<&str>) -> Result<(), RpcError> {
     match on.filter(|on| *on != core.info.id && *on != core.info.name) {
         None => Ok(()),
         Some(_) => Err(RpcError::invalid_params("a layout shows this core's terminals only")
-            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> space new"))),
+            .with_hint(format!("for another machine's: {CLI_NAME} -m <machine> open"))),
     }
 }
 
@@ -649,7 +651,7 @@ pub(crate) fn may_type_here(core: &Core, st: &State, device: Option<&str>, id: u
 }
 
 fn not_owner() -> RpcError {
-    RpcError::new("not_owner", "another device has this terminal's Space", "take the Space over first")
+    RpcError::new("not_owner", "another device has this terminal", "take it over first")
 }
 
 /// Typing calls from a device need its Space (a call from this machine's

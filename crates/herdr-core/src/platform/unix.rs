@@ -870,11 +870,29 @@ pub mod console {
         TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+    /// What each of them did before `catch_termination`.
+    static BEFORE: [std::sync::atomic::AtomicUsize; 3] =
+        [const { std::sync::atomic::AtomicUsize::new(libc::SIG_DFL) }; 3];
+
     /// A kill (TERM, HUP, INT) only sets a flag: the input loop sees it within one
     /// poll and leaves through the normal cleanup, so the terminal is given back.
     pub fn catch_termination() {
-        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-            unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
+        let ours = on_signal as *const () as libc::sighandler_t;
+        for (signal, before) in SIGNALS.iter().zip(&BEFORE) {
+            let was = unsafe { libc::signal(*signal, ours) };
+            if was != ours && was != libc::SIG_ERR {
+                before.store(was, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Undoes `catch_termination`, for reading a line: a signal does what it
+    /// did before (ends us, or nothing under nohup).
+    #[cfg(feature = "nearshell")]
+    pub fn release_termination() {
+        for (signal, before) in SIGNALS.iter().zip(&BEFORE) {
+            unsafe { libc::signal(*signal, before.load(std::sync::atomic::Ordering::SeqCst)) };
         }
     }
 

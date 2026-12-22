@@ -1016,6 +1016,10 @@ pub struct LayoutResult {
     /// Spaces a device took over, by Space id: only it types into them.
     /// Any other Space is this machine's user's.
     pub owners: std::collections::BTreeMap<String, String>,
+    /// `layout.get`: the device the asking connection declared, as `owners`
+    /// names it. Absent: it acts for this machine's user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// Take a Space over: from now on only the caller types into it.
