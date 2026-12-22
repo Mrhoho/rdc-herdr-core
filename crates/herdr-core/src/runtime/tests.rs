@@ -863,3 +863,39 @@ async fn a_stuck_holder_delays_the_others_answers_once_not_for_each_of_its_termi
     assert_eq!(fronts.iter().map(|(id, f)| (*id, f.pgid)).collect::<Vec<_>>(), expected);
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
+
+/// Windows: a terminal long idle is walked rarely, but within four samples
+/// once it printed, or its holder said another process joined or left.
+#[cfg(all(windows, feature = "nearshell"))]
+#[tokio::test]
+async fn output_and_what_the_holder_says_of_the_job_have_a_quiet_terminal_walked_again() {
+    let (core, root) = test_core();
+    let (ids, _frames) = on_link(&core, "fake", 1);
+    let mut front = std::process::Command::new("ping")
+        .args(["-n", "60", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = front.id() as i32;
+    let mut agents = None;
+    let mut walks = Vec::new();
+    for round in 1..=80 {
+        if round == 73 {
+            core.output(&mut core.lock(), ids[0], b"drawn");
+        }
+        let members = Some((round >= 77) as u64);
+        let said = proto::Foreground { members, ..proto::Foreground::front(pid) };
+        let mut samples = vec![(ids[0], said, crate::foreground::about(pid))];
+        assert!(samples[0].2.is_some());
+        agents = core.name_agents(agents, &mut samples).await;
+        walks.push(agents.as_ref().unwrap().walks);
+    }
+    front.kill().unwrap();
+    front.wait().unwrap();
+    drop(core);
+    remove_root(&root);
+    let walked = |from: usize, to: usize| walks[to - 1] - walks[from - 1];
+    assert_eq!(walked(64, 72), 0, "quiet: {walks:?}");
+    assert_eq!(walked(72, 76), 1, "it printed: {walks:?}");
+    assert_eq!(walked(76, 80), 1, "its job changed: {walks:?}");
+}
