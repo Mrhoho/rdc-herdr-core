@@ -1,6 +1,6 @@
-//! What a person's `nhc` does at a terminal: `open`, bare `nhc`'s "new" and
-//! a typed `run` show in a Space, `server stop` asks, and `attach` says when
-//! another device has the Space. Scripts and `--json` are as they were.
+//! What a person's `nhc` does at a terminal: `open` and bare `nhc`'s "new"
+//! show in a Space (`run` does not), `server stop` asks, and `attach` says
+//! when another device has the Space. Scripts and `--json` are as they were.
 #![cfg(all(unix, feature = "nearshell"))]
 
 #[path = "common/guardian.rs"]
@@ -142,47 +142,41 @@ fn new_in_the_picker_shows_the_shell_in_a_new_space() {
     assert_eq!(p.ends().0, 0);
 }
 
+/// `run` is for a result: it makes no Space, whoever types it.
 #[test]
-fn a_run_typed_at_a_terminal_shows_in_a_new_space_and_a_scripts_does_not() {
+fn a_run_makes_no_space() {
     let s = Core::new("");
-    // A script's, whatever it waits for: as upstream, and the same JSON.
-    let started = s.json(&["run", "--bg", "sleep", "300"]);
-    assert_eq!(started["address"], "t1");
-    assert!(started.get("unplaced").is_none(), "{started}");
+    assert_eq!(s.json(&["run", "--bg", "sleep", "300"])["address"], "t1");
     let out = s.run(&["run", "echo", "piped"]);
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "piped\n");
-    // A person's `--json`, `--rm`, or child of another: as upstream too.
-    for args in [
-        &["--json", "run", "--bg", "sleep", "300"][..],
-        &["run", "--bg", "--rm", "sleep", "300"],
-        &["run", "--bg", "--parent", "t1", "sleep", "300"],
-    ] {
-        let (code, text) = person(&s, args).ends();
-        assert_eq!(code, 0, "{text}");
-    }
-    assert_eq!((spaces(&layout(&s)).len(), unplaced(&s)), (0, 4));
+    let (code, text) = person(&s, &["run", "--bg", "sleep", "300"]).ends();
+    assert!(code == 0 && text.contains("started"), "{code}: {text}");
+    assert_eq!((spaces(&layout(&s)).len(), unplaced(&s)), (0, 2));
 
-    // A person's: in a Space named after the folder.
-    let dir = folder(&s);
-    let (code, text) = person(&s, &["run", "--bg", "--cwd", dir.to_str().unwrap(), "sleep", "300"]).ends();
-    assert!(code == 0 && text.contains("started") && !text.contains("no Space"), "{text}");
-    eventually("its Space", || (spaces(&layout(&s)).first()?.0 == "project").then_some(()));
-    // One that is waited for: there while it runs, gone once it has ended.
+    // Nor while a person waits for it.
     let mut p = person(&s, &["run", "echo run-$((40+2)); read x; exit 3"]);
-    eventually("the second Space", || (spaces(&layout(&s)).len() == 2).then_some(()));
-    let running = spaces(&layout(&s))[1].1[0][0].clone();
+    let running = eventually("it to run", || {
+        let l = layout(&s);
+        assert!(spaces(&l).is_empty(), "{l}");
+        let unplaced = l["unplaced"].as_array().unwrap();
+        Some(unplaced.get(2)?["address"].as_str().unwrap().to_string())
+    });
     s.json(&["keys", &running, "enter"]);
     p.sees("run-42");
     let (code, text) = p.ends();
     assert!(code == 3 && text.contains("(exit 3)"), "{code}: {text}");
-    eventually("the Space gone", || (spaces(&layout(&s)).len() == 1).then_some(()));
-    assert_eq!(unplaced(&s), 4);
+    assert!(spaces(&layout(&s)).is_empty());
+
+    // The picker lists what is in no Space.
+    let mut p = person(&s, &[]);
+    p.sees("new").sees("t1").types("\x03");
+    p.ends();
 }
 
-/// Until the app hands the layout over, the core may not make Spaces: a
-/// person's terminal runs all the same and says so.
+/// Until the app hands the layout over, the core may not make Spaces: `open`
+/// starts nothing, the picker's "new" runs all the same and says so.
 #[test]
-fn without_a_layout_to_change_a_run_says_it_is_in_no_space() {
+fn without_a_layout_to_change_open_refuses_and_new_says_it_is_in_no_space() {
     let s = Core::new("");
     let stream = herdr_core::platform::connect(&s.root.join("run/c.sock")).unwrap();
     let call = |method: &str, params: Value| herdr_core::client::call(&stream, method, params).unwrap();
@@ -190,18 +184,15 @@ fn without_a_layout_to_change_a_run_says_it_is_in_no_space() {
     let app = json!({"schemaVersion": 1, "coreID": id, "spaces": [], "operations": []});
     call("doc.set", json!({"name": "nearshell.layout", "value": app, "version": 0}));
 
-    let (code, text) = person(&s, &["run", "--bg", "sleep", "300"]).ends();
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains("t1 started") && text.contains("t1 runs, but no Space shows it (following)"), "{text}");
     let (code, text) = person(&s, &["open", "sleep", "300"]).ends();
     assert!(code != 0 && text.contains("follows the app's layout"), "{code}: {text}");
-    assert_eq!((terminals(&s), unplaced(&s)), (1, 1), "open left nothing");
+    assert_eq!((terminals(&s), unplaced(&s)), (0, 0), "open left nothing");
     let mut cmd = s.cmd();
     cmd.env("SHELL", "/bin/sh");
     let mut p = Person::runs(cmd);
     p.sees("new").types("\r").sees("(following)");
     std::thread::sleep(Duration::from_millis(700));
-    p.types("\x1c").sees("[detached from t2]");
+    p.types("\x1c").sees("[detached from t1]");
     assert_eq!(p.ends().0, 0);
 }
 
@@ -311,9 +302,8 @@ fn a_program_a_person_starts_gets_their_desktop_session() {
         text.lines().filter(|l| theirs.contains(l)).count()
     };
     assert_eq!(env_of(&["open"], false), 2);
-    assert_eq!(env_of(&["run", "--bg"], false), 2);
     assert_eq!(env_of(&["open"], true), 0, "an ssh login's is not a desktop's");
-    assert_eq!(env_of(&["run", "--bg", "--rm"], false), 0, "not in a Space: as before");
+    assert_eq!(env_of(&["run", "--bg"], false), 0, "a run's environment is as upstream's");
     let logs = s.root.join("state/herdr-core/default/core.log");
     assert!(!std::fs::read_to_string(logs).unwrap_or_default().contains("elsewhere:7"));
 }

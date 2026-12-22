@@ -439,29 +439,11 @@ pub(super) fn new_shell(run: Value, call: Call) -> Result<String, RpcError> {
     match new_space(None, run.clone(), call) {
         Err(e) if e.kind == "following" => {
             let r = call("terminal.run", run)?;
-            say_unplaced(&json!({"address": for_people(r.clone())["address"], "unplaced": e.kind}));
+            let t = for_people(r.clone())["address"].as_str().unwrap_or("?").to_string();
+            eprintln!("[{CLI_NAME}] {t} runs, but no Space shows it ({}): {CLI_NAME} attach {t}", e.kind);
             Ok(r["address"].as_str().unwrap_or_default().to_string())
         }
         r => r,
-    }
-}
-
-/// `run` typed by a person outside any terminal of ours: it shows in a new
-/// Space while it runs. Inside one it is that terminal's child and joins its
-/// tab; `--rm` is for a command nobody means to look at again.
-pub(super) fn place_run(p: &mut RunParams, json: bool) {
-    p.new_space = interactive(json) && !p.rm && p.parent.is_none() && (p.no_parent || client::terminal_id().is_none());
-    // A kept terminal outlives the login these belong to.
-    if p.new_space && !p.keep && on_this_machine() {
-        p.env = session_env();
-    }
-}
-
-/// Says when a run's terminal is in no Space though it was to be.
-pub(super) fn say_unplaced(r: &Value) {
-    if let Some(why) = r["unplaced"].as_str() {
-        let t = r["address"].as_str().unwrap_or("?");
-        eprintln!("[{CLI_NAME}] {t} runs, but no Space shows it ({why}): {CLI_NAME} attach {t}");
     }
 }
 

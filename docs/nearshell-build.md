@@ -339,8 +339,7 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 
 | 类 | 命令 | 行为 |
 |---|---|---|
-| `Kept` | `ls` `get` `attach` `read` `kill` `rm` `label` `keep` `send` `keys` `interrupt` `wait` `put` `exec` `file` `templates` `server start\|status\|restart` | 同上游（`attach` 的归属提示见下） |
-| `Changed` | `run`，以及不带命令的 `nhc` 列表里的 `new` | 人用时放进新 Space |
+| `Kept` | `run` `ls` `get` `attach` `read` `kill` `rm` `label` `keep` `send` `keys` `interrupt` `wait` `put` `exec` `file` `templates` `server start\|status\|restart` | 同上游（`attach` 的归属提示见下） |
 | `Added` | `open` `space` `tab` `pane` `takeover` | Nearshell 自己的 |
 | `Hidden` | `connect` `serve` `hold` `install` `build-info` `schema` `events` | 供程序调用，照常工作，只是不在帮助里 |
 | `Refused` | `update`、`machine` | 固定错误码 `managed_distribution`、`machines_moved`，提示写替代做法；不在帮助里 |
@@ -349,15 +348,15 @@ config 顶层的 `machine_connect = ["<程序>", …, "{machine}"]` 是到达另
 “人”指 stdin 与 stdout 都是终端且没有 `--json`。其余情形（脚本、管道、`--json`）的行为与输出形状不变。
 
 - `nhc open [--name N] [程序…]`：在新 Space 里启动程序（默认 shell）并接入。没有终端可接时返回 `usage`，什么也不启动，提示用 `nhc space new`。接入失败时程序仍在它的 Space 里，错误提示给出地址。
-- `new…` 同 `open`。布局仍跟随 App 的 document（错误码 `following`）时退回普通终端并说明它不在任何 Space。
-- 人输入的 `run`：CLI 在 `terminal.run` 里带 `new_space`，core 给终端贴上新 pane 的 `nearshell.pane` 标签，启动后放进新 Space；程序结束后 pane 照常消失。放不进去（如 `following`、布局已满）不影响程序运行，结果带 `unplaced`（错误码），CLI 说明它不在任何 Space。`--rm`、`--parent`、在本 core 的终端里运行（子终端，加入父终端的 tab；`--no-parent` 除外）时不带 `new_space`。旧 core 忽略这个字段。
+- 不带命令的 `nhc` 列表里的 `new…` 不是命令，不在表里，行为同 `open`：在新 Space 起 shell 并接入。布局仍跟随 App 的 document（错误码 `following`）时退回普通终端并说明它不在任何 Space。
+- `run` 同上游，不建 Space，环境也照旧；在 Space 里的终端启动时仍并入那个终端的 tab。区别：要能操作并在手机上看到用 `open`，跑完拿结果用 `run`。不在 Space 的终端照常列在 `nhc` 的列表与 `nhc ls` 里。
 - 创建类命令（`open`、`new…`、`space new`、`tab new`、`pane split`）的 `layout.create` 失败时，CLI 按 pane 标签找到已启动的终端并结束、移除；清理不成则在提示里给出它的地址。core 已不在时不再发请求（那会启动另一个 core），提示用 `nhc ls` 查看。
 - 人用 `attach`（或在列表里选一个）接入时，若它的 Space 由别人占用（本机用户遇到设备接管，或 `-m` 时设备遇到那台机器的用户或另一台设备），先说明输入不会生效，并问是否接管：是则 `layout.takeover` 后接入，否则只观看，Ctrl+D 取消（退出码 130）。`--observe` 与非交互不问。`layout.get` 的 `caller` 是发起连接声明的设备，用来判断是不是自己；经 `-m` 连到没有这个字段的旧 core 时不问。
 - `server stop` 的问题写明会结束几个终端；答否为 `cancelled`（130），core 不动。
 
 ### 登录会话的环境
 
-core 常由 systemd 启动，桌面会话未必把 `DISPLAY` 等交给用户管理器（GNOME、KDE 会，部分窗口管理器不会），由它启动的程序就打不开窗口。人从本机桌面终端用 `open`、`new…` 或会进新 Space 的 `run` 启动程序时，CLI 把自己环境里的登录会话变量作为这次调用的 per-call env 传过去，覆盖 core 自己的值：
+core 常由 systemd 启动，桌面会话未必把 `DISPLAY` 等交给用户管理器（GNOME、KDE 会，部分窗口管理器不会），由它启动的程序就打不开窗口。人从本机桌面终端用 `open` 或 `new…` 启动程序时，CLI 把自己环境里的登录会话变量作为这次调用的 per-call env 传过去，覆盖 core 自己的值：
 
 - 只传 `src/platform/systemd.rs` 的 `SESSION` 名单（`DISPLAY`、`WAYLAND_DISPLAY`、`XAUTHORITY`、`DBUS_SESSION_BUS_ADDRESS`、`SSH_AUTH_SOCK` 与 `XDG_*` 会话变量），空值、连不上的显示与 SSH agent 去掉；其他变量（含 `PATH`、token）不传。值不写日志。
 - 不传的情形：ssh 登录（沿用“ssh 登录的会话变量不进程序”的规则）、在本 core 的终端里运行（变量可能属于更早的登录）、`-m`、`--keep`、脚本与 `--json`。

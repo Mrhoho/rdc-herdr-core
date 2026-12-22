@@ -390,13 +390,12 @@ These restrictions do not apply to upstream/default builds. Launcher and
 App integration details are in `docs/nearshell-build.md` in the source tree.
 
 Spaces are what the user sees on their devices. What you start with `nhc run`
-from your terminal joins your tab by itself. From a script or with `--json`,
-`nhc run` puts nothing in a Space otherwise; `nhc space new -- <program>`
-starts one in a new Space, without attaching. `nhc open [program]` is the
-user's: it does the same and attaches, so it needs a terminal. A `run` the
-user types in a shell of theirs also gets a Space. `nhc server stop` asks
-only a person at a terminal; it ends every program, so never stop the core
-yourself.
+from a terminal in a Space joins its tab by itself; otherwise `nhc run` makes
+no Space. In short: `open` is for a program to use and see on a phone, `run`
+for one that finishes and gives its result. `nhc open [program]` starts it in
+a new Space and attaches, so it needs a person's terminal; `nhc space new --
+<program>` does it without attaching. `nhc server stop` asks only a person at
+a terminal; it ends every program, so never stop the core yourself.
 
 There is no `nhc machine`: Nearshell keeps machines in its node service
 (the app, or `nearshell-node --mac machine` on a Mac), and the core reaches

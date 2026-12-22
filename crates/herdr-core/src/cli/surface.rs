@@ -10,9 +10,6 @@ use super::*;
 pub(super) enum Class {
     /// As upstream.
     Kept,
-    /// Upstream's, done Nearshell's way for a person at a terminal: what it
-    /// starts goes into a Space. Scripts and `--json` get upstream's.
-    Changed,
     /// Nearshell's own.
     Added,
     /// Works as ever, for programs: left out of the help.
@@ -25,9 +22,9 @@ pub(super) enum Class {
 use Class::*;
 
 /// A command with subcommands is one row, or `<command> <subcommand>` for
-/// each. Bare `nhc` is not a command; its `new` is as `open`.
+/// each. Bare `nhc` is not a command; its `new` does as `open` does.
 pub(super) const SURFACE: &[(&str, Class)] = &[
-    ("run", Changed),
+    ("run", Kept),
     ("ls", Kept),
     ("get", Kept),
     ("attach", Kept),

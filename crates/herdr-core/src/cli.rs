@@ -680,11 +680,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             p.wait = !p.bg;
             p.die_with_parent = !p.outlive_parent; // what an older core reads
-            #[cfg(feature = "nearshell")]
-            layout::place_run(&mut p, json);
             let r = call("terminal.run", to(&p))?;
-            #[cfg(feature = "nearshell")]
-            layout::say_unplaced(&r);
             if p.wait && !asked {
                 return ran(&r);
             }

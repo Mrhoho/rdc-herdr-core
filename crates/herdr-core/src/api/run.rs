@@ -28,12 +28,8 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    #[cfg(feature = "nearshell")]
-    let space = std::mem::take(&mut p.new_space).then(|| super::layout::plan_space(core, &mut p));
     let started = start(core, p, template).await?;
     let id = started.id();
-    #[cfg(feature = "nearshell")]
-    let unplaced = space.and_then(|s| s.and_then(|edit| super::layout::show_started(core, edit, &started)).err());
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
         None => None,
@@ -63,14 +59,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         }
     };
     core.flush_saved().await?;
-    Ok(RunResult {
-        terminal: Public(started),
-        first_message,
-        wait,
-        output,
-        #[cfg(feature = "nearshell")]
-        unplaced: unplaced.map(|e| e.kind),
-    })
+    Ok(RunResult { terminal: Public(started), first_message, wait, output })
 }
 
 /// Output a run hands back: at most `RUN_OUTPUT` bytes, whole lines from the

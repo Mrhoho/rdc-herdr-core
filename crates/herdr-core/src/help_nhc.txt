@@ -6,8 +6,9 @@ Usage: nhc <command> [options]
 Terminals
   open [program]              start it (default: your shell) in a new Space and attach
                               (--name N: the Space's name)
-  run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait). Typed at
-                              a terminal, it shows in a new Space while it runs
+                              To use it, and see it on your phone: open.
+  run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait)
+                              To have it finish and get its result: run (no Space).
   ls                          list live terminals (--all: finished too)
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)

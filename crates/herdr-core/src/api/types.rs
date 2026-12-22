@@ -342,12 +342,6 @@ pub struct RunParams {
     /// Who is calling (`HC_TERMINAL_ID` inside a terminal).
     #[arg(skip)]
     pub caller: Option<String>,
-    /// Show it in a new Space of its own (what the CLI asks when a person runs
-    /// it). It runs even if that cannot be: the result's `unplaced` says why.
-    #[cfg(feature = "nearshell")]
-    #[arg(skip)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub new_space: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -1002,10 +996,6 @@ pub struct RunResult {
     /// history unless it is a full-screen app).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// With `new_space`: why no Space shows it (an error kind, as `layout.create`'s).
-    #[cfg(feature = "nearshell")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unplaced: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
