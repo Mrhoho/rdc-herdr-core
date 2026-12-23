@@ -1,6 +1,6 @@
 //! `file.stream`: a file's bytes on a channel, as fast as its reader takes them.
 
-use super::disk::{CALL, DISK, PLACE, touch, touch_for};
+use super::disk::{CALL, DISK, PLACE, going_on, touch};
 use super::list::modified_ms;
 use super::place::{given, io, reach};
 use crate::api::{FileStreamParams, FileStreamResult};
@@ -221,7 +221,7 @@ async fn feed(place: Place, channel: u32, room: Arc<Notify>, mut source: Source,
         }
         let read = DISK.run(limit, limit, move || {
             let path = source.path.clone();
-            let read = touch_for(&path, limit, || Ok(source.read())).map_err(|e| io(&e))?;
+            let read = going_on(&path, limit, || source.read());
             Ok((source, read))
         });
         let bytes = tokio::select! {

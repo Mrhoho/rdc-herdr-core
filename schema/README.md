@@ -355,8 +355,10 @@ with `timed_out`. It holds a place until the system lets go of it: opening
 folders and files and reading streams share 8, `file.resolve` has 4, and the
 sizes, times and links beside a list 4, without which it still gives names.
 With no place free for 2 s a call fails with `busy` (a stream ends with
-`timed_out`). While one hangs, others on the same path or below it fail with
-`timed_out` at once and hold no place. A `file.list` makes two such calls and two
+`timed_out`). Once one has not answered for 0.5 s (a read of an open file:
+for its 10 s or 60 s), new calls on the same path or below it fail with
+`timed_out` at once and hold no place, until it answers: a drive that only
+wakes up can cause that, so try again. A list or stream that is open already goes on. A `file.list` makes two such calls and two
 2 s looks, so allow it 30 s. Nothing else in the core waits for any of them.
 `$/cancelRequest` does not end them.
 

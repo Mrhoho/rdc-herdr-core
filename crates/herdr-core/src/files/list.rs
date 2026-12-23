@@ -1,13 +1,13 @@
 //! `file.list`: a folder, a page at a time.
 
-use super::disk::{CALL, DISK, FACTS, PLACE, timed_out, touch};
+use super::disk::{CALL, DISK, FACTS, PLACE, STUCK, going_on, timed_out, touch};
 use super::place::{follow, given, io, raw, reach};
 use crate::api::{FileEntry, FileListParams, FileListResult};
 use crate::platform;
 use crate::rpc::RpcError;
 use std::cmp::Ordering;
 use std::ffi::OsString;
-use std::fs::{FileType, Metadata};
+use std::fs::{DirEntry, FileType, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -181,26 +181,46 @@ async fn look_up(paths: Vec<(PathBuf, bool)>) -> Vec<Option<FileEntry>> {
 
 /// Names and kinds only, at most `most` of them; whether there were more.
 fn scan(dir: &Path, hidden: bool, most: usize) -> Result<(Vec<Entry>, bool), RpcError> {
+    let folder = touch(dir, || std::fs::read_dir(platform::os_path(dir))).map_err(|e| io(&e))?;
+    gather(dir, folder, hidden, most)
+}
+
+/// `scan` once `dir` is open: any step of `folder` may hang as well.
+fn gather(
+    dir: &Path,
+    mut folder: impl Iterator<Item = std::io::Result<DirEntry>>,
+    hidden: bool,
+    most: usize,
+) -> Result<(Vec<Entry>, bool), RpcError> {
     let started = Instant::now();
     let mut entries = Vec::new();
-    let folder = touch(dir, || std::fs::read_dir(platform::os_path(dir))).map_err(|e| io(&e))?;
-    for (i, entry) in folder.enumerate() {
+    // Kind and hidden flag are a look at the entry on some disks.
+    let mut step = || {
+        going_on(dir, STUCK, || {
+            let entry = folder.next()?;
+            Some(entry.map(|e| {
+                let kind = e.file_type().map_or("other", kind);
+                (kind, hidden || !platform::is_hidden(&e), e.file_name())
+            }))
+        })
+    };
+    let mut i = 0;
+    while let Some(entry) = step() {
         if i == most {
             return Ok((entries, true));
         }
         if started.elapsed() > CALL {
             return Err(timed_out()); // nobody waits for it any more
         }
-        let entry = match entry {
+        i += 1;
+        let (kind, shown, name) = match entry {
             Ok(entry) => entry,
             Err(e) if entries.is_empty() => return Err(io(&e)),
             Err(_) => return Ok((entries, true)),
         };
-        if !hidden && platform::is_hidden(&entry) {
-            continue;
+        if shown {
+            entries.push(Entry { folder: kind == "dir", link: kind == "link", name, kind, facts: None });
         }
-        let kind = entry.file_type().map_or("other", kind);
-        entries.push(Entry { folder: kind == "dir", link: kind == "link", name: entry.file_name(), kind, facts: None });
     }
     Ok((entries, false))
 }
@@ -303,6 +323,28 @@ mod tests {
         assert!(some.len() == 10 && truncated);
         let (all, truncated) = scan(&dir, true, 20).unwrap();
         assert!(all.len() == 20 && !truncated);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_hangs_part_way_is_not_read_again_until_it_goes_on() {
+        let dir = std::env::temp_dir().join(format!("hc-list-{}", platform::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), "").unwrap();
+        let (free, held) = std::sync::mpsc::channel::<()>();
+        let at = dir.clone();
+        let hung = std::thread::spawn(move || {
+            let rest = std::iter::from_fn(move || {
+                let _ = held.recv();
+                None
+            });
+            gather(&at, std::fs::read_dir(&at).unwrap().chain(rest), true, 10).unwrap().0.len()
+        });
+        std::thread::sleep(STUCK + Duration::from_millis(200));
+        assert_eq!(scan(&dir, true, 10).err().unwrap().kind, "timed_out");
+        drop(free);
+        assert_eq!(hung.join().unwrap(), 1);
+        assert_eq!(scan(&dir, true, 10).unwrap().0.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

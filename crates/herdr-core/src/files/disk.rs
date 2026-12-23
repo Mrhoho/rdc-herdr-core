@@ -177,7 +177,7 @@ impl Disk {
 /// With when to take it for stuck.
 static LOOKS: Mutex<Vec<(ThreadId, PathBuf, Instant)>> = Mutex::new(Vec::new());
 /// One that takes this long may never return.
-const STUCK: Duration = Duration::from_millis(500);
+pub const STUCK: Duration = Duration::from_millis(500);
 
 struct Look(ThreadId);
 
@@ -188,20 +188,22 @@ impl Drop for Look {
 }
 
 /// `call`, which asks the system about `path`. While one is stuck on `path` or
-/// above it, others fail at once instead of hanging a thread each. Not nested.
+/// above it, others fail at once instead of hanging a thread each.
 pub fn touch<T>(path: &Path, call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    touch_for(path, STUCK, call)
-}
-
-/// `touch` for a call that may take up to `long` and still return.
-pub fn touch_for<T>(path: &Path, long: Duration, call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let mut looks = LOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    let looks = LOOKS.lock().unwrap_or_else(|p| p.into_inner());
     if looks.iter().any(|(_, at, stuck)| path.starts_with(at) && *stuck <= Instant::now()) {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let look = Look(std::thread::current().id());
-    looks.push((look.0, path.into(), Instant::now() + long));
     drop(looks);
+    going_on(path, STUCK, call)
+}
+
+/// `call` on what is open at `path` already: others see it as stuck after
+/// `long`, but none that is stuck elsewhere ends it. Neither this nor `touch`
+/// may run inside the other.
+pub fn going_on<T>(path: &Path, long: Duration, call: impl FnOnce() -> T) -> T {
+    let look = Look(std::thread::current().id());
+    LOOKS.lock().unwrap_or_else(|p| p.into_inner()).push((look.0, path.into(), Instant::now() + long));
     call()
 }
 
@@ -301,6 +303,8 @@ mod tests {
         }
         touch(Path::new("/no such/drive 2"), || Ok(())).unwrap();
         touch(Path::new("/no such"), || Ok(())).unwrap();
+        // What was open below it before goes on.
+        assert_eq!(going_on(Path::new("/no such/drive/file"), CALL, || 1), 1);
         drop(free);
         hung.join().unwrap().unwrap();
         touch(stuck, || Ok(())).unwrap();
