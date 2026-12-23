@@ -645,7 +645,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         // It counts as ended a moment before its memory is gone.
-        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let end = std::time::Instant::now() + Duration::from_secs(2);
         while let Some(still) = fronts.about(pid) {
             assert!(std::time::Instant::now() < end, "it ended: {still:?}");
             std::thread::sleep(Duration::from_millis(20));

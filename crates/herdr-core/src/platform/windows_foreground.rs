@@ -267,7 +267,7 @@ mod tests {
         other.kill().unwrap();
         other.wait().unwrap();
         // An ended process may stay in the job's list a moment longer.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while in_front(root.id()) != (first, 1) {
             assert!(std::time::Instant::now() < end, "a process that left is closed: {:?}", in_front(root.id()));
             std::thread::sleep(std::time::Duration::from_millis(10));
