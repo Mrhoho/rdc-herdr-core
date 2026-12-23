@@ -259,6 +259,8 @@ fn attaching_where_someone_else_types_says_so_and_offers_to_take_it() {
     assert_eq!(owners(), 1);
     let (_, text) = person(&w.boxed, &["ls"]).ends();
     assert!(text.contains("#1 work [device "), "{text}");
+    let (_, text) = person(&w.mac, &["-m", "box", "ls"]).ends();
+    assert!(text.contains("#1 work [this device]"), "{text}");
     let mut p = person(&w.mac, &["-m", "box", "attach", "t1"]);
     p.types("echo again-$((40+2))\r").sees("again-42").types("\x1c").sees("[detached");
     let (_, text) = p.ends();
@@ -567,7 +569,7 @@ fn the_list_is_shown_renamed_moved_and_closed_from_the_command_line() {
     let row = |t: &str| rows.as_array().unwrap().iter().find(|r| r["address"] == t).unwrap()["item"].clone();
     assert_eq!((&row("t1")["name"], row("t3")), (&json!("web"), Value::Null));
     let l = layout(&s);
-    let first = json!({"id": l["items"][0]["id"], "name": "web", "place": 1, "owner": null,
+    let first = json!({"id": l["items"][0]["id"], "name": "web", "place": 1, "owner": null, "mine": false,
         "pane": {"id": l["items"][0]["root"]["id"], "name": null, "zoomed": false}});
     assert_eq!(row("t1"), first);
 

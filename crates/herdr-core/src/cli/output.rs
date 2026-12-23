@@ -100,7 +100,9 @@ fn listed(t: &Value) -> String {
             let owner: String = shown(&item["owner"]).chars().take(8).collect();
             let mut parts = vec![format!("#{}", item["place"])];
             parts.extend([name, pane].into_iter().filter(|p| !p.is_empty()));
-            if !owner.is_empty() {
+            if item["mine"] == true {
+                parts.push("[this device]".into());
+            } else if !owner.is_empty() {
                 parts.push(format!("[device {owner}\u{2026}]"));
             }
             parts.join(" ")

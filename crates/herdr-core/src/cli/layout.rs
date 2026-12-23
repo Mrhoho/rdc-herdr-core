@@ -279,17 +279,18 @@ pub(super) fn show(terminal: String, name: Option<String>, call: Call) -> Result
 
 /// Where each live terminal is, on `rows` of `terminal.list`: `item` is the
 /// list's entry that shows it, with its place (from 1), the pane, and the
-/// device that has it (null: that machine's user); or null in the background.
+/// device that has it (null: that machine's user; `mine`: it is the one
+/// asking); or null in the background.
 /// A core that has no such list leaves the rows as they are.
 pub(super) fn place_rows(rows: &mut Value, call: Call) {
     let Ok(l) = list(call) else { return };
     for t in rows["terminals"].as_array_mut().into_iter().flatten().filter(|t| t["state"] == "live") {
         let item = items(&l).zip(1..).find_map(|(item, place)| {
             let pane = panes(item).into_iter().find(|p| p["terminal"]["address"] == t["address"])?;
-            Some(
-                json!({"id": item["id"], "name": item["name"], "place": place, "owner": l["owners"][text(&item["id"])],
-                "pane": {"id": pane["id"], "name": pane["displayName"], "zoomed": item["zoom"] == pane["id"]}}),
-            )
+            let owner = &l["owners"][text(&item["id"])];
+            Some(json!({"id": item["id"], "name": item["name"], "place": place, "owner": owner,
+                "mine": owner.is_string() && *owner == l["caller"],
+                "pane": {"id": pane["id"], "name": pane["displayName"], "zoomed": item["zoom"] == pane["id"]}}))
         });
         // One that is closing, or began just now, is in neither.
         if item.is_none() && !l["background"].as_array().into_iter().flatten().any(|b| b["address"] == t["address"]) {
@@ -730,6 +731,16 @@ mod tests {
             "background": [{"address": "t3"}], "owners": {"B0000000": "0123456789"}});
         let mut rows = json!({"terminals": [{"address": "t2", "state": "live"}, {"address": "t3", "state": "live"},
             {"address": "t4", "state": "live"}, {"address": "t1", "state": "finished"}]});
+        let mine = |l: &Value| {
+            let mut rows = rows.clone();
+            place_rows(&mut rows, &|_, _| Ok(l.clone()));
+            rows["terminals"][0]["item"]["mine"].clone()
+        };
+        let mut from = l.clone();
+        for (caller, own) in [(json!("0123456789"), true), (json!("9999999999"), false), (Value::Null, false)] {
+            from["caller"] = caller;
+            assert_eq!(mine(&from), own);
+        }
         place_rows(&mut rows, &|_, _| Ok(l.clone()));
         let rows = rows["terminals"].as_array().unwrap();
         assert_eq!((&rows[0]["item"]["place"], &rows[0]["item"]["owner"]), (&json!(2), &json!("0123456789")));
