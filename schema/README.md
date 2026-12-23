@@ -311,16 +311,21 @@ instead of `path`, unread. To name any other entry, join its folder's `path`,
 `separator` (unless the path is empty or ends with it) and `name`.
 
 `file.list` gives folders first (links to folders too), then the rest, by name
-with case aside and digits by value. `next`, when there, is the `after` of the
+with case aside and digits by value. That takes a look at each link: one of a
+folder's first 1,000 that answers within 2 s, else the link is with the rest, whatever
+it leads to. So a slow link may be in either place, seldom in both or neither when
+that changes between two pages. `next`, when there, is the `after` of the
 page that follows; it holds a place in that order, not a count, so entries
-that come and go do not repeat or hide others. Sizes, times and link targets
-are left out when they cannot be had within 2 s.
+that come and go do not repeat or hide others. Each page reads the folder
+anew. Sizes and times are left out too when they cannot be had within 2 s, and
+so is where a link leads when that is off this machine's own disks (below).
 
 `file.resolve` answers each candidate with a `status`. It opens nothing, and
 says `missing` without a look for what could reach another machine or a
-device: shares and device paths on Windows, `/dev` and `/net`, `/proc` and `/sys`
+device, by the text or by a link on its way: shares, drives that stand for
+one and device paths on Windows, `/dev` and `/net`, `/proc` and `/sys`
 on Linux, `/home` and `/Network` (automounted) on macOS. Take `:12` and the
-like off first. `"candidates": ["."]` with a `terminal` gives the folder its
+like off first. `path` leads to it unless `path_raw` is there: pass that back. `"candidates": ["."]` with a `terminal` gives the folder its
 program works in.
 
 `file.stream` needs a framed connection. The reply gives a `channel`, then:
@@ -334,20 +339,26 @@ program works in.
   reason means the bytes may not be one whole version: `changed` (its size,
   time or place on the disk differ from when it opened; a file that grew still
   gives all it had then), `io`, `timed_out`, or `limit` (a file that does not say its
-  size, as in `/proc`, stops at 8 MiB).
+  size, as in `/proc`, stops at 8 MiB). Files that say they are longer than they
+  are, as in `/sys`, end with `done` and fewer bytes than `size`.
 - CLOSE from the client cancels: the core drops what is queued, closes the file
   and answers with an empty CLOSE.
 
 To go on after a break, stream again with `from` at what arrived and the
 `stamp` of the first reply: if the file is another one now the call fails with
-`changed`, and the client starts again. A connection has at most 8 streams and
-a core 32 (`busy`).
+`changed`, and the client starts again. A connection has at most 4 streams and
+a core 32 (`busy`). A call without an `id` streams nothing.
 
 A file call that hangs (a drive that went away, a system asking for
-permission) fails with `timed_out` after 10 s, a read of an `offline` file
-after 60 s, and holds one of the core's 8 places for such calls until the
-system lets go of it; with none free, calls fail with `busy`. Nothing else in
-the core waits for them. `$/cancelRequest` does not end them.
+permission) is given up on after 10 s, a read of an `offline` file after 60 s,
+with `timed_out`. It holds a place until the system lets go of it: opening
+folders and files and reading streams share 8, `file.resolve` has 4, and the
+sizes, times and links beside a list 4, without which it still gives names.
+With no place free for 2 s a call fails with `busy` (a stream ends with
+`timed_out`). While one hangs, others on the same path or below it fail with
+`timed_out` at once and hold no place. A `file.list` makes two such calls and two
+2 s looks, so allow it 30 s. Nothing else in the core waits for any of them.
+`$/cancelRequest` does not end them.
 
 ## Status
 

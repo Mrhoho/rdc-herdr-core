@@ -40,12 +40,15 @@ fn size(f: &Value) -> String {
     f["size"].as_u64().map(|n| n.to_string()).unwrap_or_default()
 }
 
+/// `name` on one line, whatever is in it: a line break, an escape sequence.
+fn shown(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+}
+
 /// One entry of a folder: its kind, its size, its name.
 fn row(e: &Value) -> String {
     let slash = if e["kind"] == "dir" || e["target"] == "dir" { "/" } else { "" };
-    // A name may hold anything, a line break or an escape sequence too.
-    let name: String = text(&e["name"]).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
-    format!("{:<8}{:>12}  {name}{slash}", text(&e["kind"]), size(e))
+    format!("{:<8}{:>12}  {}{slash}", text(&e["kind"]), size(e), shown(text(&e["name"])))
 }
 
 /// The caller's folder for a path here (the core's may be elsewhere).
@@ -81,8 +84,8 @@ pub(super) fn file(
             }
             let r = call("file.resolve", to(&p))?;
             let line = |(asked, f): (&String, &Value)| match f["path"].as_str() {
-                Some(path) => format!("{:<8}{:>12}  {path}", text(&f["kind"]), size(f)),
-                None => format!("{:<8}{:>12}  {asked}", text(&f["status"]), ""),
+                Some(path) => format!("{:<8}{:>12}  {}", text(&f["kind"]), size(f), shown(path)),
+                None => format!("{:<8}{:>12}  {}", text(&f["status"]), "", shown(asked)),
             };
             let found = r["found"].as_array().into_iter().flatten();
             let human = p.candidates.iter().zip(found).map(line).collect::<Vec<_>>().join("\n");
@@ -121,4 +124,12 @@ pub(super) fn file(
             Out { json: r, human }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_takes_one_line_and_moves_nothing_on_the_screen() {
+        assert_eq!(super::shown("a b\n\x1b[2Jé\u{9b}x"), "a b\u{fffd}\u{fffd}[2Jé\u{fffd}x");
+    }
 }

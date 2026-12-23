@@ -12,7 +12,16 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "nearshell-test"))]
 pub const BIN: &str = env!("CARGO_BIN_EXE_herdr-core");
+#[cfg(feature = "nearshell-test")]
+pub const BIN: &str = env!("CARGO_BIN_EXE_nhc");
+
+/// What tells a core from others: its session, or (then empty) its root.
+#[cfg(not(feature = "nearshell-test"))]
+const ROOT: (&str, &str) = ("HC_SESSION", "test");
+#[cfg(feature = "nearshell-test")]
+const ROOT: (&str, &str) = ("NEARSHELL_HC_TEST_ROOT", "");
 
 /// A program that prints every byte it receives as hex, one at a time
 /// (GNU and BSD alike; plain od waits for 16 bytes).
@@ -26,7 +35,8 @@ pub fn test_tmp() -> PathBuf {
     std::env::var_os("HC_TEST_TMPDIR").map_or(here, Into::into)
 }
 
-/// An isolated core: its own HC_SESSION and XDG dirs under [`test_tmp`].
+/// An isolated core: its own HC_SESSION and XDG dirs under [`test_tmp`]. In
+/// the builds that take no session, its own root there.
 pub struct Session {
     pub root: PathBuf,
     pub env: Vec<(String, String)>,
@@ -56,11 +66,27 @@ impl Session {
         for dir in ["run", "state", "config"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
+        // These builds make their socket's folder, private.
+        #[cfg(feature = "nearshell-test")]
+        std::fs::remove_dir(root.join("run")).unwrap();
         // Sends don't wait for fake agents to settle unless a test asks.
+        #[cfg(not(feature = "nearshell-test"))]
         let guardian = guardian::Guardian::new(&root, std::path::Path::new(BIN), false);
+        #[cfg(feature = "nearshell-test")]
+        let guardian = {
+            #[cfg(feature = "managed")]
+            {
+                let config = root.join("config/herdr-core");
+                std::fs::create_dir_all(&config).unwrap();
+                let socket = format!("socket = '{}'", os::core_socket(&root).display());
+                std::fs::write(config.join("config.toml"), socket).unwrap();
+            }
+            let env = os::env_json(serde_json::json!({"HOME": root, "NEARSHELL_HC_TEST_ROOT": root}));
+            guardian::Guardian::with_command(&root, &[BIN, "server", "stop"], env)
+        };
         let mut env = vec![("HC_SETTLE_MS".to_string(), "0".to_string())];
         // Windows: pipe names are machine-wide, so each core gets its own.
-        if cfg!(windows) {
+        if cfg!(all(windows, not(feature = "nearshell-test"))) {
             env.push(("HC_SOCKET".into(), os::upstream_socket(&root).display().to_string()));
         }
         Session { root, env, bin: BIN.into(), guardian }
@@ -80,7 +106,7 @@ impl Session {
         os::clear_env(&mut cmd)
             .env("PATH", path)
             .env("HOME", &self.root)
-            .env("HC_SESSION", "test")
+            .env(ROOT.0, if ROOT.1.is_empty() { self.root.as_os_str() } else { ROOT.1.as_ref() })
             .env("NEARSHELL_TEST_SESSION_ID", &self.guardian.nonce)
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -146,7 +172,7 @@ impl Session {
     }
 
     pub fn socket(&self) -> PathBuf {
-        os::upstream_socket(&self.root)
+        os::core_socket(&self.root)
     }
 
     pub fn connect_ok(&self) -> bool {
@@ -242,6 +268,8 @@ pub fn slow_runner() -> bool {
 
 /// `hc run --bg <args>`: started, not waited on; returns the address.
 pub fn run(s: &Session, args: &[&str]) -> String {
+    #[cfg(feature = "managed")] // It starts only when told to.
+    s.json(&["server", "start"]);
     s.json(&[&["run", "--bg"], args].concat())["address"].as_str().unwrap().to_string()
 }
 

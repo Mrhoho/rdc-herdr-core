@@ -1037,6 +1037,9 @@ pub struct FileFound {
     /// Absolute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Give this back instead of `path` when it is there (not Unicode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
     /// `dir`, `file` or `other`, links followed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,

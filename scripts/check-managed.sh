@@ -12,6 +12,6 @@ cargo test --locked -p herdr-core --features managed-test --lib
 NEARSHELL_HC_UPSTREAM_TEST_BIN="$scratch/hc" cargo test --locked -p herdr-core --features managed-test --test managed -- --include-ignored
 # Agent naming: real PTYs.
 cargo test --locked -p herdr-core --features managed-test --test agents
-cargo test --locked -p herdr-core --features managed-test --test notify
+cargo test --locked -p herdr-core --features managed-test --test notify --test browse
 # What a person's nhc does at a terminal.
 cargo test --locked -p herdr-core --features managed-test --test nhc_commands

@@ -1,9 +1,11 @@
 //! Where a path given to `file.list`, `file.resolve` or `file.stream` leads,
 //! and how a path or name that is not Unicode travels.
 
+use super::disk::touch;
 use crate::platform;
 use crate::rpc::RpcError;
 use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 
 /// A path as a caller gave it: `raw` (base64 of what the OS has) or `text`.
@@ -34,22 +36,101 @@ pub fn full(base: &Path, path: &OsStr) -> Option<PathBuf> {
     }
 }
 
-/// `path` without `..`, following links as the OS does for them; `Ok(None)`
-/// when `allowed` refuses a step, before anything there is touched. May block.
-pub fn settle(path: PathBuf, allowed: impl Fn(&Path) -> bool) -> std::io::Result<Option<PathBuf>> {
-    let mut at = PathBuf::new();
-    for part in path.components() {
-        if part == Component::ParentDir {
-            if !allowed(&at) {
-                return Ok(None);
+/// Links followed on one path: more are a loop.
+const LINKS: usize = 40;
+
+enum Step {
+    Root(OsString),
+    Up,
+    Name(OsString),
+}
+
+/// The steps of `path`, last first.
+fn steps(path: &Path) -> Vec<Step> {
+    let step = |part: Component| match part {
+        Component::ParentDir => Some(Step::Up),
+        Component::CurDir => None,
+        Component::Normal(name) => Some(Step::Name(name.into())),
+        root => Some(Step::Root(root.as_os_str().into())),
+    };
+    path.components().rev().filter_map(step).collect()
+}
+
+/// Where an absolute `path` is once every link on it is followed, and what is
+/// there. `Ok(None)` as soon as `allowed` refuses a place on the way, before
+/// anything there is touched. May block.
+pub fn follow(path: &Path, allowed: impl Fn(&Path) -> bool) -> std::io::Result<Option<(PathBuf, Metadata)>> {
+    let look = |at: &Path| touch(at, || std::fs::symlink_metadata(platform::os_path(at)));
+    let (mut left, mut at, mut facts, mut links) = (steps(path), PathBuf::new(), None, 0);
+    while let Some(step) = left.pop() {
+        let before = facts.take();
+        match step {
+            Step::Root(root) => at.push(root),
+            Step::Up => {
+                if before.is_some_and(|b: Metadata| !b.is_dir()) {
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                at.pop();
             }
-            at = at.canonicalize()?;
-            at.pop();
-        } else {
-            at.push(part);
+            Step::Name(name) => {
+                at.push(name);
+                if !allowed(&at) {
+                    return Ok(None);
+                }
+                let here = look(&at)?;
+                if !here.is_symlink() {
+                    facts = Some(here);
+                    continue;
+                }
+                links += 1;
+                if links > LINKS {
+                    return Err(std::io::Error::other("a loop of links"));
+                }
+                let target = touch(&at, || std::fs::read_link(platform::os_path(&at)))?;
+                at.pop();
+                let Some(target) = platform::full_path(&at, &target) else { return Ok(None) };
+                left.extend(steps(&target));
+                at = PathBuf::new();
+            }
         }
     }
-    Ok(allowed(&at).then_some(at))
+    if !allowed(&at) {
+        return Ok(None);
+    }
+    let facts = match facts {
+        Some(facts) => facts,
+        None => look(&at)?,
+    };
+    Ok(Some((at, facts)))
+}
+
+/// `path` without `..`, following links as the OS does for them, and nothing
+/// where `follow` gives nothing. May block.
+pub fn settle(path: PathBuf, allowed: impl Fn(&Path) -> bool) -> std::io::Result<Option<PathBuf>> {
+    let parts: Vec<Component> = path.components().collect();
+    let Some(last) = parts.iter().rposition(|p| *p == Component::ParentDir) else {
+        return Ok(Some(parts.iter().collect())); // one spelling of it
+    };
+    let up: PathBuf = parts[..=last].iter().collect();
+    let Some((mut at, _)) = follow(&up, allowed)? else { return Ok(None) };
+    at.extend(&parts[last + 1..]);
+    Ok(Some(at))
+}
+
+/// A path someone asked for by itself, ready to open: `timed_out` at once if a
+/// call on the way there is stuck already. May block.
+pub fn reach(base: &Path, path: &OsStr) -> Result<PathBuf, RpcError> {
+    let path = full(base, path).ok_or_else(unsupported)?;
+    let path = settle(path, |_| true).map_err(|e| io(&e))?.ok_or_else(unsupported)?;
+    let on_the_way: Vec<&Path> = path.ancestors().skip(1).collect();
+    for at in on_the_way.into_iter().rev() {
+        match touch(at, || std::fs::symlink_metadata(platform::os_path(at))) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(io(&e)),
+            // What else is wrong there, opening it tells.
+            _ => {}
+        }
+    }
+    Ok(path)
 }
 
 /// An error without the path it was about.
@@ -66,8 +147,8 @@ pub fn io(e: &std::io::Error) -> RpcError {
 }
 
 /// `path` from `base` as Windows reads it, in UTF-16: `.` and `..` folded,
-/// `\` between the parts, no `\\?\` in front. None for shares, devices and
-/// `C:x`, whose start only a process of its own has.
+/// `\` between the parts, no `\\?\` in front. None for shares, devices, a
+/// stream beside a file (`x:y`) and `C:x`, whose start only a process has.
 pub fn windows_full(base: &[u16], path: &[u16]) -> Option<Vec<u16>> {
     let slash = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
     // The drive's letter and what follows its colon.
@@ -95,7 +176,7 @@ pub fn windows_full(base: &[u16], path: &[u16]) -> Option<Vec<u16>> {
             (letter, parts)
         }
     };
-    if parts.contains(&0) {
+    if parts.contains(&0) || parts.contains(&b':'.into()) {
         return None;
     }
     let (dot, dots) = ([u16::from(b'.')], [u16::from(b'.'); 2]);
@@ -146,6 +227,7 @@ mod tests {
             r"\\?\GLOBALROOT\Device\x",
             r"\\?\C:x",
             "D:x",
+            r"dir\f:12",
             "a\0b",
         ] {
             assert_eq!(from(path), None, "{path}");

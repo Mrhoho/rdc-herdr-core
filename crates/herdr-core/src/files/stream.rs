@@ -1,8 +1,8 @@
 //! `file.stream`: a file's bytes on a channel, as fast as its reader takes them.
 
-use super::disk::{CALL, DISK, PLACE};
+use super::disk::{CALL, DISK, PLACE, touch, touch_for};
 use super::list::modified_ms;
-use super::place::{full, given, io, settle, unsupported};
+use super::place::{given, io, reach};
 use crate::api::{FileStreamParams, FileStreamResult};
 use crate::platform;
 use crate::rpc::RpcError;
@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Streams one connection has open, and all of them.
-const PER_CONNECTION: usize = 8;
+const PER_CONNECTION: usize = 4;
 const ALL: usize = 32;
 /// Credit a stream may start with.
 const LARGEST_WINDOW: usize = 4 << 20;
@@ -53,6 +53,7 @@ impl Drop for Place {
 /// The file and how far it was read; closed off the event loop.
 struct Source {
     file: Option<File>,
+    path: PathBuf,
     at: u64,
     to: u64,
     /// It said how long it is; else it is read to its end.
@@ -87,13 +88,13 @@ struct Opened {
 
 fn open(path: PathBuf, from: u64, to: Option<u64>, expected: Option<&str>) -> Result<Opened, RpcError> {
     let not_regular = || RpcError::new("not_regular", "it is not a regular file", "");
-    let path = platform::os_path(&path);
+    let there = platform::os_path(&path);
     // Opening some devices already does something.
-    if !std::fs::metadata(&path).map_err(|e| io(&e))?.is_file() {
+    if !touch(&path, || std::fs::metadata(&there)).map_err(|e| io(&e))?.is_file() {
         return Err(not_regular());
     }
-    let file = platform::open_at_once(&path).map_err(|e| io(&e))?;
-    let facts = file.metadata().map_err(|e| io(&e))?;
+    let opened = touch(&path, || platform::open_at_once(&there).and_then(|f| Ok((f.metadata()?, f))));
+    let (facts, file) = opened.map_err(|e| io(&e))?;
     if !facts.is_file() {
         return Err(not_regular()); // it became something else in between
     }
@@ -111,7 +112,7 @@ fn open(path: PathBuf, from: u64, to: Option<u64>, expected: Option<&str>) -> Re
         return Err(RpcError::invalid_params("from and to are not in the file"));
     }
     Ok(Opened {
-        source: Source { file: Some(file), at: from, to: to.unwrap_or(end).min(end), sized, stamp },
+        source: Source { file: Some(file), path, at: from, to: to.unwrap_or(end).min(end), sized, stamp },
         size: sized.then_some(facts.len()),
         modified_ms: modified_ms(&facts),
         offline: platform::is_offline(&facts),
@@ -127,7 +128,8 @@ impl Source {
         while n < bytes.len() {
             match platform::read_at(file, &mut bytes[n..], self.at + n as u64) {
                 Ok(0) => {
-                    end = Some(if self.sized { "changed" } else { "done" });
+                    // Some files say they are longer than they are (as in /sys).
+                    end = Some(self.version(file));
                     break;
                 }
                 Ok(more) => n += more,
@@ -141,20 +143,19 @@ impl Source {
         bytes.truncate(n);
         self.at += n as u64;
         if end.is_none() && self.at == self.to {
-            end = Some(match file.metadata().and_then(|facts| stamp(file, &facts)) {
-                _ if !self.sized => {
-                    if self.to == UNSIZED {
-                        "limit"
-                    } else {
-                        "done"
-                    }
-                }
-                Ok(now) if now == self.stamp => "done",
-                Ok(_) => "changed",
-                Err(_) => "io",
-            });
+            end = Some(if !self.sized && self.to == UNSIZED { "limit" } else { self.version(file) });
         }
         (bytes, end)
+    }
+
+    /// `done` if it is still the version it was when it opened.
+    fn version(&self, file: &File) -> &'static str {
+        match file.metadata().and_then(|facts| stamp(file, &facts)) {
+            _ if !self.sized => "done",
+            Ok(now) if now == self.stamp => "done",
+            Ok(_) => "changed",
+            Err(_) => "io",
+        }
     }
 }
 
@@ -177,9 +178,7 @@ pub async fn stream(
     let opened = DISK
         .run(PLACE, CALL, move || {
             let base = PathBuf::from(crate::exec::folder(p.cwd.as_deref(), from_afar));
-            let path = full(&base, &path).ok_or_else(unsupported)?;
-            let path = settle(path, |_| true).map_err(|e| io(&e))?.ok_or_else(unsupported)?;
-            open(path, p.from, p.to, p.stamp.as_deref())
+            open(reach(&base, &path)?, p.from, p.to, p.stamp.as_deref())
         })
         .await?;
     let window = p.window.map_or(WINDOW, |w| (w as usize).min(LARGEST_WINDOW));
@@ -221,7 +220,8 @@ async fn feed(place: Place, channel: u32, room: Arc<Notify>, mut source: Source,
             room.notified().await;
         }
         let read = DISK.run(limit, limit, move || {
-            let read = source.read();
+            let path = source.path.clone();
+            let read = touch_for(&path, limit, || Ok(source.read())).map_err(|e| io(&e))?;
             Ok((source, read))
         });
         let bytes = tokio::select! {

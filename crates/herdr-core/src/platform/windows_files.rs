@@ -11,7 +11,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, GetLogicalDrives,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_TYPE_DISK, GetDriveTypeW, GetFileInformationByHandle, GetFileType,
+    GetLogicalDrives,
 };
 
 /// What this OS has for a name (UTF-16LE), and a name from it.
@@ -50,9 +51,11 @@ pub fn is_local_text(text: &str) -> bool {
     !text.starts_with(['\\', '/']) || !text[1..].starts_with(['\\', '/'])
 }
 
-/// `full_path` leads to drives only.
-pub fn is_local_disk(_path: &Path) -> bool {
-    true
+/// Not a drive letter given to another machine's share.
+pub fn is_local_disk(path: &Path) -> bool {
+    const REMOTE: u32 = 4; // DRIVE_REMOTE
+    let drive: Vec<u16> = path.as_os_str().encode_wide().take(2).chain([b'\\'.into(), 0]).collect();
+    unsafe { GetDriveTypeW(drive.as_ptr()) != REMOTE }
 }
 
 pub fn open_at_once(path: &Path) -> io::Result<File> {
@@ -99,6 +102,7 @@ mod tests {
         assert_eq!(name_from_raw(raw_name(&odd)), Some(odd.clone()));
         assert_eq!(name_from_raw(vec![1]), None);
         assert!(!is_local_text(r"\\server\x") && !is_local_text("//server/x") && !is_local_text(r"\\?\C:\x"));
+        assert!(is_local_disk(&std::env::temp_dir()));
         assert!(is_local_text(r"\x") && is_local_text("C:/x") && is_local_text("ä") && is_local_text("/"));
         assert!(drives().unwrap().contains(&format!("{}\\", std::env::var("SystemDrive").unwrap())));
 

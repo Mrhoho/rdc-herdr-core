@@ -25,6 +25,17 @@ pub fn upstream_socket(root: &Path) -> PathBuf {
     return PathBuf::from(format!(r"\\.\pipe\{}.sock", root.file_name().unwrap().to_str().unwrap()));
 }
 
+/// The socket the core of `root` listens on in this build.
+#[allow(dead_code)] // Only `Session` asks.
+pub fn core_socket(root: &Path) -> PathBuf {
+    #[cfg(not(feature = "nearshell-test"))]
+    return upstream_socket(root);
+    #[cfg(all(feature = "nearshell-test", not(feature = "managed")))]
+    return herdr_core::paths::test_socket(root).unwrap();
+    #[cfg(feature = "managed-test")]
+    return root.join("run/c.sock");
+}
+
 /// The PATH of a cleared environment.
 pub fn path() -> String {
     #[cfg(unix)]

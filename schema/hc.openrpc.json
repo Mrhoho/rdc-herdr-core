@@ -313,6 +313,13 @@
               "null"
             ]
           },
+          "path_raw": {
+            "description": "Give this back instead of `path` when it is there (not Unicode).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "size": {
             "description": "Bytes in a file.",
             "format": "uint64",

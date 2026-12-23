@@ -26,8 +26,9 @@ pub(super) async fn file_resolve(core: Ctx<'_>, p: FileResolveParams) -> Result<
         Some(address) => {
             let t = record(core, resolve(core, address)?)?;
             let pid = t.pid.filter(|_| t.is_live());
+            let front = t.foreground.as_ref().map(|f| f.pid).filter(|_| t.is_live());
             let cwd = t.foreground.map(|f| f.cwd).filter(|c| !c.is_empty()).or(t.last_cwd).unwrap_or(t.cwd);
-            Some(files::Terminal { cwd, pid })
+            Some(files::Terminal { cwd, front, pid })
         }
         None => None,
     };

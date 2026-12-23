@@ -510,6 +510,16 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
         conn.wake.notified().await;
         core.prepare_repaints(&conn);
         loop {
+            // A long stream may keep this loop going: what comes up meanwhile
+            // must not wait for its end.
+            let woken = tokio::select! {
+                biased;
+                () = conn.wake.notified() => true,
+                () = std::future::ready(()) => false,
+            };
+            if woken {
+                core.prepare_repaints(&conn);
+            }
             if conn.finishing.load(std::sync::atomic::Ordering::Acquire) && conn.outbox().control_empty() {
                 return write.flush().await;
             }
@@ -517,8 +527,7 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
             let (next, drained) = {
                 let mut out = conn.outbox();
                 let next = out.next_frame();
-                let drained = next.is_none() && out.take_drained();
-                (next, drained)
+                (next, out.take_drained())
             };
             // A notify channel that had to wait is empty: the notifier sends it the latest.
             #[cfg(feature = "nearshell")]
@@ -731,6 +740,10 @@ async fn handle(core: &Arc<Core>, conn: Option<&Arc<Conn>>, plain: Option<&api::
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
+    // Nobody would learn its channel, to take from it or to close it.
+    if method == "file.stream" && request.get("id").is_none() {
+        return Handled { reply: None, framed: false, stop: false };
+    }
     let call = api::Call { core, conn, plain };
     // A watch connection reaches notifications only: refused before routing.
     #[cfg(feature = "nearshell")]

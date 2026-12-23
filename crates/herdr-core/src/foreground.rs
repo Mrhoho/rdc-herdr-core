@@ -47,6 +47,31 @@ impl Foreground {
     }
 }
 
+/// Where `pid` works, as the system names it.
+#[cfg(target_os = "linux")]
+pub fn folder(pid: i32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// Where `pid` works, as the system names it.
+#[cfg(target_os = "macos")]
+pub fn folder(pid: i32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut vnode: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut vnode).cast(), size) } != size {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
+    Some(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
+/// Where `pid` works, as the system names it.
+#[cfg(windows)]
+pub fn folder(pid: i32) -> Option<std::path::PathBuf> {
+    about(pid).map(|f| f.cwd.into())
+}
+
 /// The facts about `pid`, if it is still there to read.
 #[cfg(target_os = "linux")]
 pub fn about(pid: i32) -> Option<Foreground> {
@@ -54,7 +79,7 @@ pub fn about(pid: i32) -> Option<Foreground> {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let argv =
         cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.display().to_string();
+    let cwd = folder(pid)?.display().to_string();
     Some(Foreground::new(pid, name, argv, cwd))
 }
 
@@ -214,14 +239,9 @@ pub fn about(pid: i32) -> Option<Foreground> {
     let mut name = [0u8; 256];
     let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
     let name = String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned();
-    let mut vnode: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut vnode).cast(), size) } != size {
-        return None;
-    }
-    let path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
+    let cwd = folder(pid)?;
     let (argv, _) = procargs(pid)?;
-    Some(Foreground::new(pid, name, argv, path.to_string_lossy().into_owned()))
+    Some(Foreground::new(pid, name, argv, cwd.to_string_lossy().into_owned()))
 }
 
 /// KERN_PROCARGS2: argc, the executable path, the arguments, then the

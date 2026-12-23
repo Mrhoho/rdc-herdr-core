@@ -1,13 +1,14 @@
 //! `file.list`: a folder, a page at a time.
 
-use super::disk::{CALL, DISK, PLACE, timed_out};
-use super::place::{full, given, io, raw, settle, unsupported};
+use super::disk::{CALL, DISK, FACTS, PLACE, timed_out, touch};
+use super::place::{follow, given, io, raw, reach};
 use crate::api::{FileEntry, FileListParams, FileListResult};
 use crate::platform;
 use crate::rpc::RpcError;
 use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fs::{FileType, Metadata};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -17,9 +18,10 @@ const MOST: usize = 50_000;
 pub const PAGE: usize = 200;
 /// Links it follows to list those to folders among the folders.
 const LINKS: usize = 1000;
-/// For the facts beside the names, which the list does without after it:
-/// one dead mount must not hide the folder it is in.
-const FACTS: Duration = Duration::from_secs(2);
+/// For the facts beside the names, and for a place to look them up: the list
+/// does without after it, so one dead mount does not hide the folder it is in.
+const LOOK: Duration = Duration::from_secs(2);
+const LOOK_PLACE: Duration = Duration::from_millis(200);
 
 /// An entry's place in the list: folders first, then by name.
 struct Entry {
@@ -27,6 +29,8 @@ struct Entry {
     link: bool,
     name: OsString,
     kind: &'static str,
+    /// What `look` found, for a link looked up before the page was chosen.
+    facts: Option<Box<FileEntry>>,
 }
 
 impl Entry {
@@ -48,7 +52,8 @@ impl Entry {
     fn from_key(key: &str) -> Option<Entry> {
         let key = crate::put::decode(key)?;
         let (folder, name) = key.split_first().filter(|(folder, _)| **folder <= 1)?;
-        Some(Entry { folder: *folder == 1, link: false, name: platform::name_from_raw(name.to_vec())?, kind: "" })
+        let name = platform::name_from_raw(name.to_vec())?;
+        Some(Entry { folder: *folder == 1, link: false, name, kind: "", facts: None })
     }
 }
 
@@ -70,7 +75,10 @@ fn natural(a: &str, b: &str) -> Ordering {
         let (mut x, mut y) = (a.chars(), b.chars());
         match (x.next(), y.next()) {
             (Some(p), Some(q)) => {
-                let by = p.to_lowercase().cmp(q.to_lowercase());
+                let by = match p.is_ascii() && q.is_ascii() {
+                    true => p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase()),
+                    false => p.to_lowercase().cmp(q.to_lowercase()),
+                };
                 if by != Ordering::Equal {
                     return by;
                 }
@@ -110,36 +118,45 @@ pub async fn list(p: FileListParams, from_afar: bool) -> Result<FileListResult, 
         return Ok(FileListResult { entries: drives.into_iter().map(drive).collect(), ..Default::default() });
     }
     let (hidden, cwd) = (p.hidden, p.cwd);
-    let (dir, mut entries, truncated) = DISK
+    // Reading, choosing and dropping up to `MOST` entries all stay off the
+    // event loop. Each page reads the folder again: nothing is kept between
+    // pages that could go stale or that an open list would hold on to.
+    let (dir, mut entries, links, paths, truncated) = DISK
         .run(PLACE, CALL, move || {
             let base = PathBuf::from(crate::exec::folder(cwd.as_deref(), from_afar));
-            let path = if path.is_empty() { "/".into() } else { path };
-            let dir = full(&base, &path).ok_or_else(unsupported)?;
-            let dir = settle(dir, |_| true).map_err(|e| io(&e))?.ok_or_else(unsupported)?;
+            let dir = reach(&base, if path.is_empty() { "/".as_ref() } else { &path })?;
             let (entries, truncated) = scan(&dir, hidden, MOST)?;
-            Ok((dir, entries, truncated))
+            let links: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].link).take(LINKS).collect();
+            let paths: Vec<(PathBuf, bool)> = links.iter().map(|i| (dir.join(&entries[*i].name), true)).collect();
+            Ok((dir, entries, links, paths, truncated))
         })
         .await?;
-
-    let links: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].link).take(LINKS).collect();
-    if !links.is_empty() {
-        let paths = links.iter().map(|i| dir.join(&entries[*i].name)).collect();
-        let is_folder = |path: &PathBuf| std::fs::metadata(platform::os_path(path)).is_ok_and(|m| m.is_dir());
-        for (i, folder) in links.iter().zip(DISK.each(FACTS, paths, is_folder).await.unwrap_or_default()) {
-            entries[*i].folder = folder.unwrap_or(false);
-        }
+    let targets = look_up(paths).await;
+    let (dir, mut page, next, lookups, paths) = DISK
+        .run(PLACE, CALL, move || {
+            for (i, facts) in links.into_iter().zip(targets) {
+                entries[i].folder = facts.as_ref().is_some_and(|f| f.target.as_deref() == Some("dir"));
+                entries[i].facts = facts.map(Box::new);
+            }
+            let (page, more) = page(entries, after.as_ref(), limit);
+            let next = page.last().filter(|_| more).map(Entry::key);
+            let lookups: Vec<usize> = (0..page.len()).filter(|i| page[*i].facts.is_none()).collect();
+            let paths: Vec<_> = lookups.iter().map(|i| (dir.join(&page[*i].name), page[*i].link)).collect();
+            Ok((dir, page, next, lookups, paths))
+        })
+        .await?;
+    for (i, facts) in lookups.into_iter().zip(look_up(paths).await) {
+        page[i].facts = facts.map(Box::new);
     }
-    let (page, more) = page(entries, after.as_ref(), limit);
-    let next = page.last().filter(|_| more).map(Entry::key);
-    let paths = page.iter().map(|e| (dir.join(&e.name), e.link)).collect();
-    let facts = DISK.each(FACTS, paths, |(path, link)| look(path, *link)).await.unwrap_or_default();
-    let mut entries: Vec<FileEntry> = facts.into_iter().map(Option::unwrap_or_default).collect();
-    entries.resize_with(page.len(), FileEntry::default);
-    for (entry, e) in entries.iter_mut().zip(&page) {
-        entry.path_raw = raw(dir.join(&e.name).as_os_str());
-        entry.name = e.name.to_string_lossy().into_owned();
-        entry.kind = e.kind.into();
-    }
+    let entries = page
+        .into_iter()
+        .map(|e| FileEntry {
+            path_raw: raw(dir.join(&e.name).as_os_str()),
+            name: e.name.to_string_lossy().into_owned(),
+            kind: e.kind.into(),
+            ..e.facts.map(|facts| *facts).unwrap_or_default()
+        })
+        .collect();
     // A drive's folder is the list of drives.
     let parent = dir.parent().or(platform::drives().is_some().then_some(Path::new("")));
     Ok(FileListResult {
@@ -154,11 +171,20 @@ pub async fn list(p: FileListParams, from_afar: bool) -> Result<FileListResult, 
     })
 }
 
+/// What `look` finds at each path, as far as there is time and a place.
+async fn look_up(paths: Vec<(PathBuf, bool)>) -> Vec<Option<FileEntry>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    FACTS.each(LOOK_PLACE, LOOK, paths, |(path, link)| look(path, *link)).await.unwrap_or_default()
+}
+
 /// Names and kinds only, at most `most` of them; whether there were more.
 fn scan(dir: &Path, hidden: bool, most: usize) -> Result<(Vec<Entry>, bool), RpcError> {
     let started = Instant::now();
     let mut entries = Vec::new();
-    for (i, entry) in std::fs::read_dir(platform::os_path(dir)).map_err(|e| io(&e))?.enumerate() {
+    let folder = touch(dir, || std::fs::read_dir(platform::os_path(dir))).map_err(|e| io(&e))?;
+    for (i, entry) in folder.enumerate() {
         if i == most {
             return Ok((entries, true));
         }
@@ -174,7 +200,7 @@ fn scan(dir: &Path, hidden: bool, most: usize) -> Result<(Vec<Entry>, bool), Rpc
             continue;
         }
         let kind = entry.file_type().map_or("other", kind);
-        entries.push(Entry { folder: kind == "dir", link: kind == "link", name: entry.file_name(), kind });
+        entries.push(Entry { folder: kind == "dir", link: kind == "link", name: entry.file_name(), kind, facts: None });
     }
     Ok((entries, false))
 }
@@ -193,17 +219,19 @@ fn page(mut entries: Vec<Entry>, after: Option<&Entry>, limit: usize) -> (Vec<En
     (entries, more)
 }
 
-/// What it is beside its name, of what it leads to for a link.
+/// What it is beside its name, of what it leads to for a link. A link that
+/// leads off this machine's own disks is not followed.
 fn look(path: &Path, link: bool) -> FileEntry {
-    let path = platform::os_path(path);
-    let facts = if link { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
-    let target = match &facts {
-        _ if !link => None,
-        Ok(m) => Some(kind(m.file_type())),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
-        Err(_) => Some("broken"),
+    let (target, facts) = if link {
+        match follow(path, platform::is_local_disk) {
+            Ok(Some((_, facts))) => (Some(kind(facts.file_type())), Some(facts)),
+            Ok(None) => (None, None),
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::TimedOut) => (None, None),
+            Err(_) => (Some("broken"), None),
+        }
+    } else {
+        (None, touch(path, || std::fs::symlink_metadata(platform::os_path(path))).ok())
     };
-    let facts = facts.ok();
     FileEntry {
         target: target.map(String::from),
         size: facts.as_ref().filter(|m| m.is_file()).map(Metadata::len),
@@ -218,7 +246,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, folder: bool) -> Entry {
-        Entry { folder, link: false, name: name.into(), kind: if folder { "dir" } else { "file" } }
+        Entry { folder, link: false, name: name.into(), kind: if folder { "dir" } else { "file" }, facts: None }
     }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
@@ -275,6 +303,40 @@ mod tests {
         assert!(some.len() == 10 && truncated);
         let (all, truncated) = scan(&dir, true, 20).unwrap();
         assert!(all.len() == 20 && !truncated);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every place for facts taken by calls that hang: names still come.
+    #[tokio::test]
+    async fn a_drive_that_hangs_costs_other_folders_only_their_facts() {
+        let dir = std::env::temp_dir().join(format!("hc-list-{}", platform::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), "four").unwrap();
+        let mut free = Vec::new();
+        while let Ok(_hung) = {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            free.push(hold);
+            let held = std::sync::Mutex::new(held);
+            FACTS.each(LOOK_PLACE, LOOK_PLACE, vec![()], move |()| held.lock().unwrap().recv().is_ok()).await
+        } {}
+        let ask = |path: &Path| FileListParams {
+            path: path.to_str().unwrap().into(),
+            path_raw: None,
+            cwd: None,
+            hidden: false,
+            after: None,
+            limit: None,
+        };
+        let r = list(ask(&dir), false).await.unwrap();
+        assert_eq!((r.entries[0].name.as_str(), r.entries[0].kind.as_str(), r.entries[0].size), ("f", "file", None));
+        drop(free);
+        let found = async || list(ask(&dir), false).await.unwrap().entries[0].size;
+        for _ in 0..50 {
+            if found().await.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found().await, Some(4));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

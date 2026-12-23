@@ -136,6 +136,7 @@ fn links_pipes_and_what_may_not_be_read_all_have_an_answer() {
     symlink("real/file", d.join("to file")).unwrap();
     symlink("nowhere", d.join("dangling")).unwrap();
     symlink("loop", d.join("loop")).unwrap();
+    symlink("/dev/null", d.join("off")).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(d.join("pipe")).status().unwrap().success());
     let _socket = std::os::unix::net::UnixListener::bind(d.join("sock")).unwrap();
     let shut = d.join("shut");
@@ -158,6 +159,7 @@ fn links_pipes_and_what_may_not_be_read_all_have_an_answer() {
             ("to dir", "link", Some("dir"), None),
             ("dangling", "link", Some("broken"), None),
             ("loop", "link", Some("broken"), None),
+            ("off", "link", None, None),
             ("pipe", "other", None, None),
             ("secret", "file", None, Some(1)),
             ("sock", "other", None, None),
@@ -217,6 +219,11 @@ fn a_name_that_is_not_text_leads_back_to_its_file() {
     assert_eq!((&r["parent"], &r["parent_raw"]), (&json!(d), &Value::Null), "{r}");
     assert!(r["path_raw"].is_string(), "{r}");
     let file = r["entries"][0]["path_raw"].clone();
+    // A terminal that works there leads to its files as well.
+    let t = run(&s, &["bash", "-c", &format!("cd '{}'/caf*; exec sleep 300", d.display())]);
+    wait_until("it to work there", || get(&s, &t)["foreground"]["name"] == "sleep");
+    let found = c.call("file.resolve", json!({"terminal": t, "candidates": ["in it"]}))["result"]["found"][0].clone();
+    assert_eq!(found["path_raw"], file, "{found}");
     let r = c.call("file.stream", json!({"path_raw": file}));
     assert_eq!(drain(&mut c, channel(&r)).0, b"found");
 }
@@ -232,6 +239,15 @@ fn a_file_that_does_not_say_its_size_is_read_to_its_end() {
     let (bytes, end) = drain(&mut c, channel(&r));
     assert_eq!(bytes, std::fs::read("/proc/version").unwrap());
     assert_eq!(end, json!({"reason": "done", "bytes": bytes.len()}));
+    // And some in /sys that they are longer than they are.
+    let long = Path::new("/sys/kernel/mm/transparent_hugepage/enabled");
+    if long.exists() {
+        let r = open(&mut c, long, json!({}));
+        let (bytes, end) = drain(&mut c, channel(&r));
+        assert_eq!(bytes, std::fs::read(long).unwrap());
+        assert!(r["result"]["size"].as_u64().unwrap() > bytes.len() as u64, "{r}");
+        assert_eq!(end, json!({"reason": "done", "bytes": bytes.len()}));
+    }
 }
 
 #[cfg(unix)]
@@ -374,17 +390,24 @@ fn closing_a_stream_or_its_connection_lets_the_file_go() {
     let d = dir(&s, "d");
     std::fs::write(d.join("f"), noise(3_000_000)).unwrap();
     let mut c = Framed::open(&s);
-    let streams: Vec<u32> = (0..8).map(|_| channel(&open(&mut c, &d.join("f"), json!({})))).collect();
+    let streams: Vec<u32> = (0..4).map(|_| channel(&open(&mut c, &d.join("f"), json!({})))).collect();
     assert_eq!(kind_of(&open(&mut c, &d.join("f"), json!({}))), "busy");
-    assert_eq!(held(&s, &d), 8);
+    assert_eq!(held(&s, &d), 4);
     c.send(streams[3], wire::CLOSE, b"");
-    wait_until("the closed one's file", || held(&s, &d) == 7);
+    wait_until("the closed one's file", || held(&s, &d) == 3);
     let again = channel(&open(&mut c, &d.join("f"), json!({"window": 100})));
     // Another connection has places of its own.
     let mut other = Framed::open(&s);
     let r = open(&mut other, &d.join("f"), json!({}));
     assert_eq!(drain(&mut other, channel(&r)).0.len(), 3_000_000);
     c.send(again, wire::CLOSE, b"");
+    // Without an id nobody could learn its channel: it takes no place.
+    for _ in 0..4 {
+        let call = json!({"jsonrpc": "2.0", "method": "file.stream", "params": {"path": d.join("f")}});
+        c.send(0, wire::DATA, call.to_string().as_bytes());
+    }
+    channel(&open(&mut c, &d.join("f"), json!({"window": 100})));
+    assert_eq!(held(&s, &d), 4);
     drop(c);
     wait_until("the files of a connection that went", || held(&s, &d) == 0);
     for _ in 0..40 {
@@ -421,4 +444,39 @@ fn a_terminal_goes_on_beside_streams_that_stall_or_run() {
     println!("echo beside a stream: median {:?}, slowest {:?}", echoes[10], echoes[19]);
     assert_eq!(reader.join().unwrap(), 64 << 20);
     v.conn.send(stalled, wire::CLOSE, b"");
+}
+
+#[test]
+fn a_new_size_is_painted_beside_a_stream_on_the_same_connection() {
+    let s = Session::new();
+    let file = dir(&s, "d").join("f");
+    std::fs::write(&file, noise(64 << 20)).unwrap();
+    let t = run(&s, &["cat"]);
+    let mut typist = Viewer::attach(&s, &t, 80, 24, json!({}));
+    let mut c = Framed::open(&s);
+    let watching = json!({"terminal": t, "cols": 80, "rows": 24, "observe": true, "resize_notifications": true});
+    let watched = channel(&c.call("terminal.attach", watching));
+    c.stash.clear();
+    // Taken steadily, with credit always there: the writer never runs dry.
+    let streamed = channel(&open(&mut c, &file, json!({"window": 4 << 20})));
+    let (mut taken, mut asked, mut resized, mut painted) = (0, None, None, None);
+    while painted.is_none() {
+        let (ch, kind, payload) = c.stash.pop_front().or_else(|| c.read(Duration::from_secs(10))).expect("a frame");
+        match (ch == streamed, kind) {
+            (true, wire::CLOSE) => panic!("the stream ended first: asked {asked:?}, resized {resized:?}"),
+            (true, _) => {
+                taken += payload.len();
+                c.send(streamed, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
+                std::thread::sleep(Duration::from_millis(1));
+                if asked.is_none() && taken > 8 << 20 {
+                    typist.conn.send(typist.channel, wire::RESIZE, &[90, 0, 30, 0]);
+                    asked = Some(taken);
+                }
+            }
+            (false, wire::RESIZE) if ch == watched && asked.is_some() => resized = Some(taken),
+            (false, wire::DATA) if ch == watched && resized.is_some() => painted = Some(taken),
+            _ => {}
+        }
+    }
+    assert!(painted.unwrap() < asked.unwrap() + (24 << 20), "asked at {asked:?}, painted at {painted:?}");
 }

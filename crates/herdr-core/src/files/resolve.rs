@@ -2,11 +2,12 @@
 //!
 //! Anyone can make a line appear on a screen, so a candidate is only looked
 //! at, never opened, and one whose mere look could reach another machine or a
-//! device is not even that: it is `missing`.
+//! device, by its own words or by a link on its way, is not even that: it is
+//! `missing`.
 
-use super::disk::{CALL, DISK};
+use super::disk::{CALL, LOOKUPS, PLACE};
 use super::list::kind;
-use super::place::{full, settle};
+use super::place::{follow, full, raw, settle};
 use crate::api::{FileFound, FileResolveParams, FileResolveResult};
 use crate::platform;
 use crate::rpc::RpcError;
@@ -21,6 +22,8 @@ const LONGEST: usize = 4096;
 pub struct Terminal {
     /// Its foreground program's folder, now or as last known.
     pub cwd: String,
+    /// That program, if it is there now.
+    pub front: Option<i32>,
     /// The program it was started with (its shell, as a rule), if it still runs.
     pub pid: Option<u32>,
 }
@@ -35,18 +38,20 @@ pub async fn resolve(
     }
     // Reading a process or this one's folder can wait on a drive too.
     let cwd = p.cwd;
-    let folders = DISK
-        .run(super::disk::PLACE, CALL, move || {
-            let Some(t) = terminal else { return Ok(vec![crate::exec::folder(cwd.as_deref(), from_afar)]) };
-            let shell = t.pid.and_then(|pid| crate::foreground::about(pid as i32)).map(|f| f.cwd);
-            let mut folders = vec![t.cwd];
-            folders.extend(shell.filter(|s| !s.is_empty() && *s != folders[0]));
-            Ok(folders)
+    let bases = LOOKUPS
+        .run(PLACE, CALL, move || {
+            let Some(t) = terminal else { return Ok(vec![crate::exec::folder(cwd.as_deref(), from_afar).into()]) };
+            // Kept as text: read again when that lost some of its name.
+            let front = t.front.filter(|_| t.cwd.contains('\u{fffd}')).and_then(crate::foreground::folder);
+            let mut bases = vec![front.unwrap_or_else(|| t.cwd.into())];
+            let shell = t.pid.and_then(|pid| crate::foreground::folder(pid as i32));
+            bases.extend(shell.filter(|s| !s.as_os_str().is_empty() && *s != bases[0]));
+            Ok(bases)
         })
         .await?;
-    let bases: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+    let folders = bases.iter().map(|b: &PathBuf| b.to_string_lossy().into_owned()).collect();
     let look = move |text: &String| find(&bases, text);
-    let found = DISK.each(CALL, p.candidates, look).await?;
+    let found = LOOKUPS.each(PLACE, CALL, p.candidates, look).await?;
     let found = found.into_iter().map(|f| f.unwrap_or_else(|| not("timed_out"))).collect();
     Ok(FileResolveResult { folders, found })
 }
@@ -57,7 +62,7 @@ fn not(status: &str) -> FileFound {
 
 /// `text` from the first of `bases` where it is something.
 fn find(bases: &[PathBuf], text: &str) -> FileFound {
-    let mut denied = false;
+    let mut answer = "missing";
     if text.is_empty() || text.len() > LONGEST || !platform::is_local_text(text) {
         return not("missing");
     }
@@ -65,18 +70,23 @@ fn find(bases: &[PathBuf], text: &str) -> FileFound {
         match look(base, text) {
             Ok(Some(found)) => return found,
             Ok(None) => {}
-            Err(e) => denied |= e.kind() == ErrorKind::PermissionDenied,
+            Err(e) => match e.kind() {
+                ErrorKind::PermissionDenied => answer = "denied",
+                ErrorKind::TimedOut => answer = "timed_out",
+                _ => {}
+            },
         }
     }
-    not(if denied { "denied" } else { "missing" })
+    not(answer)
 }
 
 fn look(base: &Path, text: &str) -> std::io::Result<Option<FileFound>> {
     let Some(path) = full(base, text.as_ref()) else { return Ok(None) };
     let Some(path) = settle(path, platform::is_local_disk)? else { return Ok(None) };
-    let facts = std::fs::metadata(platform::os_path(&path))?;
+    let Some((_, facts)) = follow(&path, platform::is_local_disk)? else { return Ok(None) };
     Ok(Some(FileFound {
         status: "found".into(),
+        path_raw: raw(path.as_os_str()),
         path: Some(path.to_string_lossy().into_owned()),
         kind: Some(kind(facts.file_type()).into()),
         size: facts.is_file().then_some(facts.len()),
@@ -109,6 +119,39 @@ mod tests {
         assert_eq!(at(&abs), ("found".into(), Some(b.join("only")), Some(3)));
         for text in ["", "none", "both/x", "a\0b", &"x".repeat(LONGEST + 1), &"x/".repeat(1000)] {
             assert_eq!(at(text), ("missing".into(), None, None), "{text:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_where_a_look_may_not_go_is_not_followed_there() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("hc-resolve-{}", platform::random_hex()));
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/file"), "x").unwrap();
+        for (to, link) in [("/dev", "docs"), ("/dev/null", "readme"), ("/", "top"), ("dir", "in"), ("in", "in in")] {
+            symlink(to, root.join(link)).unwrap();
+        }
+        symlink("round", root.join("round")).unwrap();
+        // A link on the way, before a `..` and through another link.
+        symlink("docs", root.join("twice")).unwrap();
+        let at = |text: &str| find(std::slice::from_ref(&root), text).status;
+        for text in [
+            "docs",
+            "docs/null",
+            "readme",
+            "top/dev/null",
+            "twice/null",
+            "in/../readme",
+            "docs/../dev/null",
+            "docs/../usr",
+            "round",
+        ] {
+            assert_eq!(at(text), "missing", "{text}");
+        }
+        for text in ["in/file", "in in/file", "top", "in/../dir"] {
+            assert_eq!(at(text), "found", "{text}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
