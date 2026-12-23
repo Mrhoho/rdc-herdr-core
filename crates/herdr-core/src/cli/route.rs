@@ -65,6 +65,7 @@ fn slots(cmd: &mut Cmd) -> Vec<Slot<'_>> {
     match cmd {
         Cmd::Run(p) => vec![On(&mut p.on)],
         Cmd::Exec(p) => vec![On(&mut p.on)],
+        Cmd::File { action: file::FileCmd::Stat(p) } => vec![MaybeAddress(&mut p.terminal)],
         Cmd::File { action: file::FileCmd::Read(p) } => vec![On(&mut p.at.on)],
         Cmd::File { action: file::FileCmd::Write(p) } => vec![On(&mut p.at.on)],
         Cmd::File { action: file::FileCmd::Edit(p) } => vec![On(&mut p.at.on)],

@@ -10,6 +10,11 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+#[cfg(unix)]
+mod unix_files;
+#[cfg(unix)]
+pub use unix_files::*;
+
 #[cfg(target_os = "linux")]
 mod linux_login;
 #[cfg(target_os = "linux")]
@@ -291,6 +296,10 @@ pub fn monitor_host_shutdown() -> impl Sized {
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+#[cfg(windows)]
+mod windows_files;
+#[cfg(windows)]
+pub use windows_files::*;
 #[cfg(windows)]
 mod windows_exec;
 #[cfg(windows)]

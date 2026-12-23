@@ -450,6 +450,9 @@ fn a_framed_watch_reaches_notifications_only_and_its_channels_do_nothing() {
         ("$/orphaned", json!({})),
         ("events.subscribe", json!({})),
         ("terminal.send", json!({"terminal": t, "text": "x"})),
+        ("file.list", json!({"path": "/"})),
+        ("file.resolve", json!({"candidates": ["/"]})),
+        ("file.stream", json!({"path": "/etc/hosts"})),
         ("connection.declare", json!({"device": PHONE, "role": "admin"})),
     ] {
         let reply = watch.call(method, params);
@@ -469,6 +472,9 @@ fn a_framed_watch_reaches_notifications_only_and_its_channels_do_nothing() {
             watch.send(channel, kind, &[1, 0, 1, 0]);
         }
     }
+    // A device that is not watching only may look at files, whoever has the terminals.
+    let listed = Framed::open(&core, Some((PHONE, false))).call("file.list", json!({"path": "/"}));
+    assert_eq!(listed["result"]["path"], "/", "{listed}");
     let subscribed = watch.call("notify.subscribe", json!({}));
     assert!(subscribed["result"]["channel"].is_u64(), "{subscribed}");
     let again = watch.call("notify.subscribe", json!({}));

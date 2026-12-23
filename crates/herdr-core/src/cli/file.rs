@@ -1,11 +1,15 @@
-//! `hc file …`: read, write and edit files here or on a machine.
+//! `hc file …`: list folders here; read, write and edit files here or on a machine.
 
 use super::*;
-use crate::api::{Edit, FileAt, FileEditParams, FileReadParams, FileWriteParams};
+use crate::api::{Edit, FileAt, FileEditParams, FileListParams, FileReadParams, FileResolveParams, FileWriteParams};
 use crate::branding::COMMAND as CLI_NAME;
 
 #[derive(Subcommand)]
 pub(super) enum FileCmd {
+    /// List a folder, a page of at most 200 at a time.
+    Ls(FileListParams),
+    /// Say what each path is, if anything is there: its kind, size and absolute path.
+    Stat(FileResolveParams),
     /// Print a text file, or lines of it (--offset, --limit).
     Read(FileReadParams),
     /// Write what is piped in as the file, making missing folders.
@@ -28,6 +32,22 @@ pub(super) fn piped(max: usize) -> Result<Vec<u8>, RpcError> {
     Ok(bytes)
 }
 
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn size(f: &Value) -> String {
+    f["size"].as_u64().map(|n| n.to_string()).unwrap_or_default()
+}
+
+/// One entry of a folder: its kind, its size, its name.
+fn row(e: &Value) -> String {
+    let slash = if e["kind"] == "dir" || e["target"] == "dir" { "/" } else { "" };
+    // A name may hold anything, a line break or an escape sequence too.
+    let name: String = text(&e["name"]).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    format!("{:<8}{:>12}  {name}{slash}", text(&e["kind"]), size(e))
+}
+
 /// The caller's folder for a path here (the core's may be elsewhere).
 fn here_unless_on(at: &mut FileAt) {
     if at.on.is_none() && on_this_machine() {
@@ -41,6 +61,33 @@ pub(super) fn file(
     call: impl Fn(&str, Value) -> Result<Value, RpcError>,
 ) -> Result<Option<Out>, RpcError> {
     Ok(Some(match action {
+        FileCmd::Ls(mut p) => {
+            if on_this_machine() {
+                p.cwd = from_here(p.cwd.take());
+            }
+            let r = call("file.list", to(&p))?;
+            let mut lines: Vec<String> = r["entries"].as_array().into_iter().flatten().map(row).collect();
+            if let Some(next) = r["next"].as_str() {
+                lines.push(format!("more: --after {next}"));
+            }
+            if r["truncated"] == true {
+                lines.push("not all of it: the folder is too big, or stopped being readable".into());
+            }
+            Out { json: r, human: lines.join("\n") }
+        }
+        FileCmd::Stat(mut p) => {
+            if on_this_machine() && p.terminal.is_none() {
+                p.cwd = from_here(p.cwd.take());
+            }
+            let r = call("file.resolve", to(&p))?;
+            let line = |(asked, f): (&String, &Value)| match f["path"].as_str() {
+                Some(path) => format!("{:<8}{:>12}  {path}", text(&f["kind"]), size(f)),
+                None => format!("{:<8}{:>12}  {asked}", text(&f["status"]), ""),
+            };
+            let found = r["found"].as_array().into_iter().flatten();
+            let human = p.candidates.iter().zip(found).map(line).collect::<Vec<_>>().join("\n");
+            Out { json: r, human }
+        }
         FileCmd::Read(mut p) => {
             here_unless_on(&mut p.at);
             let r = call("file.read", to(&p))?;

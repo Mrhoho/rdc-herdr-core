@@ -35,6 +35,8 @@ pub const FEATURES: &[&str] = &[
     #[cfg(not(feature = "nearshell"))]
     "machine-events",
     "history-segments",
+    // file.list, file.resolve and file.stream.
+    "files",
     #[cfg(feature = "nearshell")]
     "agents",
     #[cfg(feature = "nearshell")]
@@ -50,6 +52,7 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 #[cfg(feature = "nearshell")]
 mod connection;
 mod doc;
+mod files;
 mod history;
 #[cfg(feature = "nearshell")]
 pub(crate) mod layout;
@@ -65,6 +68,7 @@ use connection::*;
 #[cfg(feature = "nearshell")]
 pub(crate) use connection::{watch_refuses, watch_replaced};
 use doc::*;
+use files::*;
 pub use history::HistorySnapshots;
 use history::*;
 #[cfg(feature = "nearshell")]
@@ -201,6 +205,15 @@ methods! { Ctx<'_>;
     "file.edit" => file_edit, FileEditParams => FileResult,
         "Edit a text file here or on a machine (`on`): each `old` must be found exactly once in the file as it was, edits must not overlap; all are made or none. Written like file.write.",
         errors ["invalid_params", "edit_failed", "not_found", "not_text", "io", "machine_unknown", "unavailable", "needs_update"];
+    "file.list" => file_list, FileListParams => FileListResult,
+        "A folder here, a page at a time: folders first, then by name (case aside, digits by value). Reads only names, kinds, sizes and times.",
+        errors ["invalid_params", "not_found", "not_directory", "permission_denied", "busy", "timed_out", "io"];
+    "file.resolve" => file_resolve, FileResolveParams => FileResolveResult,
+        "Which of these texts name something here, from the folders `terminal` works in. Looks at each, opens none; what could reach another machine or a device is `missing` without a look.",
+        errors ["invalid_params", "not_found", "machine_unknown", "busy", "timed_out", "io"];
+    "file.stream" => file_stream, FileStreamParams => FileStreamResult,
+        "A regular file's bytes, or a range of them, on a channel of this framed connection (see the README), as fast as CREDIT allows.",
+        errors ["invalid_params", "not_found", "not_regular", "permission_denied", "changed", "busy", "timed_out", "io", "needs_framed", "connection_closed"];
     "doc.get" => doc_get, DocGetParams => DocGetResult,
         "Read an opaque JSON document and its version (zero when never written). Optional on selects another machine.",
         errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];
@@ -697,21 +710,6 @@ async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcErr
 
 fn from_afar(core: Ctx<'_>) -> bool {
     core.conn.is_some_and(|conn| crate::remote::is_peer(core, conn))
-}
-
-async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
-    let afar = from_afar(core);
-    blocking(move || crate::files::read(p, afar)).await
-}
-
-async fn file_write(core: Ctx<'_>, p: FileWriteParams) -> Result<FileResult, RpcError> {
-    let afar = from_afar(core);
-    blocking(move || crate::files::write(p, afar)).await
-}
-
-async fn file_edit(core: Ctx<'_>, p: FileEditParams) -> Result<FileResult, RpcError> {
-    let afar = from_afar(core);
-    blocking(move || crate::files::edit(p, afar)).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, RpcError> + Send + 'static) -> Result<T, RpcError> {

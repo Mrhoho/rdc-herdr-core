@@ -40,7 +40,7 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 ```
 
 `hello` with `{"framed": true}` switches the connection to **framed mode**
-after its reply. Use framed mode for `terminal.attach` and the four upload
+after its reply. Use framed mode for `terminal.attach`, `file.stream` and the four upload
 methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
 `terminal.put_abort`. Other methods work in both modes.
 
@@ -292,6 +292,62 @@ A remote stream's `missed`, and each successful establishment of its event
 subscription (including the first connection), are reported locally as `missed`
 to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
+
+## Files
+
+A core that lists `files` in its hello features answers three calls that only
+read: `file.list` (a folder, a page at a time), `file.resolve` (which of the
+texts a terminal shows are files) and `file.stream` (a file's bytes). They act
+on the core's own machine with its user's rights, as `file.read` does, and
+take no `on`: connect to the machine that has the files. A watch-only
+connection may not call them. Their errors never name the path.
+
+A path is absolute, or starts at `cwd`, or at `~`. On Windows paths have a
+drive letter, answers never start with `\\?\` (any length works without it),
+and shares and device paths are `invalid_params`; `file.list` with an empty
+path gives the drives. A name that is not Unicode has replacement characters
+in `name` and `path`, and a `path_raw` beside it: pass that back as `path_raw`
+instead of `path`, unread. To name any other entry, join its folder's `path`,
+`separator` (unless the path is empty or ends with it) and `name`.
+
+`file.list` gives folders first (links to folders too), then the rest, by name
+with case aside and digits by value. `next`, when there, is the `after` of the
+page that follows; it holds a place in that order, not a count, so entries
+that come and go do not repeat or hide others. Sizes, times and link targets
+are left out when they cannot be had within 2 s.
+
+`file.resolve` answers each candidate with a `status`. It opens nothing, and
+says `missing` without a look for what could reach another machine or a
+device: shares and device paths on Windows, `/dev` and `/net`, `/proc` and `/sys`
+on Linux, `/home` and `/Network` (automounted) on macOS. Take `:12` and the
+like off first. `"candidates": ["."]` with a `terminal` gives the folder its
+program works in.
+
+`file.stream` needs a framed connection. The reply gives a `channel`, then:
+
+- DATA from the core is the bytes from `from` up to `to`. `window` is the credit
+  it starts with, and CREDIT adds to it as on an attach stream, so a client
+  sets what is on its way by when it sends CREDIT. The core reads at most
+  128 KiB ahead.
+- CLOSE from the core ends it, after the last byte:
+  `{"reason":"done","bytes":200000}`, `bytes` as sent on this stream. Any other
+  reason means the bytes may not be one whole version: `changed` (its size,
+  time or place on the disk differ from when it opened; a file that grew still
+  gives all it had then), `io`, `timed_out`, or `limit` (a file that does not say its
+  size, as in `/proc`, stops at 8 MiB).
+- CLOSE from the client cancels: the core drops what is queued, closes the file
+  and answers with an empty CLOSE.
+
+To go on after a break, stream again with `from` at what arrived and the
+`stamp` of the first reply: if the file is another one now the call fails with
+`changed`, and the client starts again. A connection has at most 8 streams and
+a core 32 (`busy`).
+
+A file call that hangs (a drive that went away, a system asking for
+permission) fails with `timed_out` after 10 s, a read of an `offline` file
+after 60 s, and holds one of the core's 8 places for such calls until the
+system lets go of it; with none free, calls fail with `busy`. Nothing else in
+the core waits for them. `$/cancelRequest` does not end them.
 
 ## Status
 

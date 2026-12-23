@@ -239,6 +239,156 @@
         ],
         "type": "object"
       },
+      "FileEntry": {
+        "properties": {
+          "kind": {
+            "description": "`dir`, `file`, `link` or `other` (a pipe, a socket, a device).",
+            "type": "string"
+          },
+          "modified_ms": {
+            "description": "Last change (of what a link leads to), ms since 1970; absent when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "To show; it also names the entry unless `path_raw` is there.",
+            "type": "string"
+          },
+          "offline": {
+            "description": "Its content is not on this machine: reading it makes the system fetch it.",
+            "type": "boolean"
+          },
+          "path_raw": {
+            "description": "The entry's whole path, when no text names it exactly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "Bytes in a file, or in the one a link leads to; absent when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "What a link leads to: `dir`, `file`, `other` or `broken`; absent when unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "offline"
+        ],
+        "type": "object"
+      },
+      "FileFound": {
+        "properties": {
+          "kind": {
+            "description": "`dir`, `file` or `other`, links followed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offline": {
+            "description": "Its content is not on this machine: reading it makes the system fetch it.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Absolute.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "Bytes in a file.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`found`, `missing`, `denied` (this user may not look), or `timed_out`\n(not reached: this one or one before it did not answer).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "offline"
+        ],
+        "type": "object"
+      },
+      "FileListResult": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "More follow: pass it as `after`. It stays good while entries come and go.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The folder it is in; absent at the top.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The folder, absolute; empty for the list of drives (Windows).",
+            "type": "string"
+          },
+          "path_raw": {
+            "description": "Give this back instead of `path`, whose text does not name it exactly\n(not Unicode); absent when it does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "separator": {
+            "description": "Between a folder's path and a name in it, unless the path already ends\nwith it or is empty.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The folder has more entries than are looked at (50,000), or stopped\nbeing readable part way: some are in no page.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "separator",
+          "entries",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "FileReadResult": {
         "properties": {
           "first": {
@@ -271,6 +421,29 @@
         ],
         "type": "object"
       },
+      "FileResolveResult": {
+        "properties": {
+          "folders": {
+            "description": "Where relative candidates were looked for, in this order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "found": {
+            "description": "One for each candidate, in their order.",
+            "items": {
+              "$ref": "#/components/schemas/FileFound"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "folders",
+          "found"
+        ],
+        "type": "object"
+      },
       "FileResult": {
         "properties": {
           "bytes": {
@@ -286,6 +459,42 @@
         "required": [
           "path",
           "bytes"
+        ],
+        "type": "object"
+      },
+      "FileStreamResult": {
+        "properties": {
+          "channel": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "modified_ms": {
+            "description": "Last change, ms since 1970.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "Bytes in the whole file; null for one that does not say (as in /proc).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stamp": {
+            "description": "This version of this file. Opaque.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "stamp"
         ],
         "type": "object"
       },
@@ -4253,6 +4462,404 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/FileResult"
+        }
+      }
+    },
+    {
+      "description": "A folder here, a page at a time: folders first, then by name (case aside, digits by value). Reads only names, kinds, sizes and times.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_directory"
+          },
+          "message": "not_directory"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "permission_denied"
+          },
+          "message": "permission_denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "timed_out"
+          },
+          "message": "timed_out"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        }
+      ],
+      "name": "file.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The page that follows: `next` of the one before.",
+          "name": "after",
+          "required": false,
+          "schema": {
+            "description": "The page that follows: `next` of the one before.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Where a relative path starts (default: where hc runs; through the API, the core's).",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Where a relative path starts (default: where hc runs; through the API, the core's).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Also hidden entries (a leading dot; on Windows also those marked hidden).",
+          "name": "hidden",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Also hidden entries (a leading dot; on Windows also those marked hidden).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Entries in one page (default and at most 200).",
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "description": "Entries in one page (default and at most 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The folder: absolute, from `cwd`, or from `~`. Empty: the top (`/`;\nthe drives on Windows).",
+          "name": "path",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The folder: absolute, from `cwd`, or from `~`. Empty: the top (`/`;\nthe drives on Windows).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Instead of `path`: a `path_raw` from an earlier answer.",
+          "name": "path_raw",
+          "required": false,
+          "schema": {
+            "description": "Instead of `path`: a `path_raw` from an earlier answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileListResult"
+        }
+      }
+    },
+    {
+      "description": "Which of these texts name something here, from the folders `terminal` works in. Looks at each, opens none; what could reach another machine or a device is `missing` without a look.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "timed_out"
+          },
+          "message": "timed_out"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        }
+      ],
+      "name": "file.resolve",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Paths to look for, at most 64, as they are written (no `:line` after them).",
+          "name": "candidates",
+          "required": true,
+          "schema": {
+            "description": "Paths to look for, at most 64, as they are written (no `:line` after them).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Without `terminal`: where relative ones start (default: where hc runs;\nthrough the API, the core's).",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Without `terminal`: where relative ones start (default: where hc runs;\nthrough the API, the core's).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Relative ones start where this terminal's foreground program works,\nthen where the program it was started with does.",
+          "name": "terminal",
+          "required": false,
+          "schema": {
+            "description": "Relative ones start where this terminal's foreground program works,\nthen where the program it was started with does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileResolveResult"
+        }
+      }
+    },
+    {
+      "description": "A regular file's bytes, or a range of them, on a channel of this framed connection (see the README), as fast as CREDIT allows.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_regular"
+          },
+          "message": "not_regular"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "permission_denied"
+          },
+          "message": "permission_denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "changed"
+          },
+          "message": "changed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "busy"
+          },
+          "message": "busy"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "timed_out"
+          },
+          "message": "timed_out"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "io"
+          },
+          "message": "io"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "needs_framed"
+          },
+          "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "connection_closed"
+          },
+          "message": "connection_closed"
+        }
+      ],
+      "name": "file.stream",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Where a relative path starts (default: the core's folder).",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Where a relative path starts (default: the core's folder).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The first byte to send, from 0.",
+          "name": "from",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "The first byte to send, from 0.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "The file: absolute, from `cwd`, or from `~`.",
+          "name": "path",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The file: absolute, from `cwd`, or from `~`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Instead of `path`: a `path_raw` from an earlier answer.",
+          "name": "path_raw",
+          "required": false,
+          "schema": {
+            "description": "Instead of `path`: a `path_raw` from an earlier answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Only if the file is still the one an earlier stream gave this for\n(else `changed`), to go on where that one stopped.",
+          "name": "stamp",
+          "required": false,
+          "schema": {
+            "description": "Only if the file is still the one an earlier stream gave this for\n(else `changed`), to go on where that one stopped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The byte to stop before (default, and at most: the end as it is now).",
+          "name": "to",
+          "required": false,
+          "schema": {
+            "description": "The byte to stop before (default, and at most: the end as it is now).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Credit the stream starts with (default 256 KiB, at most 4 MiB; 0\nsends nothing until CREDIT comes).",
+          "name": "window",
+          "required": false,
+          "schema": {
+            "description": "Credit the stream starts with (default 256 KiB, at most 4 MiB; 0\nsends nothing until CREDIT comes).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FileStreamResult"
         }
       }
     },

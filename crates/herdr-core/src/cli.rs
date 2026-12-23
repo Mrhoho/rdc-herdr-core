@@ -86,7 +86,7 @@ enum Cmd {
     Put(PutParams),
     /// Run one program without a terminal, here or on a machine: exactly what it wrote, and its exit code.
     Exec(ExecParams),
-    /// Read, write or edit a file here or on a machine: an agent's hands there.
+    /// List a folder, or read, write or edit a file here or on a machine: an agent's hands there.
     File {
         #[command(subcommand)]
         action: FileCmd,
@@ -1316,6 +1316,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("read", "terminal.read"),
     ("put", "terminal.put"),
     ("exec", "machine.exec"),
+    ("file ls", "file.list"),
+    ("file stat", "file.resolve"),
     ("file read", "file.read"),
     ("file write", "file.write"),
     ("file edit", "file.edit"),
@@ -1349,7 +1351,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ls", "layout.get"),
 ];
 /// Methods without a command: handshake, opaque document storage, the
-/// pieces of a put between cores, and history read in segments (framed only).
+/// pieces of a put between cores, and history and files read in pieces (framed only).
 pub const API_ONLY: &[&str] = &[
     "hello",
     // Nearshell keeps no machines here: these only say so (`machine.list` lists none).
@@ -1368,6 +1370,8 @@ pub const API_ONLY: &[&str] = &[
     "terminal.history.open",
     "terminal.history.read",
     "terminal.history.close",
+    // Bytes on a channel, for programs; `file read` prints a file.
+    "file.stream",
     #[cfg(feature = "nearshell")]
     "connection.declare",
     #[cfg(feature = "nearshell")]

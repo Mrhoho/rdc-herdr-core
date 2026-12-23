@@ -31,6 +31,8 @@ use viewer::ViewerQueue;
 
 /// Credit a stream starts with before the viewer acknowledges anything.
 pub const WINDOW: usize = 256 * 1024;
+/// A file stream reads this much at a time, and again once less is queued.
+pub const FEED: usize = 64 * 1024;
 /// Output kept for a viewer that stopped reading; past it, it gets a repaint instead.
 pub const MAX_PENDING: usize = 4 << 20;
 /// Replies kept for a client that stopped reading; past it, it is dropped.
@@ -135,6 +137,8 @@ pub struct Conn {
     pub puts_pending: std::sync::Mutex<std::collections::HashMap<String, (usize, bool)>>,
     /// History copies it opened (`terminal.history.open`).
     pub history: std::sync::Mutex<crate::api::HistorySnapshots>,
+    /// Files it is being streamed (`file.stream`).
+    pub files: std::sync::atomic::AtomicUsize,
     /// The core ends it: it misbehaved.
     pub end: tokio::sync::Notify,
     /// Its input ended and every call it made is answered: the writer sends
@@ -208,6 +212,16 @@ impl Conn {
     }
 }
 
+/// Rung when a file stream's queue runs low, and when the stream is gone,
+/// however it went.
+struct Feed(std::sync::Arc<tokio::sync::Notify>);
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 struct Stream {
     viewer: Option<ViewerQueue>,
     pending: VecDeque<u8>,
@@ -216,6 +230,7 @@ struct Stream {
     credit: usize,
     /// The program ended: CLOSE (with this reason) once `pending` is out.
     ending: Option<Vec<u8>>,
+    feed: Option<Feed>,
 }
 
 /// What one connection still has to send. Control frames always go first;
@@ -263,8 +278,19 @@ impl Outbox {
                 paused: false,
                 credit: WINDOW,
                 ending: None,
+                feed: None,
             },
         );
+    }
+
+    /// A paused stream that starts with `credit` and rings `room` when its
+    /// queue has room for more, or when it is gone.
+    pub fn open_fed(&mut self, channel: u32, credit: usize, room: std::sync::Arc<tokio::sync::Notify>) {
+        self.open_paused(channel);
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.credit = credit;
+            s.feed = Some(Feed(room));
+        }
     }
 
     /// Attach output must wait until the reply installs the receiver's channel mapping.
@@ -473,6 +499,11 @@ impl Outbox {
             self.turn = channel;
             s.credit -= n;
             let chunk: Vec<u8> = s.pending.drain(..n).collect();
+            if let Some(feed) = &s.feed
+                && s.pending.len() < FEED
+            {
+                feed.0.notify_one();
+            }
             return Some(encode(channel, DATA, &chunk));
         }
         None
@@ -584,6 +615,32 @@ mod tests {
         out.control(vec![0; 1]);
         out.control(vec![0; 1]);
         assert!(out.overflowed && out.next_frame().is_none());
+    }
+
+    #[test]
+    fn a_fed_stream_rings_when_it_runs_low_and_whenever_it_goes() {
+        use std::sync::Arc;
+        let rung = |room: &Arc<tokio::sync::Notify>| {
+            let ring = std::pin::pin!(room.notified());
+            ring.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready()
+        };
+        let room = Arc::new(tokio::sync::Notify::new());
+        let mut out = Outbox::default();
+        out.open_fed(1, CHUNK, room.clone());
+        out.data(1, &vec![b'a'; 2 * FEED]);
+        assert!(out.next_frame().is_none(), "paused until its reply is out");
+        out.resume(1);
+        assert_eq!(out.next_frame().unwrap().len(), HEADER + CHUNK);
+        assert!(out.next_frame().is_none(), "the credit it was given is spent");
+        assert!(!rung(&room), "still plenty queued");
+        out.credit(1, FEED);
+        while out.next_frame().is_some() {}
+        assert!(rung(&room) && !rung(&room));
+        out.close(1, b"");
+        assert!(rung(&room), "closed");
+        out.open_fed(2, 0, room.clone());
+        out.control(vec![0; MAX_CONTROL + 1]);
+        assert!(rung(&room), "dropped with all the rest");
     }
 
     #[test]

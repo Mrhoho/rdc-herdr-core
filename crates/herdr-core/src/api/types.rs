@@ -928,6 +928,165 @@ pub struct FileResult {
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct FileListParams {
+    /// The folder: absolute, from `cwd`, or from `~`. Empty: the top (`/`;
+    /// the drives on Windows).
+    #[arg(default_value = ".")]
+    #[serde(default)]
+    pub path: String,
+    /// Instead of `path`: a `path_raw` from an earlier answer.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// Where a relative path starts (default: where hc runs; through the API, the core's).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Also hidden entries (a leading dot; on Windows also those marked hidden).
+    #[arg(short = 'a', long)]
+    #[serde(default)]
+    pub hidden: bool,
+    /// The page that follows: `next` of the one before.
+    #[arg(long, value_name = "NEXT")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Entries in one page (default and at most 200).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Default, Serialize, JsonSchema)]
+pub struct FileListResult {
+    /// The folder, absolute; empty for the list of drives (Windows).
+    pub path: String,
+    /// Give this back instead of `path`, whose text does not name it exactly
+    /// (not Unicode); absent when it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// The folder it is in; absent at the top.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_raw: Option<String>,
+    /// Between a folder's path and a name in it, unless the path already ends
+    /// with it or is empty.
+    pub separator: String,
+    pub entries: Vec<FileEntry>,
+    /// More follow: pass it as `after`. It stays good while entries come and go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// The folder has more entries than are looked at (50,000), or stopped
+    /// being readable part way: some are in no page.
+    pub truncated: bool,
+}
+
+#[derive(Default, Serialize, JsonSchema)]
+pub struct FileEntry {
+    /// To show; it also names the entry unless `path_raw` is there.
+    pub name: String,
+    /// The entry's whole path, when no text names it exactly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// `dir`, `file`, `link` or `other` (a pipe, a socket, a device).
+    pub kind: String,
+    /// What a link leads to: `dir`, `file`, `other` or `broken`; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Bytes in a file, or in the one a link leads to; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Last change (of what a link leads to), ms since 1970; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<u64>,
+    /// Its content is not on this machine: reading it makes the system fetch it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct FileResolveParams {
+    /// Paths to look for, at most 64, as they are written (no `:line` after them).
+    #[arg(required = true, value_name = "PATH")]
+    pub candidates: Vec<String>,
+    /// Relative ones start where this terminal's foreground program works,
+    /// then where the program it was started with does.
+    #[arg(long, conflicts_with = "cwd")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// Without `terminal`: where relative ones start (default: where hc runs;
+    /// through the API, the core's).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FileResolveResult {
+    /// Where relative candidates were looked for, in this order.
+    pub folders: Vec<String>,
+    /// One for each candidate, in their order.
+    pub found: Vec<FileFound>,
+}
+
+#[derive(Default, Serialize, JsonSchema)]
+pub struct FileFound {
+    /// `found`, `missing`, `denied` (this user may not look), or `timed_out`
+    /// (not reached: this one or one before it did not answer).
+    pub status: String,
+    /// Absolute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `dir`, `file` or `other`, links followed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Bytes in a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Its content is not on this machine: reading it makes the system fetch it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct FileStreamParams {
+    /// The file: absolute, from `cwd`, or from `~`.
+    #[serde(default)]
+    pub path: String,
+    /// Instead of `path`: a `path_raw` from an earlier answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// Where a relative path starts (default: the core's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The first byte to send, from 0.
+    #[serde(default)]
+    pub from: u64,
+    /// The byte to stop before (default, and at most: the end as it is now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    /// Credit the stream starts with (default 256 KiB, at most 4 MiB; 0
+    /// sends nothing until CREDIT comes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u32>,
+    /// Only if the file is still the one an earlier stream gave this for
+    /// (else `changed`), to go on where that one stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FileStreamResult {
+    pub channel: u32,
+    /// Bytes in the whole file; null for one that does not say (as in /proc).
+    pub size: Option<u64>,
+    /// Last change, ms since 1970.
+    pub modified_ms: Option<u64>,
+    /// This version of this file. Opaque.
+    pub stamp: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct MachineAddParams {
     /// How ssh reaches it: `vps`, `can@10.0.0.7`, `can@10.0.0.7:2222`, a Host from ~/.ssh/config.
     #[arg(required_unless_present = "via", conflicts_with = "via")]

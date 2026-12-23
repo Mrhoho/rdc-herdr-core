@@ -241,6 +241,9 @@ file and create parent folders. Edits require the old text exactly once;
 `edit_failed` means add enough context to make it unique. Repeat `--old` and
 `--new` pairs for multiple changes; all succeed or none do. No remote shell
 text rewriting needed: only the edit travels.
+`hc file ls [folder]` lists a folder on this machine and `hc file stat <path>...`
+says what paths are (`missing` too, also for `/dev` and what is not on its own
+disks); neither takes `--on`: use `hc exec --on <machine> ls`.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
 

@@ -39,6 +39,7 @@ No terminal
   file read|write|edit [--on m] <path>
                               a file here or there: print it, write what is piped
                               in, or replace exact text (--old X --new Y)
+  file ls|stat <path>         list a folder here, or say what paths are
 
 More
   templates                   list templates
@@ -154,11 +155,13 @@ Options:
 ## hc file
 
 ```text
-Read, write or edit a file here or on a machine: an agent's hands there
+List a folder, or read, write or edit a file here or on a machine: an agent's hands there
 
 Usage: hc file [OPTIONS] <COMMAND>
 
 Commands:
+  ls     List a folder, a page of at most 200 at a time
+  stat   Say what each path is, if anything is there: its kind, size and absolute path
   read   Print a text file, or lines of it (--offset, --limit)
   write  Write what is piped in as the file, making missing folders
   edit   Replace exact text found once (--old X --new Y, repeatable); all or none
@@ -188,6 +191,25 @@ Options:
   -h, --help          Print help
 ```
 
+## hc file ls
+
+```text
+List a folder, a page of at most 200 at a time
+
+Usage: hc file ls [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]  The folder: absolute, from `cwd`, or from `~`. Empty: the top (`/`; the drives on Windows) [default: .]
+
+Options:
+      --cwd <CWD>      Where a relative path starts (default: where hc runs; through the API, the core's)
+      --json           JSON output even in a terminal
+  -a, --hidden         Also hidden entries (a leading dot; on Windows also those marked hidden)
+      --after <NEXT>   The page that follows: `next` of the one before
+      --limit <LIMIT>  Entries in one page (default and at most 200)
+  -h, --help           Print help
+```
+
 ## hc file read
 
 ```text
@@ -205,6 +227,23 @@ Options:
       --offset <OFFSET>  The first line to give, from 1
       --limit <LIMIT>    At most this many lines (default: all, up to 8 MB)
   -h, --help             Print help
+```
+
+## hc file stat
+
+```text
+Say what each path is, if anything is there: its kind, size and absolute path
+
+Usage: hc file stat [OPTIONS] <PATH>...
+
+Arguments:
+  <PATH>...  Paths to look for, at most 64, as they are written (no `:line` after them)
+
+Options:
+      --json                 JSON output even in a terminal
+      --terminal <TERMINAL>  Relative ones start where this terminal's foreground program works, then where the program it was started with does
+      --cwd <CWD>            Without `terminal`: where relative ones start (default: where hc runs; through the API, the core's)
+  -h, --help                 Print help
 ```
 
 ## hc file write

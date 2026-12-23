@@ -1,0 +1,157 @@
+//! Where a path given to `file.list`, `file.resolve` or `file.stream` leads,
+//! and how a path or name that is not Unicode travels.
+
+use crate::platform;
+use crate::rpc::RpcError;
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+
+/// A path as a caller gave it: `raw` (base64 of what the OS has) or `text`.
+pub fn given(text: &str, raw: Option<&str>) -> Result<OsString, RpcError> {
+    match raw {
+        None => Ok(text.into()),
+        Some(raw) => crate::put::decode(raw)
+            .and_then(platform::name_from_raw)
+            .ok_or_else(|| RpcError::invalid_params("path_raw is not a path from this machine")),
+    }
+}
+
+/// `path_raw` for a path whose text would not lead back to it.
+pub fn raw(path: &OsStr) -> Option<String> {
+    path.to_str().is_none().then(|| crate::put::encode(&platform::raw_name(path)))
+}
+
+pub fn unsupported() -> RpcError {
+    RpcError::invalid_params("not a path on this machine's own drives")
+}
+
+/// `path` from `base`, absolute; `~` is this user's home. None for what no
+/// file here can be called (Windows: also shares and devices). Touches nothing.
+pub fn full(base: &Path, path: &OsStr) -> Option<PathBuf> {
+    match Path::new(path).strip_prefix("~") {
+        Ok(rest) => platform::full_path(base, &Path::new(&platform::home()).join(rest)),
+        Err(_) => platform::full_path(base, Path::new(path)),
+    }
+}
+
+/// `path` without `..`, following links as the OS does for them; `Ok(None)`
+/// when `allowed` refuses a step, before anything there is touched. May block.
+pub fn settle(path: PathBuf, allowed: impl Fn(&Path) -> bool) -> std::io::Result<Option<PathBuf>> {
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            if !allowed(&at) {
+                return Ok(None);
+            }
+            at = at.canonicalize()?;
+            at.pop();
+        } else {
+            at.push(part);
+        }
+    }
+    Ok(allowed(&at).then_some(at))
+}
+
+/// An error without the path it was about.
+pub fn io(e: &std::io::Error) -> RpcError {
+    use std::io::ErrorKind::*;
+    let (kind, message) = match e.kind() {
+        NotFound | InvalidFilename => ("not_found", "nothing is there".into()),
+        PermissionDenied => ("permission_denied", "this user may not read it".into()),
+        NotADirectory => ("not_directory", "it is not a folder".into()),
+        TimedOut => return super::disk::timed_out(),
+        _ => ("io", format!("it could not be read (os error {})", e.raw_os_error().unwrap_or(0))),
+    };
+    RpcError::new(kind, message, "")
+}
+
+/// `path` from `base` as Windows reads it, in UTF-16: `.` and `..` folded,
+/// `\` between the parts, no `\\?\` in front. None for shares, devices and
+/// `C:x`, whose start only a process of its own has.
+pub fn windows_full(base: &[u16], path: &[u16]) -> Option<Vec<u16>> {
+    let slash = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
+    // The drive's letter and what follows its colon.
+    let drive = |p: &[u16]| -> Option<(u16, usize)> {
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let skip = if p.starts_with(&verbatim) { verbatim.len() } else { 0 };
+        match p[skip..] {
+            [letter, colon, ..]
+                if colon == u16::from(b':') && u8::try_from(letter).is_ok_and(|l| l.is_ascii_alphabetic()) =>
+            {
+                Some((letter, skip + 2))
+            }
+            _ => None,
+        }
+    };
+    let (letter, parts) = match drive(path) {
+        Some((letter, at)) if path.get(at).is_none_or(slash) => (letter, path[at..].to_vec()),
+        Some(_) => return None,
+        None if path.iter().take_while(|c| slash(c)).count() >= 2 => return None,
+        None => {
+            let (letter, at) = drive(base).filter(|(_, at)| base.get(*at).is_none_or(slash))?;
+            let mut parts = if path.first().is_some_and(slash) { Vec::new() } else { base[at..].to_vec() };
+            parts.push(b'\\'.into());
+            parts.extend(path);
+            (letter, parts)
+        }
+    };
+    if parts.contains(&0) {
+        return None;
+    }
+    let (dot, dots) = ([u16::from(b'.')], [u16::from(b'.'); 2]);
+    let mut kept: Vec<&[u16]> = Vec::new();
+    for part in parts.split(slash).filter(|p| !p.is_empty() && **p != dot) {
+        if *part == dots {
+            kept.pop();
+        } else {
+            kept.push(part);
+        }
+    }
+    let mut out = vec![letter, b':'.into(), b'\\'.into()];
+    out.extend(kept.join(&u16::from(b'\\')));
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_lead_to_drives_only() {
+        let full = |base: &str, path: &str| {
+            let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+            windows_full(&units(base), &units(path)).map(|p| String::from_utf16(&p).unwrap())
+        };
+        let from = |path: &str| full(r"C:\Users\me", path);
+        for (path, leads) in [
+            ("src/main.rs", r"C:\Users\me\src\main.rs"),
+            (r"..\you\.\a b", r"C:\Users\you\a b"),
+            (r"..\..\..\..\x", r"C:\x"),
+            (r"\x\", r"C:\x"),
+            ("d:/a//b", r"d:\a\b"),
+            ("D:", r"D:\"),
+            (r"\\?\D:\deep\file.", r"D:\deep\file."),
+            (".", r"C:\Users\me"),
+            (r"D:\dir\NUL", r"D:\dir\NUL"),
+        ] {
+            assert_eq!(from(path).as_deref(), Some(leads), "{path}");
+        }
+        for path in [
+            r"\\server\share\x",
+            "//server/share/x",
+            r"\/server\share",
+            r"\\.\pipe\x",
+            r"\\.\C:\x",
+            r"\\?\UNC\server\share",
+            r"\\?\GLOBALROOT\Device\x",
+            r"\\?\C:x",
+            "D:x",
+            "a\0b",
+        ] {
+            assert_eq!(from(path), None, "{path}");
+        }
+        assert_eq!(full(r"\\server\share", "x"), None, "a share stays out as the start too");
+        assert_eq!(full(r"\\?\C:\w", "x").as_deref(), Some(r"C:\w\x"));
+        assert_eq!(full("/home/me", "x"), None);
+    }
+}

@@ -863,6 +863,13 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
 pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Value)>, RpcError> {
     let st = core.lock();
     let mut params = params.clone();
+    if matches!(method, "file.list" | "file.resolve" | "file.stream") {
+        // Never this machine's files for another's.
+        return match params["on"].is_null() {
+            true => Ok(None),
+            false => Err(RpcError::invalid_params("this call has no `on`: ask that machine's own core")),
+        };
+    }
     let to = if matches!(
         method,
         "terminal.run" | "machine.exec" | "file.read" | "file.write" | "file.edit" | "doc.get" | "doc.set"

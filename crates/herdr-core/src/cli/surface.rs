@@ -39,6 +39,8 @@ pub(super) const SURFACE: &[(&str, Class)] = &[
     ("wait", Kept),
     ("put", Kept),
     ("exec", Kept),
+    ("file ls", Kept),
+    ("file stat", Kept),
     ("file read", Kept),
     ("file write", Kept),
     ("file edit", Kept),
@@ -173,7 +175,7 @@ mod tests {
         let upstream = include_str!("../help.txt").replace("\r\n", "\n");
         let digest: String = sha2::Sha256::digest(upstream).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            digest, "1f0856a2c1d087f6c90025719462df8a8dfc8cfa67126f2ee009e4169bfc128e",
+            digest, "5812fda64c459612da93ed61dece859574fdae95dcbd39c415bb53cbf8107b65",
             "help.txt changed: compare it with help_nhc.txt, then update this digest"
         );
     }
