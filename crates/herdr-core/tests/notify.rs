@@ -474,7 +474,11 @@ fn a_framed_watch_reaches_notifications_only_and_its_channels_do_nothing() {
     }
     // A device that is not watching only may look at files, whoever has the terminals.
     let listed = Framed::open(&core, Some((PHONE, false))).call("file.list", json!({"path": "/"}));
-    assert_eq!(listed["result"]["path"], "/", "{listed}");
+    // On Windows it is the root of a drive.
+    assert!(
+        listed["result"]["path"].as_str().is_some_and(|p| p == "/" || (cfg!(windows) && p.ends_with(":\\"))),
+        "{listed}"
+    );
     let subscribed = watch.call("notify.subscribe", json!({}));
     assert!(subscribed["result"]["channel"].is_u64(), "{subscribed}");
     let again = watch.call("notify.subscribe", json!({}));
