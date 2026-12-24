@@ -698,8 +698,10 @@ path does not call it. Each terminal with an agent in front has an activity:
   the whitespace after it, as the App strips it; else the agent key) and `project` (the last folder of the
   foreground's working directory, else of the record's `cwd`), at most 128
   bytes, no control or format characters.
-- `status`: the program's root OSC 7501 state; `unknown` when it never
-  reported, after a reset, or when its `app` names another agent.
+- `status`: the state of the program's active OSC 7501 record, which is the
+  root record, or a blocked record while there is no root (so `blocked`, as
+  the core itself reads it); `unknown` when it never reported, after a
+  reset, or when that record's `app` names another agent.
 
 Changes become records the way the App's reducer and journal made them:
 `needsInput` (blocked or error; then `resolved`, `ended` or `unknown`) and
