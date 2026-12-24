@@ -81,11 +81,17 @@ pub fn state(t: &Terminal) -> Option<&str> {
     active(t).map(|s| s.state.as_str())
 }
 
+/// The active record in a terminal record or a `status` event's `data`: as `active`.
+pub fn event_active(data: &serde_json::Value) -> Option<&serde_json::Value> {
+    let said = |s: &&serde_json::Value| s["state"].is_string();
+    Some(&data["status"])
+        .filter(said)
+        .or_else(|| data["records"].as_object()?.values().find(|s| s["state"] == "blocked"))
+}
+
 /// Effective status word from a `status` event's `data` payload.
 pub fn event_state(data: &serde_json::Value) -> Option<&str> {
-    data["status"]["state"]
-        .as_str()
-        .or_else(|| data["records"].as_object()?.values().find_map(|s| s["state"].as_str().filter(|w| *w == "blocked")))
+    event_active(data)?["state"].as_str()
 }
 
 fn working(t: &Terminal) -> bool {

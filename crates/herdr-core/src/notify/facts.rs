@@ -1,7 +1,8 @@
 //! What the notifier knows of each terminal here, kept from the core's own
 //! events, and the agent activity it reads from them: the same activity the
 //! Nearshell App computed from the same records (agent and process from the
-//! foreground, status from the program's own OSC 7501 root record).
+//! foreground, status from the program's own OSC 7501 root record), except
+//! that the record read is the core's active one (`status::active`).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ pub struct Activity {
     pub instance: String,
 }
 
-/// The program's root 7501 record as the notifier reads it.
+/// The program's active 7501 record as the notifier reads it: the root, or a
+/// blocked record while there is no root (`status::active`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
     reported: bool,
@@ -45,13 +47,12 @@ impl Default for Root {
 }
 
 impl Root {
-    /// From a terminal record or a `status` event's data (`reported`, `status`).
+    /// From a terminal record or a `status` event's data (`reported`, `status`, `records`).
     pub fn of(data: &Value) -> Root {
         let mut root = Root { reported: data["reported"] == true, ..Root::default() };
-        if !root.reported {
+        let Some(status) = crate::status::event_active(data).filter(|_| root.reported) else {
             return root;
-        }
-        let status = &data["status"];
+        };
         if let Some(word) = status["state"].as_str() {
             root.state = match word {
                 "working" => "working",
@@ -97,6 +98,7 @@ pub struct Copied {
     live: bool,
     foreground: Option<crate::foreground::Foreground>,
     reported: bool,
+    /// The active record.
     status: Option<crate::status::Status>,
 }
 
@@ -110,7 +112,7 @@ impl Copied {
             live: t.is_live(),
             foreground: t.foreground.clone(),
             reported: t.reported,
-            status: t.status.clone(),
+            status: crate::status::active(t).cloned(),
         }
     }
 }
@@ -255,6 +257,35 @@ mod tests {
         assert_eq!(status(json!({"reported": true, "status": {"state": "paused"}})), "unknown");
         let a = facts.activity("c", "t1").unwrap();
         assert_eq!((a.title.as_str(), a.project.as_str()), ("claude", "proj"), "no title: the agent; the last folder");
+    }
+
+    /// The status word is the core's own (`status::active`): a blocked
+    /// record stands in for a root that is absent, and only then.
+    #[test]
+    fn a_blocked_record_counts_while_the_root_is_absent() {
+        let mut facts = Facts { created_ms: 1, ..Facts::default() };
+        facts.foreground(&json!({"agent": "claude", "instance": "9@1"}));
+        let mut status = |status: Value, records: Value| {
+            facts.root = Root::of(&json!({"reported": true, "status": status, "records": records}));
+            facts.activity("c", "t1").unwrap().status
+        };
+        let trust = json!({"state": "blocked", "kind": "permission"});
+        assert_eq!(status(Value::Null, json!({"startup/trust": trust})), "blocked");
+        assert_eq!(status(Value::Null, json!({"sub": {"state": "error"}})), "unknown", "an error record does not");
+        assert_eq!(status(json!({"state": "working"}), json!({"startup/trust": trust})), "working", "the root wins");
+        let other = json!({"state": "blocked", "app": "codex"});
+        assert_eq!(status(Value::Null, json!({"startup/trust": other})), "unknown", "another agent's");
+
+        // The same from a terminal read under the core lock.
+        let mut reg = crate::terminals::Registry::default();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let id = reg.create(new, 0).unwrap();
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.reported = true;
+        t.records.insert("startup/trust".into(), serde_json::from_value(trust).unwrap());
+        let mut copied = Facts::copied(&Copied::of(t));
+        copied.foreground(&json!({"agent": "claude", "instance": "9@1"}));
+        assert_eq!(copied.activity("c", "t1").unwrap().status, "blocked");
     }
 
     #[test]
