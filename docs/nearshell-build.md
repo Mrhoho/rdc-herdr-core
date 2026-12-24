@@ -722,7 +722,8 @@ second, unless it is read, muted or from the first look. A request whose
 agent went out of sight is `ended`; when the same process is next seen and
 is still blocked, and its program reported nothing in between, that record
 is `pending` again under its id instead of a new one, and becomes
-`alert_ready` only if it never was. Once the program reported while
+`alert_ready` only if it never was (a record that was ready in the file a
+restarted core read counts as having been). Once the program reported while
 its agent was out of sight (it was answered and may be waiting again), or
 the notifier fell behind and could have missed that, or more than 64
 requests went out of sight since, the request seen next is a new record

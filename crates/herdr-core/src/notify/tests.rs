@@ -177,6 +177,28 @@ fn a_report_out_of_sight_reaches_the_reducer_through_the_events() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Alerted before the core restarted: out of sight and back afterwards, it
+/// does not alert again.
+#[test]
+fn a_request_alerted_before_a_restart_does_not_alert_again_when_taken_up() {
+    let mut reducer = Reducer::default();
+    let mut journal = Journal::load(None).0;
+    let look = |journal: &mut Journal, reducer: &mut Reducer, list: Vec<Activity>, baseline: bool, mono: u64| {
+        journal.apply(&reducer.apply(list, baseline, &mut new_uuid), 1_000 + mono, mono);
+    };
+    look(&mut journal, &mut reducer, vec![activity("working")], true, 0);
+    look(&mut journal, &mut reducer, vec![activity("blocked")], false, 0);
+    assert_eq!(journal.deliver_due(3_000, 2_000), 1, "alerted");
+    let (mut journal, _) = Journal::load(Some(&serde_json::to_vec(&journal.file(true)).unwrap()));
+    let mut reducer = Reducer::default();
+    look(&mut journal, &mut reducer, vec![activity("blocked")], true, 0);
+    look(&mut journal, &mut reducer, vec![], false, 100);
+    look(&mut journal, &mut reducer, vec![activity("blocked")], false, 200);
+    assert_eq!(journal.saved.records.len(), 1);
+    assert_eq!(journal.saved.records[0].state, State::Pending);
+    assert_eq!(journal.deliver_due(9_000, 8_000), 0, "not a second time");
+}
+
 fn activity(status: &str) -> Activity {
     Activity {
         target: base64(&[7; 32]),

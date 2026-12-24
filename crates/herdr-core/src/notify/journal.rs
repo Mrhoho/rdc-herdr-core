@@ -61,8 +61,9 @@ pub struct Record {
     /// Read explicitly (`notify.apply`).
     #[serde(default)]
     pub read: bool,
-    /// It became ready to alert once, as this core knows: a request taken up
-    /// again alerts only if it never did.
+    /// It became ready to alert once (in this run of the core, or ready in
+    /// the file it was read from): a request taken up again alerts only if
+    /// it never did.
     #[serde(skip)]
     alerted: bool,
 }
@@ -286,6 +287,8 @@ impl Journal {
         saved.clean = false;
         let policy = saved.policy.take().unwrap_or_else(Policy::new);
         for i in 0..saved.records.len() {
+            // Ready when it was written: it alerted before this start.
+            saved.records[i].alerted = saved.records[i].alert_ready;
             if saved.records[i].state == State::Pending {
                 saved.revision += 1;
                 saved.records[i].state = State::Unknown;
