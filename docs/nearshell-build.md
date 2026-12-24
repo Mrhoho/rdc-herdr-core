@@ -617,6 +617,15 @@ record's `foreground` gains two optional fields, both present or both absent:
 A shell at its prompt, a stopped terminal and a group with no agent have
 neither. Status still comes only from OSC 7501; naming never changes it.
 
+A holder that has not answered a sample within its second has said nothing:
+the terminal keeps its `foreground`, agent included, and an answer that comes
+later is taken at the next sample instead of asking again. Only after ten
+seconds without an answer does the terminal have no `foreground` (a holder
+that is gone is another matter: its terminals are lost at once). The core
+logs `core: foreground_unanswered rounds=<n> terminals=<most in one sample>
+stale=<samples dropped>` at the first missing answer, when a sample is
+dropped, and otherwise at most once a minute: counts only.
+
 The sampler answers from each terminal's last walk while nothing in the group
 changed; the walks it cannot answer run on a blocking thread, never on the
 core's event loop, which also writes every client's output. A group new in

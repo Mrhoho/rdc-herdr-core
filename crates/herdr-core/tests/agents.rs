@@ -197,6 +197,36 @@ fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
     assert!(fg["instance"].is_null() && fg["pid"] == wrapper, "{fg}");
 }
 
+/// A holder that does not answer in time has said nothing of what is in
+/// front: the agent there stays named (a stopped holder stands for a slow one).
+#[test]
+#[cfg(unix)]
+fn an_agent_stays_named_while_its_holder_does_not_answer() {
+    struct Stopped(i32);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+    let core = Core::new();
+    let claude = core.named("claude", "/bin/sh");
+    let t = core.run(&["sh", "-c", &format!("{claude} {WAITS}; sleep 100")]);
+    wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
+    let named = core.foreground(&t);
+    let holder = core.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap() as i32;
+    unsafe { libc::kill(holder, libc::SIGSTOP) };
+    let stopped = Stopped(holder);
+    // Past the second a round waits for its answers, and some rounds more.
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert_eq!(core.foreground(&t), named, "while its holder is silent");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stopped);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(core.foreground(&t), named, "and once it answers again");
+}
+
 #[test]
 // Unix: Windows runtimes start their scripts by other paths (not named yet).
 #[cfg(unix)]

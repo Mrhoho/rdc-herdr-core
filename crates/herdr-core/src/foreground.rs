@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) mod unanswered;
+
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Foreground {
     /// The foreground process group's leader.
@@ -482,40 +484,67 @@ fn at_prompt(front: &Front, now: Option<&Foreground>, program: Option<u32>) -> b
         && now.is_some_and(|n| Some(n.pid as u32) == program && shell_root(n))
 }
 
+/// What the watch keeps from one round to the next.
+#[derive(Default)]
+pub(crate) struct Watch {
+    fronts: Fronts,
+    #[cfg(feature = "nearshell")]
+    agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
+    awaited: crate::input::Awaited,
+    unanswered: unanswered::Unanswered,
+}
+
 impl Core {
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = crate::tuning::ms("HC_FOREGROUND_MS", 500);
-        #[cfg(feature = "nearshell")]
-        let mut agents = Some(crate::agents::Detector::new(crate::platform::AgentProcs::default()));
-        let mut fronts = Fronts::default();
+        let mut watch = Watch::default();
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
-            let mut samples = Vec::with_capacity(live.len());
-            for (id, front) in self.fronts(live).await {
-                let pgid = front.pgid;
-                samples.push((id, front, (pgid > 0).then(|| fronts.about(pgid)).flatten()));
+            self.sample_foregrounds(&mut watch).await;
+        }
+    }
+
+    /// One round: asks every live terminal's holder what is in front and
+    /// keeps what they say. A terminal whose holder has not answered keeps
+    /// its last sample, until that is stale (`unanswered::STALE`).
+    pub(crate) async fn sample_foregrounds(&self, watch: &mut Watch) {
+        let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
+        let (mut samples, mut missing) = (Vec::with_capacity(live.len()), Vec::new());
+        for (id, front) in self.fronts(live.clone(), &mut watch.awaited).await {
+            match front {
+                Some(front) => {
+                    let pgid = front.pgid;
+                    samples.push((id, front, (pgid > 0).then(|| watch.fronts.about(pgid)).flatten()));
+                }
+                None => missing.push(id),
             }
-            fronts.sampled();
-            #[cfg(feature = "nearshell")]
-            {
-                agents = self.name_agents(agents.take(), &mut samples).await;
-            }
-            for (id, _, now) in samples {
-                self.sampled(id, now);
-            }
+        }
+        let (stale, line) = watch.unanswered.round(&missing, tokio::time::Instant::now());
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        samples.extend(stale.into_iter().map(|id| (id, crate::holder_proto::Foreground::front(-1), None)));
+        watch.fronts.sampled();
+        #[cfg(feature = "nearshell")]
+        {
+            watch.agents = self.name_agents(watch.agents.take(), &live, &mut samples).await;
+        }
+        for (id, _, now) in samples {
+            self.sampled(id, now);
         }
     }
 
     /// Names each sample's agent (`agent`, `instance`). A kept walk answers
     /// here; the walks it cannot answer read processes, up to 64 a terminal,
     /// so they run off this event loop, which also writes every client's
-    /// output. Gives the detector back (a new one if a walk panicked).
+    /// output. `live`: the terminals still running, sampled this round or
+    /// not. Gives the detector back (a new one if a walk panicked).
     #[cfg(feature = "nearshell")]
     pub(crate) async fn name_agents(
         &self,
         agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
+        live: &[u32],
         samples: &mut [(u32, Front, Option<Foreground>)],
     ) -> Option<crate::agents::Detector<crate::platform::AgentProcs>> {
         let mut agents = agents.unwrap_or_else(|| crate::agents::Detector::new(crate::platform::AgentProcs::default()));
@@ -524,7 +553,7 @@ impl Core {
             samples.iter().for_each(|(id, f, _)| agents.members(*id, f.members, st.last_output.get(id).copied()));
             samples.iter().map(|(id, ..)| st.reg.terminals.get(id).and_then(|t| t.pid)).collect()
         };
-        agents.round(&samples.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
+        agents.round(live);
         let mut found = Vec::with_capacity(samples.len());
         let mut walks = Vec::new();
         for (i, ((id, front, now), program)) in samples.iter().zip(programs).enumerate() {
