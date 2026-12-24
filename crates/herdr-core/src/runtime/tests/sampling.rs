@@ -144,3 +144,39 @@ async fn a_late_answer_about_a_program_that_ended_is_not_its_terminals_foregroun
     assert_eq!(s.front(), Some(me), "about this one");
     s.end();
 }
+
+/// A status a program left behind goes once the terminal's own shell is known
+/// to be all that runs: wherever the front tells a shell from its jobs, and
+/// elsewhere (Windows) when its holder found it alone. A blocked record with
+/// no root goes the same way.
+#[tokio::test]
+async fn a_status_left_at_the_shell_goes_once_the_shell_is_all_that_runs() {
+    let s = Sampled::new();
+    let (shell, flag) = if cfg!(windows) { ("cmd.exe", "/d") } else { ("sh", "-i") };
+    let now = crate::foreground::Foreground::new(7, shell.into(), vec![shell.into(), flag.into()], "/".into());
+    let asks = || {
+        let mut st = s.core.lock();
+        let t = st.reg.terminals.get_mut(&s.id).unwrap();
+        t.pid = Some(7);
+        let report = ghostty_vt::StatusReport {
+            state: "blocked",
+            kind: None,
+            progress: None,
+            id: "startup/trust".into(),
+            app: String::new(),
+            title: String::new(),
+            message: String::new(),
+        };
+        crate::status::apply(t, &report);
+    };
+    let state = || crate::status::state(&s.core.lock().reg.terminals[&s.id]).map(String::from);
+    asks();
+    s.core.sampled(s.id, Some(now.clone()), false, Some(7));
+    let kept = (!crate::platform::foreground_tracks_jobs()).then(|| "blocked".to_string());
+    assert_eq!(state(), kept, "a shell in front, with what may run behind it unknown");
+    asks();
+    s.core.sampled(s.id, Some(now), true, Some(7));
+    assert_eq!(state(), None, "alone");
+    assert!(s.core.lock().reg.terminals[&s.id].records.is_empty());
+    s.end();
+}

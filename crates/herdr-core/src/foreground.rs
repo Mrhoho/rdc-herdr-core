@@ -35,7 +35,7 @@ pub struct Foreground {
 }
 
 impl Foreground {
-    fn new(pid: i32, name: String, argv: Vec<String>, cwd: String) -> Foreground {
+    pub(crate) fn new(pid: i32, name: String, argv: Vec<String>, cwd: String) -> Foreground {
         Foreground {
             pid,
             name,
@@ -475,12 +475,12 @@ fn cmd_stays<'a>(args: impl Iterator<Item = &'a str>) -> bool {
     true
 }
 
-/// Whether nothing but the terminal's own shell runs, so there is no agent to
-/// look for. Where the front cannot tell a shell from its jobs (Windows), only
-/// when its holder found the shell alone.
-#[cfg(feature = "nearshell")]
-fn at_prompt(front: &Front, now: Option<&Foreground>, program: Option<u32>) -> bool {
-    (crate::platform::foreground_tracks_jobs() || front.alone)
+/// Whether nothing but the terminal's own shell runs: there is no agent to
+/// look for, and a status still kept is one a program that left did not
+/// clear. Where the front cannot tell a shell from its jobs (Windows), only
+/// when its holder found the shell alone (`alone`).
+fn at_prompt(alone: bool, now: Option<&Foreground>, program: Option<u32>) -> bool {
+    (crate::platform::foreground_tracks_jobs() || alone)
         && now.is_some_and(|n| Some(n.pid as u32) == program && shell_root(n))
 }
 
@@ -541,8 +541,8 @@ impl Core {
         {
             watch.agents = self.name_agents(watch.agents.take(), &live, &mut samples).await;
         }
-        for (id, _, now) in samples {
-            self.sampled(id, now, programs.get(&id).copied().flatten());
+        for (id, front, now) in samples {
+            self.sampled(id, now, front.alone, programs.get(&id).copied().flatten());
         }
     }
 
@@ -568,7 +568,7 @@ impl Core {
         let mut found = Vec::with_capacity(samples.len());
         let mut walks = Vec::new();
         for (i, ((id, front, now), program)) in samples.iter().zip(programs).enumerate() {
-            let at_shell = at_prompt(front, now.as_ref(), program);
+            let at_shell = at_prompt(front.alone, now.as_ref(), program);
             let group = if now.is_some() { front.pgid } else { -1 };
             match agents.ask(*id, group, at_shell) {
                 Some(known) => found.push(known),
@@ -606,10 +606,11 @@ impl Core {
     }
 
     /// Terminal `id`'s foreground as sampled: kept, and evented when it
-    /// changed. `program`: what the terminal ran when its holder was asked;
-    /// a sample of another program than runs there now says nothing of this
-    /// one (that one ended meanwhile, and its foreground with it).
-    fn sampled(&self, id: u32, now: Option<Foreground>, program: Option<u32>) {
+    /// changed. `alone`: its holder found nothing but the terminal's own
+    /// program running. `program`: what the terminal ran when its holder was
+    /// asked; a sample of another program than runs there now says nothing
+    /// of this one (that one ended meanwhile, and its foreground with it).
+    pub(crate) fn sampled(&self, id: u32, now: Option<Foreground>, alone: bool, program: Option<u32>) {
         let mut st = self.lock();
         let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
             return;
@@ -617,8 +618,7 @@ impl Core {
         if now.is_some() && t.pid != program {
             return;
         }
-        let at_shell = crate::platform::foreground_tracks_jobs()
-            && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+        let at_shell = at_prompt(alone, now.as_ref(), t.pid);
         let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
             t.first_task_turn = None;
             crate::status::reset(t)
@@ -755,13 +755,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "nearshell")]
     #[test]
     fn a_shell_is_at_its_prompt_when_nothing_else_can_run() {
-        let front = |alone| Front { alone, ..Front::front(7) };
         let at = |alone, name: &str, arg: &str, program| {
             let now = Foreground::new(7, name.into(), vec![name.into(), arg.into()], "/".into());
-            at_prompt(&front(alone), Some(&now), Some(program))
+            at_prompt(alone, Some(&now), Some(program))
         };
         let (shell, flag) = if cfg!(windows) { ("cmd.exe", "/d") } else { ("sh", "-i") };
         assert!(at(true, shell, flag, 7));
@@ -770,7 +768,7 @@ mod tests {
         assert!(!at(true, shell, flag, 8), "not the terminal's own shell");
         assert!(!at(true, "node", "x.js", 7), "not a shell");
         assert!(!at(true, shell, if cfg!(windows) { "/c" } else { "-c" }, 7), "given something to run");
-        assert!(!at_prompt(&front(true), None, Some(7)));
+        assert!(!at_prompt(true, None, Some(7)));
     }
 
     #[test]

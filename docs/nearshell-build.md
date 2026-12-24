@@ -669,7 +669,10 @@ terminals ask for one rarely. With each sample the holder sends a number
 standing for the processes in the terminal's job (`members`) and whether its
 first program is alone there. A shell alone is at its prompt and is not
 walked, so what it started outside its job (an elevated program in a window of
-its own) no longer counts as running in the terminal. Elsewhere a walk that
+its own) no longer counts as running in the terminal. A status still kept
+then is one a program that left did not clear, and is cleared, as it is
+elsewhere when the shell is back in front; a shell in front with anything
+else in its job clears nothing. Elsewhere a walk that
 found no agent is done again within four samples (2 s) once `members` changed
 or the terminal printed something. While neither happens only a silent program
 that left the job can be new, and the walk is done again after as long as the
