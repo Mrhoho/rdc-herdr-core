@@ -33,8 +33,9 @@ fn run_case(case: &Value) -> (Vec<Value>, Vec<String>) {
         if fields.get("clear") == Some(&json!(true)) {
             root = json!({"reported": false});
         }
-        facts.root = Root::of(&root);
+        let unseen = facts.report(&root);
         facts.foreground(&fg);
+        unseen
     };
     let mut reducer = Reducer::default();
     let mut journal = Journal::load(None).0;
@@ -66,7 +67,9 @@ fn run_case(case: &Value) -> (Vec<Value>, Vec<String>) {
     let steps = case["steps"].as_array().unwrap();
     for (i, change) in steps.iter().enumerate() {
         let within = steps.get(i + 1).is_some_and(|next| next["within"] == true);
-        step(&mut facts, change);
+        if step(&mut facts, change) {
+            reducer.forget(&facts.target(CORE, "t1"));
+        }
         look(&facts, &mut journal, &mut reducer, false, mono);
         wait(&mut journal, &mut mono, if within { 100 } else { 2_000 });
     }
@@ -110,6 +113,68 @@ fn a_request_taken_up_again_alerts_if_it_never_did() {
     let (records, alerts) = run_case(&case);
     assert_eq!(json!(records), json!([{"kind": "needsInput", "state": "pending", "can_alert": true}]));
     assert_eq!(alerts, ["needsInput"]);
+}
+
+/// Answered and asked again while out of sight: the program reported in
+/// between, so the second wait is a request of its own, alerted for.
+#[test]
+fn a_second_wait_begun_out_of_sight_is_a_new_request() {
+    let case = json!({
+        "start": {"agent": "claude", "instance": "1@1", "state": "working"},
+        "steps": [
+            {"state": "blocked"},
+            {"agent": null},
+            {"state": "working"},
+            {"state": "blocked"},
+            {"agent": "claude", "instance": "1@1"},
+        ],
+    });
+    let (records, alerts) = run_case(&case);
+    let request = |state: &str| json!({"kind": "needsInput", "state": state, "can_alert": true});
+    assert_eq!(json!(records), json!([request("ended"), request("pending")]));
+    assert_eq!(alerts, ["needsInput", "needsInput"]);
+}
+
+/// The notifier's own path: a `status` event for a terminal with no agent in
+/// front makes the reducer forget the request it remembered for it.
+#[test]
+fn a_report_out_of_sight_reaches_the_reducer_through_the_events() {
+    let root = crate::test_tmp().join(format!("hc-notify-unseen-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        state: root.join("state"),
+        config: root.join("config.toml"),
+        socket: root.join("run/core.sock"),
+        holder_socket: root.join("run/core.holder.sock"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: CORE.into(), name: "test".into() }).unwrap();
+    for reports in [false, true] {
+        let mut terminals = terminals_with("working", "claude");
+        let mut reducer = Reducer::default();
+        reducer.apply(terminals.list(), true, &mut new_uuid);
+        let mut ids = Vec::new();
+        let mut event = |kind: &str, data: Value, reducer: &mut Reducer| {
+            let event = json!({"type": kind, "terminal": "t1", "data": data});
+            if terminals.take(&core, &event, reducer) == Change::Other {
+                let update = reducer.apply(terminals.list(), false, &mut new_uuid);
+                ids.extend(
+                    update.transitions.into_iter().filter(|t| t.kind == reducer::Kind::NeedsInput).map(|t| t.id),
+                );
+            }
+        };
+        let status = |state: &str| json!({"reported": true, "status": {"state": state}});
+        event("status", status("blocked"), &mut reducer);
+        event("foreground", json!(null), &mut reducer);
+        if reports {
+            event("status", status("working"), &mut reducer);
+            event("status", status("blocked"), &mut reducer);
+        }
+        event("foreground", json!({"agent": "claude", "instance": "1@1"}), &mut reducer);
+        assert_eq!(ids.len(), 2, "asked, and asked when seen again");
+        assert_eq!(ids[0] != ids[1], reports, "a new request only when its program reported in between");
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn activity(status: &str) -> Activity {

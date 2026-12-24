@@ -4,8 +4,9 @@
 //! for targets never seen; a known target that becomes blocked alerts, even
 //! in a baseline. Replacing the agent or its process ends what it had pending.
 //! An agent out of sight ends it too, but the same process still blocked when
-//! it is seen again takes the same request up again: nothing was seen of it
-//! in between, so it is one wait, not a second one to alert for.
+//! it is seen again takes the same request up again, as long as its program
+//! reported nothing in between (`forget`): it is one wait, not a second one
+//! to alert for.
 //! A turn ends once when an instance seen working or blocked goes idle or
 //! done; error and unknown (cleared, or a root naming another agent) never
 //! count as a finished turn.
@@ -58,10 +59,21 @@ fn same_process(a: &Activity, b: &Activity) -> bool {
 }
 
 impl Reducer {
+    /// `target`'s program reported while its agent was out of sight: what it
+    /// waited for may have been answered since, so a request it has when it
+    /// is seen again is a new one.
+    pub fn forget(&mut self, target: &str) {
+        self.out_of_sight.retain(|(was, _)| was.target != target);
+    }
+
     /// `activities`: every terminal's activity now. `baseline`: a fresh start
     /// (the notifier's first look, or a resync after it fell behind).
     pub fn apply(&mut self, activities: Vec<Activity>, baseline: bool, new_id: &mut dyn FnMut() -> String) -> Update {
         let mut transitions = Vec::new();
+        if baseline {
+            // Fell behind: what the programs out of sight reported meanwhile was missed.
+            self.out_of_sight.clear();
+        }
         let establish = baseline || self.seen.is_none();
         let previous = self.seen.take().unwrap_or_default();
         let next: BTreeMap<String, Activity> = activities.into_iter().map(|a| (a.target.clone(), a)).collect();
@@ -205,6 +217,48 @@ mod tests {
         // Replaced while in sight: ended for good.
         assert_eq!(look(&mut r, vec![activity("a", "blocked", "3@3")]), [ended("3"), asked("4")]);
         assert_eq!(look(&mut r, vec![activity("a", "blocked", "2@2")]), [ended("4"), asked("5")]);
+    }
+
+    #[test]
+    fn a_request_is_not_taken_up_again_once_forgotten_missed_or_pushed_out() {
+        let mut r = Reducer::default();
+        let mut n = 0;
+        let mut look = |r: &mut Reducer, list: Vec<Activity>, baseline: bool| {
+            let mut id = || {
+                n += 1;
+                n.to_string()
+            };
+            r.apply(list, baseline, &mut id).transitions.into_iter().map(|t| (t.kind, t.id)).collect::<Vec<_>>()
+        };
+        let asked = |id: &str| (Kind::NeedsInput, id.to_string());
+        let waits = |target: &str| activity(target, "blocked", "1@1");
+        look(&mut r, vec![activity("a", "working", "1@1")], false);
+        assert_eq!(look(&mut r, vec![waits("a")], false), [asked("1")]);
+        // Its program reported while out of sight: answered, perhaps, and asking again.
+        look(&mut r, vec![], false);
+        r.forget("a");
+        assert_eq!(look(&mut r, vec![waits("a")], false), [asked("2")]);
+        // The notifier fell behind while it was out of sight: reports were missed.
+        look(&mut r, vec![], false);
+        look(&mut r, vec![], true);
+        assert_eq!(look(&mut r, vec![waits("a")], false), [asked("3")]);
+        // More out of sight than are remembered: the oldest is a new request, the rest their own.
+        let targets: Vec<String> = (0..=OUT_OF_SIGHT).map(|i| format!("t{i:03}")).collect();
+        let all: Vec<Activity> = targets.iter().map(|t| activity(t, "working", "1@1")).collect();
+        look(&mut r, all, false);
+        let asking = look(&mut r, targets.iter().map(|t| waits(t)).collect(), false);
+        let ids: Vec<String> = asking.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids.len(), targets.len());
+        for i in 0..targets.len() {
+            look(&mut r, targets[i + 1..].iter().map(|t| waits(t)).collect(), false);
+        }
+        assert_eq!(r.out_of_sight.len(), OUT_OF_SIGHT);
+        let oldest = look(&mut r, vec![waits(&targets[0])], false);
+        assert!(matches!(&oldest[..], [(Kind::NeedsInput, id)] if !ids.contains(id)), "pushed out: {oldest:?}");
+        assert_eq!(look(&mut r, vec![waits(&targets[0]), waits(&targets[1])], false), [asked(&ids[1])]);
+        let last = targets.len() - 1;
+        let back = vec![waits(&targets[0]), waits(&targets[1]), waits(&targets[last])];
+        assert_eq!(look(&mut r, back, false), [asked(&ids[last])]);
     }
 
     #[test]

@@ -156,6 +156,20 @@ impl Facts {
             .map(|(agent, instance)| (agent, instance, text("cwd").unwrap_or_default()));
     }
 
+    /// What its program reports now (a `status` event's data). True when
+    /// that changed with no agent in front: nobody watching activities saw it.
+    pub fn report(&mut self, data: &Value) -> bool {
+        let root = Root::of(data);
+        let unseen = self.agent.is_none() && root != self.root;
+        self.root = root;
+        unseen
+    }
+
+    /// Its notification target.
+    pub fn target(&self, core: &str, address: &str) -> String {
+        crate::notify::base64(&target(core, address, self.created_ms))
+    }
+
     /// Its activity: None without an agent in front.
     pub fn activity(&self, core: &str, address: &str) -> Option<Activity> {
         let (agent, instance, cwd) = self.agent.as_ref()?;
@@ -164,7 +178,7 @@ impl Facts {
             .into_iter()
             .find(|p| crate::platform::is_absolute_folder(p) && !p.contains('\0'));
         Some(Activity {
-            target: crate::notify::base64(&target(core, address, self.created_ms)),
+            target: self.target(core, address),
             terminal: address.into(),
             agent: agent.clone(),
             title: if title.is_empty() { agent.clone() } else { title },

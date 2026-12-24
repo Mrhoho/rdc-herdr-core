@@ -434,8 +434,10 @@ impl Terminals {
         true
     }
 
-    /// One event: whether it changed an activity, and how.
-    fn take(&mut self, core: &Core, event: &Value) -> Change {
+    /// One event: whether it changed an activity, and how. A program that
+    /// reported with its agent out of sight is told to `reducer` here: no
+    /// activity changes for it to see.
+    fn take(&mut self, core: &Core, event: &Value, reducer: &mut reducer::Reducer) -> Change {
         let changed = |yes: bool, how: Change| if yes { how } else { Change::None };
         let Some(id) = event["terminal"].as_str().and_then(terminal_id) else { return Change::None };
         let data = &event["data"];
@@ -455,7 +457,11 @@ impl Terminals {
                 }
             };
             match kind {
-                "status" => facts.root = facts::Root::of(data),
+                "status" => {
+                    if facts.report(data) {
+                        reducer.forget(&facts.target(&self.core, &crate::terminals::address(id)));
+                    }
+                }
                 "foreground" => facts.foreground(data),
                 "title" => {
                     facts.title = data["title"].as_str().unwrap_or_default().into();
@@ -530,7 +536,7 @@ impl Core {
                     }
                     for event in &events {
                         hub.events.fetch_add(1, Ordering::Relaxed);
-                        match terminals.take(&self, event) {
+                        match terminals.take(&self, event, &mut reducer) {
                             Change::None => {}
                             Change::Title => titles_waiting = true,
                             // Each other change on its own: a turn may start and end in one batch.

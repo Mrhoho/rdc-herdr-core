@@ -720,9 +720,25 @@ Changes become records the way the App's reducer and journal made them:
 ones for 30 days. A record becomes `alert_ready` once its state held for a
 second, unless it is read, muted or from the first look. A request whose
 agent went out of sight is `ended`; when the same process is next seen and
-is still blocked, with nothing seen of it in between, that record is
-`pending` again under its id instead of a new one, and becomes `alert_ready`
-only if it never was. Records, reads and
+is still blocked, and its program reported nothing in between, that record
+is `pending` again under its id instead of a new one, and becomes
+`alert_ready` only if it never was. Once the program reported while
+its agent was out of sight (it was answered and may be waiting again), or
+the notifier fell behind and could have missed that, or more than 64
+requests went out of sight since, the request seen next is a new record
+that alerts on its own.
+
+Clients must therefore not treat `ended` as final for a `needsInput`
+record: the same id can come back as `pending`, with a higher `revision`
+and with `alert_ready` false (it turns true later only if the record never
+was ready). A record back at `pending` is a request still waiting, and a
+client must show it as unhandled. Only the record's own `read`, which keeps
+what `notify.apply` gave it, says it was read; a client must not mark a
+record read, with `notify.apply` or in what it keeps of its own, because it
+saw the record `ended`, and must drop any such mark of its own when the
+record returns to `pending`.
+
+Records, reads and
 mutes are written to `<state>/notifications.json` (0600, atomic, outside
 every lock, at most once a second, never for activity alone). An update
 that changes nothing records depend on (a title, with the same statuses and
