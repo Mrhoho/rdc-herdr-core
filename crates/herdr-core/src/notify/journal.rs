@@ -61,6 +61,10 @@ pub struct Record {
     /// Read explicitly (`notify.apply`).
     #[serde(default)]
     pub read: bool,
+    /// It became ready to alert once, as this core knows: a request taken up
+    /// again alerts only if it never did.
+    #[serde(skip)]
+    alerted: bool,
 }
 
 impl Record {
@@ -79,6 +83,7 @@ impl Record {
             alert_ready: false,
             alert_ready_ms: None,
             read: false,
+            alerted: false,
         }
     }
 
@@ -363,6 +368,7 @@ impl Journal {
             policy: &self.policy,
             now,
             inserted: HashSet::new(),
+            resumed: HashSet::new(),
         };
         let mut aliases = self.aliases.clone();
         let activities: HashMap<&str, &Activity> = update.activities.iter().map(|a| (a.target.as_str(), a)).collect();
@@ -446,7 +452,7 @@ impl Journal {
             }
             tx.put(record);
         }
-        let inserted = std::mem::take(&mut tx.inserted);
+        let (inserted, resumed) = (std::mem::take(&mut tx.inserted), std::mem::take(&mut tx.resumed));
         self.retain(now);
         let kept: HashSet<&str> = self.saved.records.iter().map(|r| r.id.as_str()).collect();
         self.aliases = aliases.into_iter().filter(|(_, id)| kept.contains(id.as_str())).collect();
@@ -455,7 +461,7 @@ impl Journal {
         }
         let changed: Vec<Record> = self.saved.records.iter().filter(|r| r.revision > start).cloned().collect();
         let new = changed.iter().filter(|r| inserted.contains(&r.id)).count();
-        self.enqueue(&changed, &inserted, mono);
+        self.enqueue(&changed, &(&inserted | &resumed), mono);
         (changed, new)
     }
 
@@ -501,7 +507,8 @@ impl Journal {
         }
     }
 
-    /// Only a newly recorded event starts its second; one per scope.
+    /// Only a newly recorded event starts its second (`new`: those, and the
+    /// requests taken up again that never alerted); one per scope.
     fn enqueue(&mut self, changed: &[Record], new: &HashSet<String>, mono: u64) {
         for record in changed {
             let eligible = record.can_alert
@@ -557,6 +564,7 @@ impl Journal {
             record.revision = self.saved.revision;
             record.alert_ready = true;
             record.alert_ready_ms = Some(now);
+            record.alerted = true;
             ready += 1;
         }
         ready
@@ -640,6 +648,8 @@ struct Tx<'a> {
     policy: &'a Policy,
     now: u64,
     inserted: HashSet<String>,
+    /// Requests over, now waiting again, that never became ready to alert.
+    resumed: HashSet<String>,
 }
 
 impl Tx<'_> {
@@ -650,6 +660,10 @@ impl Tx<'_> {
             Some(&i) => {
                 let existing = &self.saved.records[i];
                 value.read = existing.read;
+                value.alerted = existing.alerted;
+                if !existing.open() && value.state == State::Pending && !existing.alerted {
+                    self.resumed.insert(value.id.clone());
+                }
                 let mut comparison = value.clone();
                 comparison.revision = existing.revision;
                 comparison.updated_ms = existing.updated_ms;

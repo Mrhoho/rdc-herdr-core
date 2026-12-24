@@ -714,7 +714,11 @@ Changes become records the way the App's reducer and journal made them:
 `needsInput` (blocked or error; then `resolved`, `ended` or `unknown`) and
 `turnEnded` (`completed`, after working or blocked), at most 1000, closed
 ones for 30 days. A record becomes `alert_ready` once its state held for a
-second, unless it is read, muted or from the first look. Records, reads and
+second, unless it is read, muted or from the first look. A request whose
+agent went out of sight is `ended`; when the same process is next seen and
+is still blocked, with nothing seen of it in between, that record is
+`pending` again under its id instead of a new one, and becomes `alert_ready`
+only if it never was. Records, reads and
 mutes are written to `<state>/notifications.json` (0600, atomic, outside
 every lock, at most once a second, never for activity alone). An update
 that changes nothing records depend on (a title, with the same statuses and

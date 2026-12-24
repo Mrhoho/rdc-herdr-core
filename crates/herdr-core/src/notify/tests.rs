@@ -87,6 +87,31 @@ fn the_shared_sequences_give_the_apps_records() {
     }
 }
 
+/// An agent out of sight and back, still blocked: one request, alerted once.
+#[test]
+fn a_request_is_taken_up_again_when_its_agent_is_seen_again_still_blocked() {
+    let case = json!({
+        "start": {"agent": "claude", "instance": "1@1", "state": "working"},
+        "steps": [{"state": "blocked"}, {"agent": null}, {"agent": "claude", "instance": "1@1"}],
+    });
+    let (records, alerts) = run_case(&case);
+    assert_eq!(json!(records), json!([{"kind": "needsInput", "state": "pending", "can_alert": true}]));
+    assert_eq!(alerts, ["needsInput"]);
+}
+
+/// Out of sight before its second was up, it never alerted: taken up again, it does.
+#[test]
+fn a_request_taken_up_again_alerts_if_it_never_did() {
+    let back = json!({"agent": "claude", "instance": "1@1", "within": true});
+    let case = json!({
+        "start": {"agent": "claude", "instance": "1@1", "state": "working"},
+        "steps": [{"state": "blocked"}, {"agent": null, "within": true}, back, {"agent": null}, back],
+    });
+    let (records, alerts) = run_case(&case);
+    assert_eq!(json!(records), json!([{"kind": "needsInput", "state": "pending", "can_alert": true}]));
+    assert_eq!(alerts, ["needsInput"]);
+}
+
 fn activity(status: &str) -> Activity {
     Activity {
         target: base64(&[7; 32]),

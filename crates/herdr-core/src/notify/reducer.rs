@@ -3,12 +3,18 @@
 //! core is the source). A baseline exposes pending requests without alerting
 //! for targets never seen; a known target that becomes blocked alerts, even
 //! in a baseline. Replacing the agent or its process ends what it had pending.
+//! An agent out of sight ends it too, but the same process still blocked when
+//! it is seen again takes the same request up again: nothing was seen of it
+//! in between, so it is one wait, not a second one to alert for.
 //! A turn ends once when an instance seen working or blocked goes idle or
 //! done; error and unknown (cleared, or a root naming another agent) never
 //! count as a finished turn.
 
 use super::facts::Activity;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// How many requests of agents out of sight are remembered: the oldest go.
+const OUT_OF_SIGHT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -42,6 +48,9 @@ pub struct Reducer {
     pending: HashMap<String, String>,
     /// Targets whose instance was seen working or blocked since its turn last ended.
     turns: HashSet<String>,
+    /// Requests ended because their agent went out of sight, until its
+    /// target is seen again: the activity then, and the request's id.
+    out_of_sight: VecDeque<(Activity, String)>,
 }
 
 fn same_process(a: &Activity, b: &Activity) -> bool {
@@ -60,6 +69,12 @@ impl Reducer {
             if next.get(&old.target).is_none_or(|now| !same_process(now, old)) {
                 self.turns.remove(&old.target);
                 if let Some(id) = self.pending.remove(&old.target) {
+                    if !next.contains_key(&old.target) {
+                        self.out_of_sight.push_back((old.clone(), id.clone()));
+                        if self.out_of_sight.len() > OUT_OF_SIGHT {
+                            self.out_of_sight.pop_front();
+                        }
+                    }
                     transitions.push(Transition { kind: Kind::SessionEnded, id, activity: old.clone() });
                 }
             }
@@ -71,9 +86,15 @@ impl Reducer {
             }
             let status = activity.status.as_str();
             let ended = |kind, id| Transition { kind, id, activity: activity.clone() };
+            // Seen again: its request from before it went out of sight, if it is the same wait.
+            let before = self.out_of_sight.iter().position(|(was, _)| was.target == activity.target);
+            let resumed = before
+                .and_then(|at| self.out_of_sight.remove(at))
+                .filter(|(was, _)| same_process(was, activity) && matches!(status, "blocked" | "error"))
+                .map(|(_, id)| id);
             if matches!(status, "blocked" | "error") {
                 if !self.pending.contains_key(&activity.target) {
-                    let id = new_id();
+                    let id = resumed.unwrap_or_else(&mut *new_id);
                     self.pending.insert(activity.target.clone(), id.clone());
                     if !establish || old.is_some() {
                         transitions.push(ended(Kind::NeedsInput, id));
@@ -154,6 +175,36 @@ mod tests {
             "a new process ends the old request and asks again"
         );
         assert_eq!(kinds(&mut r, vec![], &mut n), [Kind::SessionEnded]);
+    }
+
+    #[test]
+    fn a_process_still_blocked_when_seen_again_takes_its_request_up_again() {
+        let mut r = Reducer::default();
+        let mut n = 0;
+        let mut look = |r: &mut Reducer, list: Vec<Activity>| {
+            let mut id = || {
+                n += 1;
+                n.to_string()
+            };
+            let transitions = r.apply(list, false, &mut id).transitions;
+            transitions.into_iter().map(|t| (t.kind, t.id)).collect::<Vec<_>>()
+        };
+        let (asked, ended) =
+            (|id: &str| (Kind::NeedsInput, id.to_string()), |id: &str| (Kind::SessionEnded, id.into()));
+        look(&mut r, vec![activity("a", "working", "1@1")]);
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "1@1")]), [asked("1")]);
+        assert_eq!(look(&mut r, vec![]), [ended("1")], "out of sight");
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "1@1")]), [asked("1")], "the same request");
+        // Seen doing something else first: the next wait is a new one.
+        assert_eq!(look(&mut r, vec![]), [ended("1")]);
+        assert_eq!(look(&mut r, vec![activity("a", "working", "1@1")]), []);
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "1@1")]), [asked("2")]);
+        // Another process in its place: a new one too.
+        assert_eq!(look(&mut r, vec![]), [ended("2")]);
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "2@2")]), [asked("3")]);
+        // Replaced while in sight: ended for good.
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "3@3")]), [ended("3"), asked("4")]);
+        assert_eq!(look(&mut r, vec![activity("a", "blocked", "2@2")]), [ended("4"), asked("5")]);
     }
 
     #[test]
