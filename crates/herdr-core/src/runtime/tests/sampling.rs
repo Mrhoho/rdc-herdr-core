@@ -108,6 +108,46 @@ async fn a_terminal_with_no_holder_has_nothing_in_front_and_is_not_counted_unans
     s.end();
 }
 
+/// A holder being reconnected to is still there: its terminal keeps what was
+/// in front, as with one that is late, until the sample is stale; one whose
+/// holder was given up on has nobody to ask.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_keeps_its_foreground_while_its_holder_is_reconnected_to() {
+    let mut s = Sampled::new();
+    let me = std::process::id() as i32;
+    s.round(Some(me)).await;
+    let link = {
+        let mut st = s.core.lock();
+        st.relinking.insert("slow".into());
+        st.holders.pop().unwrap()
+    };
+    s.asks();
+    s.round(None).await;
+    assert_eq!((s.front(), s.asks()), (Some(me), 0), "no link to ask over, and what was in front stands");
+    let silent = tokio::time::Instant::now();
+    while s.front().is_some() {
+        assert!(silent.elapsed() < Duration::from_secs(60), "never stale");
+        s.round(None).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+    }
+    let stale = crate::foreground::unanswered::STALE;
+    assert!((stale..=stale + Duration::from_secs(2)).contains(&silent.elapsed()), "{:?}", silent.elapsed());
+
+    // Back: asked again, and known again.
+    {
+        let mut st = s.core.lock();
+        st.relinking.clear();
+        st.holders.push(link);
+    }
+    s.round(Some(me)).await;
+    assert_eq!((s.front(), s.asks()), (Some(me), 1));
+    // Given up on: nobody to ask, at once.
+    s.core.lock().holders.clear();
+    s.round(None).await;
+    assert_eq!(s.front(), None);
+    s.end();
+}
+
 /// An answer is about the program that ran when its holder was asked: once
 /// that ended (the terminal waits to start again, or already runs the next
 /// one), an answer that came late does not bring its foreground back.

@@ -636,6 +636,33 @@ fn a_reconnect_the_holder_never_answers_gives_up_and_frees_holder_start() {
     remove_root(&root);
 }
 
+/// What `fronts` says of terminal `id` when no answer can come.
+#[cfg(unix)]
+fn unasked(core: &Core, id: u32) -> crate::input::Asked {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(core.fronts(vec![id], &mut Default::default())).remove(0).1
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_has_a_silent_holder_while_it_is_reconnected_to_and_none_once_given_up_on() {
+    use crate::input::Asked;
+    let root = crate::test_tmp().join(format!("hc-holder-relink-{}", platform::random_hex()));
+    let (core, id, reports) = on_fake_holder(&root, &["welcome garbage", ""]);
+    // The second link says hello and hears nothing back for all of RELINK_WAIT.
+    while reports.recv_timeout(Duration::from_secs(5)).unwrap() != "1 hello" {}
+    assert!(matches!(unasked(&core, id), Asked::Silent), "there, with no link to ask over");
+    let start = Instant::now();
+    while !core.lock().relinking.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(core.lock().holders.is_empty());
+    assert!(matches!(unasked(&core, id), Asked::Nobody), "given up on");
+    assert!(still_live(&core, id));
+    drop(core);
+    remove_root(&root);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_reconnect_whose_handshake_is_done_is_not_cut_however_slow_the_rest() {
@@ -652,6 +679,7 @@ fn a_reconnect_whose_handshake_is_done_is_not_cut_however_slow_the_rest() {
     }
     std::thread::sleep(RELINK_WAIT * 2);
     assert_eq!(core.lock().holders.len(), 1, "the new link stays");
+    assert!(core.lock().relinking.is_empty(), "and the reconnecting is over");
     assert!(reports.try_iter().all(|r| r != "1 closed"), "and is not cut");
     assert!(still_live(&core, id));
     drop(core);

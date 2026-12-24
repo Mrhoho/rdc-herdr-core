@@ -624,9 +624,13 @@ seconds without an answer does the terminal have no `foreground` (a holder
 that is gone is another matter: its terminals are lost at once). The core
 logs `core: foreground_unanswered rounds=<n> terminals=<most in one sample>
 stale=<samples dropped>` at the first missing answer, when a sample is
-dropped, and otherwise at most once a minute: counts only. A terminal with
-no holder to ask (a kept one waiting to start again) is not one of these: it
-has no `foreground` and is not counted. An answer is about the program the
+dropped, and otherwise at most once a minute: counts only. A holder the core
+is reconnecting to after its reading of it failed (up to five seconds) has
+said nothing either: its terminals keep their `foreground` the same way,
+under the same ten seconds, until it is back or given up on. A terminal with
+no holder to ask (a kept one waiting to start again, or one whose holder was
+given up on) is not one of these: it has no `foreground` and is not counted.
+An answer is about the program the
 terminal ran when its holder was asked; once that program ended, an answer
 that comes late is dropped with what was still waited for.
 

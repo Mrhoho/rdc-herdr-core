@@ -21,10 +21,12 @@ pub(crate) type Awaited = std::collections::HashMap<u32, Ask>;
 pub(crate) enum Asked {
     /// Its answer, and the program the terminal ran when it was asked.
     Said(proto::Foreground, Option<u32>),
-    /// Asked, with no answer in time.
+    /// Asked, with no answer in time; or its holder is being reconnected to
+    /// and cannot be asked for the moment.
     Silent,
-    /// No holder to ask (none runs it yet or any more, or its link is gone),
-    /// or its program ended before it answered: nothing is known to run there.
+    /// No holder to ask (none runs it yet or any more, or its link is gone
+    /// for good), or its program ended before it answered: nothing is known
+    /// to run there.
     Nobody,
 }
 
@@ -615,15 +617,18 @@ impl Core {
         awaited.retain(|id, _| ids.contains(id));
         let asks: Vec<_> = ids
             .into_iter()
-            .map(|id| (id, awaited.remove(&id).filter(|late| !late.answer.is_empty()).or_else(|| self.ask_front(id))))
+            .map(|id| match awaited.remove(&id).filter(|late| !late.answer.is_empty()) {
+                Some(late) => (id, Ok(late)),
+                None => (id, self.ask_front(id)),
+            })
             .collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut fronts = Vec::with_capacity(asks.len());
         for (id, ask) in asks {
             let said = match ask {
-                None => Asked::Nobody,
+                Err(unasked) => unasked,
                 // One that is there is read, however late its turn comes.
-                Some(mut ask) => match tokio::time::timeout_at(deadline, &mut ask.answer).await {
+                Ok(mut ask) => match tokio::time::timeout_at(deadline, &mut ask.answer).await {
                     Ok(Ok(front)) => Asked::Said(front, ask.program),
                     Ok(Err(_)) => Asked::Nobody,
                     Err(_) => {
@@ -637,17 +642,21 @@ impl Core {
         fronts
     }
 
-    /// Asks terminal `id`'s holder what is in front; None: no holder to ask.
-    fn ask_front(&self, id: u32) -> Option<Ask> {
+    /// Asks terminal `id`'s holder what is in front. Not asked: its holder
+    /// is being reconnected to (silent), or there is none to ask.
+    fn ask_front(&self, id: u32) -> Result<Ask, Asked> {
         let mut st = self.lock();
-        st.link(id)?.send(&proto::frame(proto::FOREGROUND, id, &[]));
+        let Some(link) = st.link(id) else {
+            return Err(if st.relinking(id) { Asked::Silent } else { Asked::Nobody });
+        };
+        link.send(&proto::frame(proto::FOREGROUND, id, &[]));
         let program = st.reg.terminals.get(&id).and_then(|t| t.pid);
         let (tx, answer) = tokio::sync::oneshot::channel();
         // An answer goes to every ask still waited for: the ones given up on go.
         let waiting = st.foreground.entry(id).or_default();
         waiting.retain(|ask| !ask.is_closed());
         waiting.push(tx);
-        Some(Ask { program, answer })
+        Ok(Ask { program, answer })
     }
 }
 

@@ -3,6 +3,15 @@
 
 use super::*;
 
+impl State {
+    /// Whether terminal `id`'s holder is being reconnected to: there, but
+    /// with no link to ask it over for the moment.
+    pub fn relinking(&self, id: u32) -> bool {
+        let holder = self.reg.terminals.get(&id).and_then(|t| t.holder.as_deref());
+        holder.is_some_and(|instance| self.relinking.contains(instance))
+    }
+}
+
 impl Core {
     pub(super) fn read_holder(self: Arc<Self>, mut stream: UnixStream, instance: String, socket: PathBuf) {
         let ended =
@@ -24,15 +33,19 @@ impl Core {
         let link = st.holders.remove(at);
         let current = link.current;
         if relink {
+            // Until it is back or given up on, its terminals have a holder that says nothing.
+            st.relinking.insert(instance.clone());
             drop(st);
             // Fully closed first (its writer holds a copy): an older holder stuck
             // writing to us only lets go when our end is gone, not just shut down.
             drop(link);
             drop(stream);
-            if let Ok(stream) = platform::connect(&socket) {
-                return self.relink(stream, &instance, &socket);
-            }
+            let answered = platform::connect(&socket).map(|stream| self.relink(stream, &instance, &socket)).is_ok();
             st = self.lock();
+            st.relinking.remove(&instance);
+            if answered {
+                return;
+            }
         }
         // The holder is gone (drained, or died), and with it every program it ran.
         let theirs: Vec<u32> = st
