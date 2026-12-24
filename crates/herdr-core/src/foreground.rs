@@ -492,6 +492,9 @@ pub(crate) struct Watch {
     agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
     awaited: crate::input::Awaited,
     unanswered: unanswered::Unanswered,
+    /// The lines it logged.
+    #[cfg(test)]
+    pub(crate) logged: Vec<String>,
 }
 
 impl Core {
@@ -507,31 +510,39 @@ impl Core {
 
     /// One round: asks every live terminal's holder what is in front and
     /// keeps what they say. A terminal whose holder has not answered keeps
-    /// its last sample, until that is stale (`unanswered::STALE`).
+    /// its last sample, until that is stale (`unanswered::STALE`); one with
+    /// no holder to ask has nothing in front.
     pub(crate) async fn sample_foregrounds(&self, watch: &mut Watch) {
+        use crate::input::Asked;
+        let nothing = || crate::holder_proto::Foreground::front(-1);
         let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
         let (mut samples, mut missing) = (Vec::with_capacity(live.len()), Vec::new());
-        for (id, front) in self.fronts(live.clone(), &mut watch.awaited).await {
-            match front {
-                Some(front) => {
+        let mut programs = std::collections::HashMap::new();
+        for (id, asked) in self.fronts(live.clone(), &mut watch.awaited).await {
+            match asked {
+                Asked::Said(front, program) => {
                     let pgid = front.pgid;
+                    programs.insert(id, program);
                     samples.push((id, front, (pgid > 0).then(|| watch.fronts.about(pgid)).flatten()));
                 }
-                None => missing.push(id),
+                Asked::Silent => missing.push(id),
+                Asked::Nobody => samples.push((id, nothing(), None)),
             }
         }
         let (stale, line) = watch.unanswered.round(&missing, tokio::time::Instant::now());
         if let Some(line) = line {
             eprintln!("{line}");
+            #[cfg(test)]
+            watch.logged.push(line);
         }
-        samples.extend(stale.into_iter().map(|id| (id, crate::holder_proto::Foreground::front(-1), None)));
+        samples.extend(stale.into_iter().map(|id| (id, nothing(), None)));
         watch.fronts.sampled();
         #[cfg(feature = "nearshell")]
         {
             watch.agents = self.name_agents(watch.agents.take(), &live, &mut samples).await;
         }
         for (id, _, now) in samples {
-            self.sampled(id, now);
+            self.sampled(id, now, programs.get(&id).copied().flatten());
         }
     }
 
@@ -594,12 +605,18 @@ impl Core {
         agents
     }
 
-    /// Terminal `id`'s foreground as sampled: kept, and evented when it changed.
-    fn sampled(&self, id: u32, now: Option<Foreground>) {
+    /// Terminal `id`'s foreground as sampled: kept, and evented when it
+    /// changed. `program`: what the terminal ran when its holder was asked;
+    /// a sample of another program than runs there now says nothing of this
+    /// one (that one ended meanwhile, and its foreground with it).
+    fn sampled(&self, id: u32, now: Option<Foreground>, program: Option<u32>) {
         let mut st = self.lock();
         let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
             return;
         };
+        if now.is_some() && t.pid != program {
+            return;
+        }
         let at_shell = crate::platform::foreground_tracks_jobs()
             && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
         let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {

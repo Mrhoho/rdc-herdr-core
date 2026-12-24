@@ -866,6 +866,7 @@ impl Core {
         }
         st.relays.remove(&id);
         st.kitty.remove(&id);
+        st.foreground.remove(&id);
         if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
             && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
         {

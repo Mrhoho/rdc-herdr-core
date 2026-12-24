@@ -624,7 +624,11 @@ seconds without an answer does the terminal have no `foreground` (a holder
 that is gone is another matter: its terminals are lost at once). The core
 logs `core: foreground_unanswered rounds=<n> terminals=<most in one sample>
 stale=<samples dropped>` at the first missing answer, when a sample is
-dropped, and otherwise at most once a minute: counts only.
+dropped, and otherwise at most once a minute: counts only. A terminal with
+no holder to ask (a kept one waiting to start again) is not one of these: it
+has no `foreground` and is not counted. An answer is about the program the
+terminal ran when its holder was asked; once that program ended, an answer
+that comes late is dropped with what was still waited for.
 
 The sampler answers from each terminal's last walk while nothing in the group
 changed; the walks it cannot answer run on a blocking thread, never on the

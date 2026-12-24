@@ -34,8 +34,8 @@ impl Core {
     fn json(&self, args: &[&str]) -> Value {
         scratch::value(self.0.cmd().env("HC_FOREGROUND_MS", "50").arg("--json").args(args).output().unwrap())
     }
-    fn hello(&self) -> Value {
-        scratch::rpc(&self.0, "hello", json!({})).unwrap()
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        scratch::rpc(&self.0, method, params).unwrap()
     }
 }
 
@@ -72,9 +72,9 @@ impl Core {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     }
-    fn hello(&self) -> Value {
+    fn rpc(&self, method: &str, params: Value) -> Value {
         let stream = herdr_core::platform::connect(&herdr_core::paths::test_socket(&self.0).unwrap()).unwrap();
-        herdr_core::client::call(&stream, "hello", json!({})).unwrap()
+        herdr_core::client::call(&stream, method, params).unwrap()
     }
 }
 #[cfg(not(feature = "managed"))]
@@ -156,7 +156,7 @@ fn instance_pid(fg: &Value) -> i64 {
 #[test]
 fn hello_says_the_core_names_agents() {
     let core = Core::new();
-    let hello = core.hello();
+    let hello = core.rpc("hello", json!({}));
     assert!(hello["features"].as_array().unwrap().contains(&json!("agents")), "{hello}");
 }
 
@@ -198,7 +198,8 @@ fn an_agent_ending_under_its_wrapper_is_no_longer_named() {
 }
 
 /// A holder that does not answer in time has said nothing of what is in
-/// front: the agent there stays named (a stopped holder stands for a slow one).
+/// front: the agent there stays named, with no event, while it is silent and
+/// once it answers again (a stopped holder stands for a slow one).
 #[test]
 #[cfg(unix)]
 fn an_agent_stays_named_while_its_holder_does_not_answer() {
@@ -208,23 +209,40 @@ fn an_agent_stays_named_while_its_holder_does_not_answer() {
             unsafe { libc::kill(self.0, libc::SIGCONT) };
         }
     }
+    /// What the core logged: its `core.log`, wherever under `dir` its state is.
+    fn log(dir: &Path) -> String {
+        let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        all.map(|path| match path.is_dir() {
+            true => log(&path),
+            false if path.ends_with("core.log") => std::fs::read_to_string(&path).unwrap_or_default(),
+            false => String::new(),
+        })
+        .collect()
+    }
     let core = Core::new();
     let claude = core.named("claude", "/bin/sh");
     let t = core.run(&["sh", "-c", &format!("{claude} {WAITS}; sleep 100")]);
     wait_until("the agent named", || core.foreground(&t)["agent"] == "claude");
     let named = core.foreground(&t);
+    // Every event the core has told so far.
+    let told = || core.rpc("events.subscribe", json!({}))["seq"].as_u64().unwrap();
+    let before = told();
     let holder = core.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap() as i32;
     unsafe { libc::kill(holder, libc::SIGSTOP) };
     let stopped = Stopped(holder);
-    // Past the second a round waits for its answers, and some rounds more.
-    let until = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < until {
+    // Until a round gave up waiting for its answer (the core says so), and through the rounds after it.
+    let mut checks_after = 6;
+    let silent = Instant::now();
+    while checks_after > 0 {
+        assert!(silent.elapsed() < Duration::from_secs(10), "no round was left unanswered");
         assert_eq!(core.foreground(&t), named, "while its holder is silent");
+        checks_after -= usize::from(log(core.root()).contains("core: foreground_unanswered"));
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(stopped);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(core.foreground(&t), named, "and once it answers again");
+    assert_eq!(told(), before, "nothing changed meanwhile");
 }
 
 #[test]

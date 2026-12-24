@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod sampling;
+
 #[tokio::test(start_paused = true)]
 async fn expiring_an_ended_terminals_image_wait_does_not_recreate_its_gate() {
     let (core, root) = test_core();
@@ -861,64 +863,13 @@ async fn a_stuck_holder_delays_the_others_answers_once_not_for_each_of_its_termi
     remove_root(&root);
     let expected: Vec<_> =
         stuck.iter().map(|id| (*id, None)).chain(well.iter().map(|id| (*id, Some(*id as i32)))).collect();
-    assert_eq!(fronts.iter().map(|(id, f)| (*id, f.map(|f| f.pgid))).collect::<Vec<_>>(), expected);
+    let said = |asked: &crate::input::Asked| match asked {
+        crate::input::Asked::Said(front, _) => Some(front.pgid),
+        crate::input::Asked::Silent => None,
+        crate::input::Asked::Nobody => panic!("each has a holder"),
+    };
+    assert_eq!(fronts.iter().map(|(id, asked)| (*id, said(asked))).collect::<Vec<_>>(), expected);
     assert!(took < Duration::from_secs(2), "{took:?}");
-}
-
-/// A holder slower than a round waits: its terminal keeps the last sample, a
-/// late answer is taken the next round without asking again, and only a
-/// sample past the stale limit is dropped.
-#[tokio::test(start_paused = true)]
-async fn a_terminal_keeps_its_foreground_while_its_holder_is_late_until_the_sample_is_stale() {
-    let (core, root) = test_core();
-    let (ids, frames) = on_link(&core, "slow", 1);
-    let id = ids[0];
-    let mut watch = crate::foreground::Watch::default();
-    // This process stands for the program in front; later, its parent.
-    let me = std::process::id() as i32;
-    let other = crate::platform::parent_pid() as i32;
-    let answer = |pid: i32| {
-        for tx in core.lock().foreground.remove(&id).unwrap_or_default() {
-            let _ = tx.send(proto::Foreground::front(pid));
-        }
-    };
-    let asks = || frames.try_iter().filter(|f| f[0] == proto::FOREGROUND).count();
-    let front = || core.lock().reg.terminals[&id].foreground.as_ref().map(|f| f.pid);
-    // One round: answered with `pid` once it waits for its answers, or not at all.
-    let round = async |watch: &mut crate::foreground::Watch, pid: Option<i32>| {
-        let mut sampling = std::pin::pin!(core.sample_foregrounds(watch));
-        if std::future::poll_fn(|cx| std::task::Poll::Ready(sampling.as_mut().poll(cx).is_ready())).await {
-            return;
-        }
-        if let Some(pid) = pid {
-            answer(pid);
-        }
-        sampling.await;
-    };
-
-    round(&mut watch, Some(me)).await;
-    assert_eq!((front(), asks()), (Some(me), 1));
-
-    round(&mut watch, None).await;
-    assert_eq!((front(), asks()), (Some(me), 1), "unanswered: the last sample stands");
-
-    answer(other); // after its round gave up
-    round(&mut watch, None).await;
-    assert_eq!((front(), asks()), (Some(other), 0), "the late answer, not asked again");
-
-    let silent = tokio::time::Instant::now();
-    while front().is_some() {
-        assert!(silent.elapsed() < Duration::from_secs(60), "never stale");
-        round(&mut watch, None).await;
-    }
-    let stale = crate::foreground::unanswered::STALE;
-    assert!((stale..=stale + Duration::from_secs(2)).contains(&silent.elapsed()), "{:?}", silent.elapsed());
-
-    asks();
-    round(&mut watch, Some(me)).await;
-    assert_eq!((front(), asks()), (Some(me), 1), "and known again once its holder answers");
-    drop(core);
-    remove_root(&root);
 }
 
 /// Windows: a terminal long idle is walked rarely, but within four samples

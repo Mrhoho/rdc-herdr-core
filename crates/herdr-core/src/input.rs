@@ -8,8 +8,25 @@ use crate::runtime::{Core, State};
 use crate::terminals::Terminal;
 use std::time::{Duration, Instant};
 
-/// Answers that had not come when their round stopped waiting, by terminal.
-pub(crate) type Awaited = std::collections::HashMap<u32, tokio::sync::oneshot::Receiver<proto::Foreground>>;
+/// An ask of a terminal's holder, and the program the terminal ran when asked.
+pub(crate) struct Ask {
+    program: Option<u32>,
+    answer: tokio::sync::oneshot::Receiver<proto::Foreground>,
+}
+
+/// Asks not answered when their round stopped waiting, by terminal.
+pub(crate) type Awaited = std::collections::HashMap<u32, Ask>;
+
+/// What a terminal's holder said is in front of it.
+pub(crate) enum Asked {
+    /// Its answer, and the program the terminal ran when it was asked.
+    Said(proto::Foreground, Option<u32>),
+    /// Asked, with no answer in time.
+    Silent,
+    /// No holder to ask (none runs it yet or any more, or its link is gone),
+    /// or its program ended before it answered: nothing is known to run there.
+    Nobody,
+}
 
 /// Pause between the paste and Enter, so the program sees them apart.
 pub const PASTE_GAP: Duration = Duration::from_millis(200);
@@ -581,52 +598,56 @@ impl Core {
 
     /// The process group in the foreground of terminal `id`, or -1.
     pub(crate) async fn foreground(&self, id: u32) -> i32 {
-        self.fronts(vec![id], &mut Awaited::new()).await[0].1.map_or(-1, |f| f.pgid)
+        match self.fronts(vec![id], &mut Awaited::new()).await.remove(0).1 {
+            Asked::Said(front, _) => front.pgid,
+            Asked::Silent | Asked::Nobody => -1,
+        }
     }
 
-    /// What is in front of each terminal: None where its holder has not
-    /// answered. Asked all at once, so a holder answers them in one go, not one
-    /// wake-up of both sides after another; and all have the same second to
-    /// answer, so a stuck holder's terminals delay the others' once, not each.
-    /// An answer that came too late for its round is kept in `awaited` and
-    /// taken the next time, in place of asking: a holder slower than a round
-    /// waits is still heard.
-    pub(crate) async fn fronts(&self, ids: Vec<u32>, awaited: &mut Awaited) -> Vec<(u32, Option<proto::Foreground>)> {
+    /// What each terminal's holder says is in front of it. Asked all at once,
+    /// so a holder answers them in one go, not one wake-up of both sides after
+    /// another; and all have the same second to answer, so a stuck holder's
+    /// terminals delay the others' once, not each. An ask not answered in its
+    /// round is kept in `awaited`: an answer that came since is taken the next
+    /// time, in place of asking, so a holder slower than a round waits is
+    /// still heard.
+    pub(crate) async fn fronts(&self, ids: Vec<u32>, awaited: &mut Awaited) -> Vec<(u32, Asked)> {
         awaited.retain(|id, _| ids.contains(id));
-        let asked: Vec<_> = ids
+        let asks: Vec<_> = ids
             .into_iter()
-            .map(|id| match awaited.remove(&id).and_then(|mut late| late.try_recv().ok()) {
-                Some(front) => (id, Ok(front)),
-                None => (id, Err(self.ask_front(id))),
-            })
+            .map(|id| (id, awaited.remove(&id).filter(|late| !late.answer.is_empty()).or_else(|| self.ask_front(id))))
             .collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut fronts = Vec::with_capacity(asked.len());
-        for (id, answer) in asked {
-            let front = match answer {
-                Ok(front) => Some(front),
+        let mut fronts = Vec::with_capacity(asks.len());
+        for (id, ask) in asks {
+            let said = match ask {
+                None => Asked::Nobody,
                 // One that is there is read, however late its turn comes.
-                Err(Some(mut rx)) => match tokio::time::timeout_at(deadline, &mut rx).await {
-                    Ok(front) => front.ok(),
+                Some(mut ask) => match tokio::time::timeout_at(deadline, &mut ask.answer).await {
+                    Ok(Ok(front)) => Asked::Said(front, ask.program),
+                    Ok(Err(_)) => Asked::Nobody,
                     Err(_) => {
-                        awaited.insert(id, rx);
-                        None
+                        awaited.insert(id, ask);
+                        Asked::Silent
                     }
                 },
-                Err(None) => None,
             };
-            fronts.push((id, front));
+            fronts.push((id, said));
         }
         fronts
     }
 
     /// Asks terminal `id`'s holder what is in front; None: no holder to ask.
-    fn ask_front(&self, id: u32) -> Option<tokio::sync::oneshot::Receiver<proto::Foreground>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    fn ask_front(&self, id: u32) -> Option<Ask> {
         let mut st = self.lock();
-        st.foreground.entry(id).or_default().push(tx);
         st.link(id)?.send(&proto::frame(proto::FOREGROUND, id, &[]));
-        Some(rx)
+        let program = st.reg.terminals.get(&id).and_then(|t| t.pid);
+        let (tx, answer) = tokio::sync::oneshot::channel();
+        // An answer goes to every ask still waited for: the ones given up on go.
+        let waiting = st.foreground.entry(id).or_default();
+        waiting.retain(|ask| !ask.is_closed());
+        waiting.push(tx);
+        Some(Ask { program, answer })
     }
 }
 
