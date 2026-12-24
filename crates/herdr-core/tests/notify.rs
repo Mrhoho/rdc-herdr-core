@@ -251,6 +251,40 @@ fn a_turn_ended_is_recorded_read_and_kept_across_a_restart() {
     assert_eq!(kept["read"], true);
 }
 
+/// A question asked before the agent's session reports anything (a blocked
+/// record, no root) is a request for input, withdrawn once that record goes.
+#[test]
+fn a_blocked_record_with_no_root_asks_for_input_until_it_is_cleared() {
+    let core = Core::new();
+    let mut c = core.plain(None);
+    let claude = core.named("claude", "/bin/sh");
+    let script = format!(
+        "{}; printf '\\033]7501;state=blocked:id=startup/trust:kind=permission\\033\\\\'; {}; \
+         printf '\\033]7501;state=clear:id=startup/trust\\033\\\\'; sleep 100",
+        core.wait_for("ask"),
+        core.wait_for("answer")
+    );
+    let t = core.run(&[&claude, "-c", &script]);
+    let status = |c: &mut Plain| {
+        let page = read_all(c);
+        let activity = page["activities"].as_array().unwrap().iter().find(|a| a["terminal"] == t).cloned();
+        activity.map(|a| a["status"].clone())
+    };
+    let requests = |c: &mut Plain| {
+        let page = read_all(c);
+        let all = page["records"].as_array().unwrap().iter().filter(|r| r["kind"] == "needsInput");
+        all.map(|r| (r["state"].clone(), r["alert_ready"].clone())).collect::<Vec<_>>()
+    };
+    wait_until("the agent seen, saying nothing", || status(&mut c) == Some(json!("unknown")));
+    assert!(requests(&mut c).is_empty());
+    core.touch("ask");
+    wait_until("the request, ready to alert", || requests(&mut c) == [(json!("pending"), json!(true))]);
+    assert_eq!(status(&mut c), Some(json!("blocked")));
+    core.touch("answer");
+    wait_until("the request withdrawn", || requests(&mut c).iter().map(|r| &r.0).eq([&json!("ended")]));
+    assert_eq!(status(&mut c), Some(json!("unknown")));
+}
+
 #[test]
 fn a_mute_applies_only_against_the_policy_it_was_chosen_from() {
     let core = Core::new();
