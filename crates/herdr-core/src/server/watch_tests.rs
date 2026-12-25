@@ -45,6 +45,13 @@ impl World {
         handled.reply.expect("a reply")
     }
 
+    /// A request with no `id`, as one is sent that wants no answer: what
+    /// is answered all the same.
+    async fn tell(&self, plain: &api::Plain, method: &str, params: Value) -> Option<Value> {
+        let request = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
+        handle(&self.core, None, Some(plain), request.as_bytes()).await.reply
+    }
+
     /// A live terminal with facts of every kind on its record.
     fn terminal(&self) -> u32 {
         let mut st = self.core.lock();
@@ -168,6 +175,37 @@ async fn a_watch_is_refused_every_method_but_notifications_and_the_list() {
     // The same call from a connection that declared without watching is let in.
     let full = w.declared(false).await;
     assert_eq!(w.ask(&full, "terminal.get", json!({"terminal": t})).await["result"]["address"], t);
+}
+
+#[tokio::test]
+async fn a_watch_that_asks_for_no_answer_is_refused_all_the_same() {
+    let w = World::new();
+    let id = w.terminal();
+    let watch = w.declared(true).await;
+    let list = json!({"items": true, "terminals": true});
+    let record = || json!(w.core.lock().reg.terminals.get(&id));
+    let before = (record(), w.ask(&watch, "layout.get", list.clone()).await["result"].clone());
+    let t = json!("t1");
+    let label = json!({"terminal": t, "labels": {"nearshell.displayName": "Changed"}});
+    let calls = [
+        ("terminal.label", label.clone()),
+        ("terminal.keep", json!({"terminal": t, "keep": true})),
+        ("terminal.send", json!({"terminal": t, "text": "x"})),
+        ("terminal.kill", json!({"terminal": t})),
+        ("terminal.rm", json!({"terminal": t, "force": true})),
+        ("layout.create", json!({"edit": {"name": "made"}})),
+        ("layout.apply", json!({"edits": [{"operation": {"renameItem": {"item": "i", "name": "n"}}}]})),
+        ("server.stop", json!({})),
+    ];
+    for (method, params) in calls {
+        assert_eq!(w.tell(&watch, method, params).await, None, "{method}: no answer was asked for");
+        let now = (record(), w.ask(&watch, "layout.get", list.clone()).await["result"].clone());
+        assert_eq!(now, before, "{method}");
+    }
+    // The same from a connection that declared without watching is carried out.
+    let full = w.declared(false).await;
+    assert_eq!(w.tell(&full, "terminal.label", label).await, None);
+    assert_eq!(record()["labels"]["nearshell.displayName"], "Changed");
 }
 
 #[tokio::test]

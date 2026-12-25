@@ -895,6 +895,10 @@ answer is at (read under the lock those changes are made under), so a client
 reads again when a `notify` line's `list` differs from its last answer's.
 A client that takes `notify` lines must compare `list` apart from the rest:
 a line where only `list` moved asks for `layout.get`, not for `notify.read`.
+Such lines are part of the stream as it is meant to be, one a second at most
+while the list keeps changing (a terminal going from folder to folder); for
+a line where only `list` changed a client may compare `list` alone.
+
 
 Log lines are
 `core: notify event=<code>` with counts and fixed codes only; if the
