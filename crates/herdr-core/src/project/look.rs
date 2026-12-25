@@ -41,32 +41,74 @@ pub(super) fn stamp_of(path: &Path) -> io::Result<Option<Stamp>> {
     Ok(absent(stat(path).map(Some))?.filter(Metadata::is_file).map(|facts| stamp(&facts)))
 }
 
+/// Whether the system would have to fetch what has these facts.
+pub(super) type Away = fn(&Metadata) -> bool;
+
+/// What a look came to that it leaves where it is.
+#[derive(Debug)]
+struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("left where it is")
+    }
+}
+
+impl std::error::Error for Left {}
+
+/// `facts`, unless the system would have to fetch what has them.
+fn kept(facts: Metadata, away: Away) -> io::Result<Metadata> {
+    if away(&facts) { Err(io::Error::other(Left)) } else { Ok(facts) }
+}
+
 /// A marker file's bytes and how it was. None for anything but a small
-/// regular file: a link is not followed, a pipe not waited for.
-fn small(path: &Path) -> io::Result<Option<(Vec<u8>, Stamp)>> {
+/// regular file: a link is not followed and a pipe not waited for.
+fn small(path: &Path, away: Away) -> io::Result<Option<(Vec<u8>, Stamp)>> {
     let Some(facts) = absent(stat(path).map(Some))? else { return Ok(None) };
     if !facts.is_file() || facts.len() > MARKER_MAX {
         return Ok(None);
     }
-    let Some(file) = absent(touch(path, || platform::open_at_once(&platform::os_path(path))).map(Some))? else {
+    read_as(path, &kept(facts, away)?)
+}
+
+/// The bytes at `path` if what is there is still the file that had `facts`
+/// when it was looked at.
+pub(super) fn read_as(path: &Path, facts: &Metadata) -> io::Result<Option<(Vec<u8>, Stamp)>> {
+    // The file itself: a link put there since is not gone through (Unix).
+    let Some(file) = absent(touch(path, || platform::open_itself(&platform::os_path(path))))? else {
         return Ok(None);
     };
-    // What was opened is what was looked at, or it is not read.
+    // Where a link is opened through, this refuses it: what was opened is
+    // what was looked at, or it is not read.
     let opened = file.metadata()?;
-    if !opened.is_file() || stamp(&opened) != stamp(&facts) {
+    if !opened.is_file() || stamp(&opened) != stamp(facts) {
         return Ok(None);
     }
     let mut bytes = Vec::new();
     disk::going_on(path, disk::STUCK, || file.take(MARKER_MAX + 1).read_to_end(&mut bytes))?;
-    Ok((bytes.len() as u64 <= MARKER_MAX).then_some((bytes, stamp(&facts))))
+    Ok((bytes.len() as u64 <= MARKER_MAX).then_some((bytes, stamp(facts))))
 }
 
 /// The folder `text` names from `base`, its links followed as the system
 /// follows them. None when it is no folder, or where a look does not go (a
 /// share, a device).
-fn folder(base: &Path, text: &str) -> io::Result<Option<PathBuf>> {
+fn folder(base: &Path, text: &str, away: Away) -> io::Result<Option<PathBuf>> {
     let Some(path) = platform::full_path(base, Path::new(text)) else { return Ok(None) };
-    Ok(absent(follow(&path, platform::is_local_disk))?.filter(|(_, facts)| facts.is_dir()).map(|(at, _)| at))
+    let Some((at, facts)) = absent(follow(&path, platform::is_local_disk))?.filter(|(_, facts)| facts.is_dir()) else {
+        return Ok(None);
+    };
+    kept(facts, away).map(|_| Some(at))
+}
+
+/// The folder a terminal is in by its full name, if a look may go there.
+/// Its long name is asked for (`long`, which touches the drive) only then:
+/// a share or a device is refused by its name alone.
+pub(super) fn named_here(named: &str, long: impl FnOnce(&str) -> String) -> io::Result<Option<PathBuf>> {
+    let here =
+        |named: &str| platform::full_path(Path::new(""), Path::new(named)).filter(|at| platform::is_local_disk(at));
+    let Some(short) = here(named) else { return Ok(None) };
+    let long = touch(&short, || Ok(long(&shown(&short))))?;
+    Ok(here(&long))
 }
 
 fn shown(path: &Path) -> String {
@@ -84,13 +126,27 @@ pub(crate) fn home() -> Option<PathBuf> {
 /// is a look that could not be finished (a drive that does not answer):
 /// nothing is known then.
 pub(crate) fn look(named: &str, home: Option<&Path>) -> io::Result<Found> {
+    look_as(named, home, platform::is_offline)
+}
+
+/// As `look`. What `away` says the system would have to fetch is not read,
+/// as a share is not: nobody asked for it, and the folder is in no project.
+pub(super) fn look_as(named: &str, home: Option<&Path>, away: Away) -> io::Result<Found> {
+    match look_in(named, home, away) {
+        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Left>()) => Ok(Found::default()),
+        found => found,
+    }
+}
+
+fn look_in(named: &str, home: Option<&Path>, away: Away) -> io::Result<Found> {
     // What is on a share or a device is not looked at.
-    let Some(named) = platform::full_path(Path::new(""), Path::new(&platform::long_path(named))) else {
+    let Some(named) = named_here(named, platform::long_path)? else { return Ok(Found::default()) };
+    let Some((start, facts)) = absent(follow(&named, platform::is_local_disk))?.filter(|(_, facts)| facts.is_dir())
+    else {
         return Ok(Found::default());
     };
-    let Some((start, _)) = absent(follow(&named, platform::is_local_disk))?.filter(|(_, facts)| facts.is_dir()) else {
-        return Ok(Found::default());
-    };
+    // Looking into a folder that is elsewhere makes the system fetch it.
+    kept(facts, away)?;
     let outside =
         |at: &Path| at.parent().is_none() || home.is_some_and(|h| platform::same_folder(&shown(at), &shown(h)));
     for at in start.ancestors() {
@@ -99,29 +155,25 @@ pub(crate) fn look(named: &str, home: Option<&Path>) -> io::Result<Found> {
         }
         let marker = at.join(".git");
         let Some(facts) = absent(stat(&marker).map(Some))? else { continue };
-        let git = if facts.is_dir() {
-            Some(marker)
-        } else if facts.is_file() {
-            // A worktree's or a submodule's: the repository's folder is elsewhere.
-            match small(&marker)?.as_ref().and_then(|(bytes, _)| pointer(bytes)) {
-                Some(to) => folder(at, to)?,
-                None => None,
-            }
+        let git = if kept(facts, away)?.is_dir() {
+            marker
         } else {
-            None // a link is not followed
+            // A worktree's or a submodule's: the repository's folder is elsewhere.
+            let read = small(&marker, away)?;
+            let Some(to) = read.as_ref().and_then(|(bytes, _)| pointer(bytes)) else { continue };
+            let Some(git) = folder(at, to, away)? else { continue };
+            git
         };
-        if let Some(git) = git {
-            return repository(at, &git, &outside);
-        }
+        return repository(at, &git, &outside, away);
     }
     Ok(Found::default())
 }
 
 /// The project whose working tree is `at` and whose repository folder is `git`.
-fn repository(at: &Path, git: &Path, outside: &dyn Fn(&Path) -> bool) -> io::Result<Found> {
+fn repository(at: &Path, git: &Path, outside: &dyn Fn(&Path) -> bool, away: Away) -> io::Result<Found> {
     // A linked worktree's folder names the repository's own in `commondir`.
-    let common = match small(&git.join("commondir"))? {
-        Some((bytes, _)) => line(&bytes).map(|to| folder(git, to)).transpose()?.flatten(),
+    let common = match small(&git.join("commondir"), away)? {
+        Some((bytes, _)) => line(&bytes).map(|to| folder(git, to, away)).transpose()?.flatten(),
         None => None,
     };
     let own = shown(at);
@@ -135,7 +187,7 @@ fn repository(at: &Path, git: &Path, outside: &dyn Fn(&Path) -> bool) -> io::Res
         None => (own, None),
     };
     let at_head = git.join("HEAD");
-    let read = small(&at_head)?;
+    let read = small(&at_head, away)?;
     let (branch, commit) = read.as_ref().map_or((None, None), |(bytes, _)| head(bytes));
     let project = Project { root, branch, commit, worktree };
     Ok(Found { project: Some(project), head: Some((at_head, read.map(|(_, stamp)| stamp))) })

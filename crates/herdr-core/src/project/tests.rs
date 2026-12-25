@@ -1,4 +1,4 @@
-use super::look::{MARKER_MAX, look};
+use super::look::{MARKER_MAX, look, look_as, named_here, read_as};
 use super::*;
 use crate::platform;
 
@@ -290,6 +290,118 @@ fn a_changed_head_is_seen_by_looking_at_that_file_alone() {
     assert_eq!(Ask::Head(t.at("repo/src"), at, was).answer(Some(&t.0)).unwrap().unwrap(), Found::default());
 }
 
+/// Stands for what the system would have to fetch: what nobody may write.
+fn readonly(facts: &std::fs::Metadata) -> bool {
+    facts.permissions().readonly()
+}
+
+#[test]
+fn what_the_system_would_have_to_fetch_is_left_where_it_is() {
+    let t = Tree::new();
+    t.repo("repo", "main").dir("repo/src").worktree("wt", "repo/.git", "topic");
+    let look = |rel: &str| look_as(&t.at(rel), Some(&t.0), readonly).unwrap().project;
+    assert_eq!(look("repo/src"), t.project("repo", Some("main")));
+    assert_eq!(look("wt").unwrap().branch.as_deref(), Some("topic"));
+    // Whichever it is on the way to the answer: the folder is in no project.
+    let own = "repo/.git/worktrees/w";
+    for (away, from) in [
+        ("repo/src", "repo/src"),
+        ("repo/.git", "repo/src"),
+        ("repo/.git/HEAD", "repo/src"),
+        ("wt/.git", "wt"),
+        (own, "wt"),
+        ("repo/.git/worktrees/w/commondir", "wt"),
+        ("repo/.git/worktrees/w/HEAD", "wt"),
+        ("repo/.git", "wt"),
+    ] {
+        let was = std::fs::metadata(t.path(away)).unwrap().permissions();
+        let mut marked = was.clone();
+        marked.set_readonly(true);
+        std::fs::set_permissions(t.path(away), marked).unwrap();
+        let found = look(from);
+        std::fs::set_permissions(t.path(away), was).unwrap();
+        assert_eq!(found, None, "{away}");
+    }
+    assert_eq!(look("wt").unwrap().branch.as_deref(), Some("topic"), "read once it is here again");
+}
+
+#[test]
+fn a_marker_is_read_only_while_it_is_the_file_that_was_looked_at() {
+    let t = Tree::new();
+    t.file("HEAD", "ref: refs/heads/main\n").file("other", "ref: refs/heads/another-and-longer\n");
+    let facts = std::fs::symlink_metadata(t.path("HEAD")).unwrap();
+    assert_eq!(read_as(&t.path("HEAD"), &facts).unwrap().unwrap().0, b"ref: refs/heads/main\n");
+    // Another file is there by the time it is opened.
+    std::fs::rename(t.path("other"), t.path("HEAD")).unwrap();
+    assert_eq!(read_as(&t.path("HEAD"), &facts).unwrap(), None);
+    std::fs::remove_file(t.path("HEAD")).unwrap();
+    assert_eq!(read_as(&t.path("HEAD"), &facts).unwrap(), None, "or none");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_put_where_a_marker_was_is_not_read_through() {
+    let t = Tree::new();
+    t.file("HEAD", "ref: refs/heads/main\n").file("secret", "ref: refs/heads/evil\n");
+    let facts = std::fs::symlink_metadata(t.path("HEAD")).unwrap();
+    // To a file that looks the same: as long, and changed at the same time.
+    let secret = std::fs::File::options().write(true).open(t.path("secret")).unwrap();
+    secret.set_modified(facts.modified().unwrap()).unwrap();
+    let there = secret.metadata().unwrap();
+    assert_eq!((there.modified().unwrap(), there.len()), (facts.modified().unwrap(), facts.len()));
+    std::fs::remove_file(t.path("HEAD")).unwrap();
+    std::os::unix::fs::symlink(t.path("secret"), t.path("HEAD")).unwrap();
+    assert_eq!(read_as(&t.path("HEAD"), &facts).unwrap(), None);
+}
+
+#[test]
+fn a_share_is_refused_by_its_name_before_its_long_name_is_asked_for() {
+    let places: &[&str] = if cfg!(windows) {
+        &[r"\\server\share\LONGNA~1", r"\\?\UNC\server\share\LONGNA~1", r"\\.\pipe\LONGNA~1"]
+    } else {
+        &["/net/host/longna~1", "/dev/fd"]
+    };
+    for place in places {
+        let found = named_here(place, |_| panic!("the drive was asked about {place}")).unwrap();
+        assert_eq!(found, None, "{place}");
+    }
+    // Nor is a folder whose long name turns out to be there.
+    let t = Tree::new();
+    assert_eq!(named_here(&t.at(""), |_| places[0].into()).unwrap(), None);
+    assert!(named_here(&t.at(""), |named| named.into()).unwrap().is_some());
+}
+
+#[test]
+fn a_folder_nothing_is_known_of_keeps_the_project_of_its_own_tree_alone() {
+    let at = |rest: &str| if cfg!(windows) { format!(r"C:{}", rest.replace('/', r"\")) } else { rest.to_string() };
+    let project = |root: &str, worktree: Option<&str>| Project {
+        root: at(root),
+        branch: Some("main".into()),
+        commit: None,
+        worktree: worktree.map(at),
+    };
+    let had = project("/work/app", None);
+    let unknown = |had: &Project, folder: &str| standing(Some(had), Some((&at(folder), None)));
+    // In the tree it was found for: it stands until that folder is looked at.
+    assert_eq!(unknown(&had, "/work/app"), Some(had.clone()));
+    assert_eq!(unknown(&had, "/work/app/src/deep"), Some(had.clone()));
+    // Elsewhere: no project rather than the one of the folder it left.
+    for elsewhere in ["/work/application", "/work", "/other/app", "/"] {
+        assert_eq!(unknown(&had, elsewhere), None, "{elsewhere}");
+    }
+    // A linked worktree's project is that worktree's, not its repository's.
+    let linked = project("/work/app", Some("/work/app-fix"));
+    assert_eq!(unknown(&linked, "/work/app-fix/src"), Some(linked.clone()));
+    assert_eq!(unknown(&linked, "/work/app/src"), None);
+    assert_eq!(standing(None, Some((&at("/work/app"), None))), None, "it had none");
+
+    // A folder that was looked at says it, whatever the terminal had.
+    let other = project("/other", None);
+    assert_eq!(standing(Some(&had), Some((&at("/other/src"), Some(Some(&other))))), Some(other));
+    assert_eq!(standing(Some(&had), Some((&at("/work/app/src"), Some(None)))), None, "in no repository");
+    assert_eq!(standing(Some(&had), None), None, "in no folder");
+}
+
 fn found(root: &str, head: Option<&str>) -> Found {
     let project = Project { root: root.into(), branch: Some("main".into()), commit: None, worktree: None };
     Found { project: Some(project), head: head.map(|at| (PathBuf::from(at), None)) }
@@ -338,7 +450,7 @@ async fn a_look_that_fails_keeps_what_was_known_and_is_said_by_count_alone() {
     assert_eq!(projects.due(&["/secret/folder"], start), [whole()]);
     let line = projects.took(vec![(whole(), Answer::Failed)], start);
     assert_eq!(line.as_deref(), Some("core: project_looks_failed count=1"));
-    assert_eq!(projects.known("/secret/folder"), Some(None), "nothing is known of it");
+    assert_eq!(projects.known("/secret/folder"), None, "nothing is known of it: not that it is in no project");
     assert_eq!(projects.due(&["/secret/folder"], start + AGAIN - Duration::from_millis(1)), []);
     assert_eq!(projects.due(&["/secret/folder"], start + AGAIN), [whole()], "tried again later");
     projects.took(vec![(whole(), Answer::Found(found("/secret", Some("/secret/.git/HEAD"))))], start + AGAIN);
@@ -362,9 +474,16 @@ async fn a_folder_not_reached_is_asked_for_again_and_one_out_of_use_forgotten() 
     let asks = projects.due(&["/a", "/b"], start);
     let answers = vec![(asks[0].clone(), Answer::Failed), (asks[1].clone(), Answer::Unreached)];
     assert_eq!(projects.took(answers, start).as_deref(), Some("core: project_looks_failed count=1"));
-    assert_eq!(projects.known("/b"), Some(None), "in no project until it is looked at");
+    assert_eq!((projects.known("/a"), projects.known("/b")), (None, None), "nothing is known of either");
     assert_eq!(projects.due(&["/a", "/b"], start), [Ask::Whole("/b".into())], "at once");
     projects.took(vec![(Ask::Whole("/b".into()), Answer::Found(found("/b", None)))], start);
+    // Not reached again, after a look of it that was finished: that stands.
+    let both = [Ask::Whole("/a".into()), Ask::Whole("/b".into())];
+    let start = start + WHOLE_EVERY;
+    assert_eq!(projects.due(&["/a", "/b"], start), both);
+    let [a, b] = both;
+    projects.took(vec![(a, Answer::Found(found("/a", None))), (b, Answer::Unreached)], start);
+    assert_eq!(projects.known("/b").unwrap().map(|p| p.root.as_str()), Some("/b"));
 
     assert!(projects.due(&["/b"], start + KEEP - Duration::from_millis(1)).iter().all(|ask| ask.folder() == "/b"));
     projects.took(Vec::new(), start);

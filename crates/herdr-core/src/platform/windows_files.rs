@@ -66,6 +66,12 @@ pub fn open_at_once(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens what is at `path` to read. A link there is gone through: the caller
+/// checks what it opened against what it looked at.
+pub fn open_itself(path: &Path) -> io::Result<Option<File>> {
+    open_at_once(path).map(Some)
+}
+
 pub fn read_at(file: &File, into: &mut [u8], at: u64) -> io::Result<usize> {
     file.seek_read(into, at)
 }

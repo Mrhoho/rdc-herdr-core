@@ -43,6 +43,16 @@ pub struct Project {
     pub worktree: Option<String>,
 }
 
+impl Project {
+    /// Whether `folder` is in the working tree this was found for, going by
+    /// the names alone.
+    pub(crate) fn holds(&self, folder: &str) -> bool {
+        let tree = self.worktree.as_deref().unwrap_or(&self.root);
+        let same = |at: &Path| at.to_str().is_some_and(|at| crate::platform::same_folder(at, tree));
+        Path::new(folder).ancestors().any(same)
+    }
+}
+
 /// A folder a live terminal is in has its HEAD looked at this often (one
 /// call), and is looked at whole this often (a call a folder up to its
 /// repository, and HEAD read): a repository made or removed shows by then.
@@ -144,7 +154,8 @@ impl Ask {
 }
 
 struct Known {
-    found: Found,
+    /// None until a look at it was finished: nothing is known of it.
+    found: Option<Found>,
     /// When it is looked at again: its HEAD only, and whole.
     head_at: Instant,
     whole_at: Instant,
@@ -163,9 +174,10 @@ pub(crate) struct Projects {
 }
 
 impl Projects {
-    /// `folder`'s project if it was looked at: `Some(None)` is in none.
+    /// `folder`'s project if a look at it was ever finished: `Some(None)` is
+    /// in none. A look that failed or was not reached tells nothing.
     pub(crate) fn known(&self, folder: &str) -> Option<Option<&Project>> {
-        self.known.get(folder).map(|known| known.found.project.as_ref())
+        self.known.get(folder)?.found.as_ref().map(|found| found.project.as_ref())
     }
 
     /// The looks due now for the folders in use; none while others are out.
@@ -185,7 +197,7 @@ impl Projects {
         let mut asks: Vec<Ask> = Vec::new();
         for folder in folders {
             let ask = match self.known.get(*folder) {
-                Some(known) if now < known.whole_at => match &known.found.head {
+                Some(known) if now < known.whole_at => match known.found.as_ref().and_then(|f| f.head.as_ref()) {
                     Some((at, was)) if known.head_at <= now => Ask::Head((*folder).into(), at.clone(), *was),
                     _ => continue,
                 },
@@ -205,16 +217,12 @@ impl Projects {
     pub(crate) fn took(&mut self, answers: Vec<(Ask, Answer)>, now: Instant) -> Option<String> {
         self.out = false;
         for (ask, answer) in answers {
-            let known = self.known.entry(ask.folder().into()).or_insert_with(|| Known {
-                found: Found::default(),
-                head_at: now,
-                whole_at: now,
-                used: now,
-            });
+            let unknown = Known { found: None, head_at: now, whole_at: now, used: now };
+            let known = self.known.entry(ask.folder().into()).or_insert(unknown);
             known.head_at = now + HEAD_EVERY;
             match answer {
                 Answer::Found(found) => {
-                    known.found = found;
+                    known.found = Some(found);
                     known.whole_at = now + WHOLE_EVERY;
                 }
                 Answer::Same => {}
@@ -263,6 +271,18 @@ pub(crate) fn found(project: Project) -> Found {
     Found { project: Some(project), head: None }
 }
 
+/// The project of a terminal that had `had` and is in a folder of which this
+/// much is known (None: it is in no folder). Of a folder no look was finished
+/// at, nothing is known: what the terminal had stands while that folder is in
+/// the same working tree, and no project is told for a folder elsewhere,
+/// rather than the one of the folder it left.
+fn standing(had: Option<&Project>, folder: Option<(&str, Option<Option<&Project>>)>) -> Option<Project> {
+    match folder? {
+        (_, Some(known)) => known.cloned(),
+        (folder, None) => had.filter(|had| had.holds(folder)).cloned(),
+    }
+}
+
 impl Core {
     /// Every live terminal's `project`, as far as it is known, with an event
     /// on each change; starts the looks that are due. Waits for nothing.
@@ -282,15 +302,11 @@ impl Core {
         let asks = watch.projects.due(&names, now);
         let mut changed = false;
         for (id, folder) in &folders {
-            let project = match folder {
-                // Not looked at yet: what it had stands for the moment.
-                Some(folder) => match watch.projects.known(folder) {
-                    Some(project) => project.cloned(),
-                    None => continue,
-                },
-                None => None,
-            };
-            let Some(t) = st.reg.terminals.get_mut(id).filter(|t| t.project != project) else { continue };
+            let Some(t) = st.reg.terminals.get_mut(id) else { continue };
+            let project = standing(t.project.as_ref(), folder.as_deref().map(|f| (f, watch.projects.known(f))));
+            if t.project == project {
+                continue;
+            }
             t.project = project.clone();
             changed = true;
             self.emit(&mut st, "project", *id, serde_json::json!({"project": project}));

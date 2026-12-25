@@ -714,7 +714,16 @@ hello feature `project`. The terminal record gains an optional `project`:
 - `commit`: only for a detached HEAD, the first eight digits of its commit.
 - `worktree`: only in a linked worktree, that worktree's own root.
 
-It is absent in no repository and until the folder was looked at. The folder
+It is absent in no repository. A folder is known once a look at it was
+finished; until then (the first look is out, failed or was not reached)
+nothing is known of it, which is not "in no repository", and nothing is told.
+A terminal in a folder not yet known keeps the `project` it had if that
+folder is, by its name, in the working tree the project was found for
+(`worktree` if it has one, else `root`; without regard to case on Windows),
+and has none if the folder is elsewhere: after a change of folder it shows no
+project for a moment (a sample, or as long as no look of the new folder can
+be finished) rather than the project of the folder it left. Inside that tree
+only a finished look that found no repository says `null`. The folder
 is where the terminal's program works (`foreground.cwd`), else where it last
 did, else the record's `cwd`. Each terminal has its own, so each pane of a
 list entry has: a client picks one for the entry as it picks the entry's
@@ -737,8 +746,12 @@ How it is read (`crates/herdr-core/src/project.rs`, `project/look.rs`):
   marker that says nothing usable is passed over and the look goes on up.
 - In the repository's folder only `HEAD` and `commondir` are read, each only
   if it is a regular file of at most 4096 bytes: a link there is never read
-  through, a pipe never waited for (the file is checked, opened without
-  blocking, and checked again by size and time once open). `commondir` (one
+  through, a pipe never waited for. The file is checked, opened without
+  blocking, and checked again by size and time once open. On Unix it is
+  opened with `O_NOFOLLOW`, so a link put there between the check and the
+  open is refused whatever it leads to; on Windows the check after opening is
+  all there is, and such a link to a file of the same size and time would be
+  read (its content still has to pass as a marker). `commondir` (one
   line, from the repository's folder) names the repository a linked worktree
   belongs to; when that folder is named `.git`, `root` is the folder it is in.
 - What the files say is untrusted: it must be UTF-8, one line and of the
@@ -750,7 +763,15 @@ How it is read (`crates/herdr-core/src/project.rs`, `project/look.rs`):
   Windows UNC paths, device paths and drive letters given to another
   machine's share), whether the terminal is there or a `.git` file or
   `commondir` points there. Other network mounts are looked at, under the
-  guard below.
+  guard below. A share or a device is refused by its name alone, before the
+  folder's long name is asked for (Windows, for a name with `~`).
+- Not read either: what the system would have to fetch, as the file calls
+  tell it with `offline` (`platform::is_offline`: a dataless file or folder
+  on macOS, as iCloud Drive leaves them; the offline and recall attributes on
+  Windows). When the terminal's folder, a `.git`, the folder a `.git` file or
+  `commondir` names, `HEAD` or `commondir` is such, the look ends there and
+  the folder is in no project until it is on the disk again. The folders
+  above the terminal's are not checked for it.
   Windows drive paths work, with either slash in a `.git` file. A worktree's
   `root` is spelled as its `.git` file spells the repository, so compare the
   roots of a Windows machine without regard to case.
@@ -762,8 +783,11 @@ Cost and timing:
   sampler applies what is known and starts what is due, so a project shows
   one sample after its folder (0.5 to 1 s). Every system call passes the
   guard the file calls share: a path that held a call for 500 ms fails later
-  calls at or below it at once. A round's looks have 3 s together; one that
-  was not finished leaves what was known and is tried again after 10 s.
+  calls at or below it at once. A round's looks have 3 s together. One that
+  failed is tried again after 10 s, one that was not reached in the next
+  round, and neither changes what is known of its folder: a project found
+  before stands, and a folder never looked at to the end stays unknown (see
+  above for what its terminals show).
 - For each distinct folder a live terminal is in: one `lstat` of its `HEAD`
   every 2 s (a branch change shows within about 3 s; one that left the
   file's size and time as they were, at the next whole look), and a whole
@@ -773,6 +797,16 @@ Cost and timing:
   after its last live terminal left it; at most 1024 are kept.
 - Log: `core: project_looks_failed count=<n>`, at most once a minute. No
   path, branch or commit is ever logged.
+
+macOS privacy, not checked on a device: the core has no rule for the folders
+macOS asks consent for (Desktop, Documents, Downloads and the like), in looks
+or in the file calls. For a terminal in such a folder a look calls `lstat`
+on `.git` there and in each folder up to home, and opens files (a `.git`
+file, `HEAD`, `commondir`) only where it found a `.git`. So in a repository
+there, a look reads files without anyone having asked, and the system's
+request may come up for it before anything the user did in that terminal;
+whether `lstat` alone brings it up is not known. A refusal reads as the
+marker not being there.
 
 A client that reads `project`: check the hello feature; keep `project` from
 the record and take the `project` event (it carries no record, so a client
@@ -898,7 +932,6 @@ a line where only `list` moved asks for `layout.get`, not for `notify.read`.
 Such lines are part of the stream as it is meant to be, one a second at most
 while the list keeps changing (a terminal going from folder to folder); for
 a line where only `list` changed a client may compare `list` alone.
-
 
 Log lines are
 `core: notify event=<code>` with counts and fixed codes only; if the

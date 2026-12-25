@@ -66,3 +66,50 @@ async fn a_round_waits_for_no_look_and_tells_a_project_once_it_is_known() {
     drop(core);
     remove_root(&root);
 }
+
+/// A look that cannot be finished in a folder named `broken`, and finds no
+/// repository anywhere else.
+fn broken(ask: &Ask, _: Option<&std::path::Path>) -> io::Result<Option<Found>> {
+    let (Ask::Whole(folder) | Ask::Head(folder, ..)) = ask;
+    if folder.contains("broken") { Err(io::Error::other("no answer")) } else { Ok(Some(Found::default())) }
+}
+
+#[tokio::test]
+async fn a_look_that_was_not_finished_takes_no_known_project_away() {
+    let (core, root) = test_core();
+    let (ids, _frames) = on_link(&core, "h", 3);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let at = |rest: &str| if cfg!(windows) { format!("C:{}", rest.replace('/', "\\")) } else { rest.to_string() };
+    let had = Project { root: at("/broken/repo"), branch: Some("main".into()), commit: None, worktree: None };
+    {
+        let mut st = core.lock();
+        // In its project's tree; gone to a folder elsewhere; and in a folder
+        // a look finishes in.
+        for (id, folder) in ids.iter().zip(["/broken/repo/src", "/broken/elsewhere", "/plain"]) {
+            let t = st.reg.terminals.get_mut(id).unwrap();
+            (t.cwd, t.project) = (at(folder), Some(had.clone()));
+        }
+        core.subscribe(&mut st, Filter::default(), Sink::Waiter(tx));
+    }
+    let project = |id: u32| core.lock().reg.terminals[&id].project.clone();
+
+    let mut watch = Watched::answered_by(broken);
+    let waiting = Instant::now();
+    while project(ids[2]).is_some() {
+        assert!(waiting.elapsed() < Duration::from_secs(5), "the look never came back");
+        core.sample_projects(&mut watch);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    core.sample_projects(&mut watch);
+    assert_eq!(project(ids[0]), Some(had), "what was known of its tree stands");
+    assert_eq!(project(ids[1]), None, "no project rather than that of the folder it left");
+    let mut told: Vec<(Value, Value)> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push((event["terminal"].clone(), event["data"].clone()));
+    }
+    told.sort_by_key(|(terminal, _)| terminal.to_string());
+    let gone = |t: &str| (json!(t), json!({"project": null}));
+    assert_eq!(told, [gone("t2"), gone("t3")], "and nothing is told of the first");
+    drop(core);
+    remove_root(&root);
+}
