@@ -492,6 +492,8 @@ pub(crate) struct Watch {
     agents: Option<crate::agents::Detector<crate::platform::AgentProcs>>,
     awaited: crate::input::Awaited,
     unanswered: unanswered::Unanswered,
+    #[cfg(feature = "nearshell")]
+    pub(crate) projects: crate::project::Watched,
     /// The lines it logged.
     #[cfg(test)]
     pub(crate) logged: Vec<String>,
@@ -544,6 +546,8 @@ impl Core {
         for (id, front, now) in samples {
             self.sampled(id, now, front.alone, programs.get(&id).copied().flatten());
         }
+        #[cfg(feature = "nearshell")]
+        self.sample_projects(&mut watch.projects);
     }
 
     /// Names each sample's agent (`agent`, `instance`). A kept walk answers

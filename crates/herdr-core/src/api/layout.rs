@@ -34,12 +34,7 @@ fn seen(core_id: &str, reg: &crate::terminals::Registry) -> Vec<Seen> {
         identity: identity(core_id, t),
         live: t.is_live(),
         parent: t.parent.clone().filter(|p| !p.contains('/')),
-        // Where its program works now, else last did, else started.
-        cwd: [t.foreground.as_ref().map(|f| &f.cwd), t.last_cwd.as_ref(), Some(&t.cwd)]
-            .into_iter()
-            .flatten()
-            .find(|c| crate::platform::is_absolute_folder(c))
-            .map(|c| crate::platform::long_path(c)),
+        cwd: t.folder(),
         pane: t.labels.get(PANE_LABEL).cloned(),
         app: for_layout(t),
     });

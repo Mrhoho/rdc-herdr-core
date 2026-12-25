@@ -36,6 +36,36 @@ fn what_runs_in_a_terminal_and_where_is_on_its_record_and_evented() {
     assert_eq!(get(&s, &t)["foreground"], event, "the record says the same");
 }
 
+/// Nearshell: the repository a terminal's folder is in and the branch there.
+#[cfg(feature = "nearshell-test")]
+#[test]
+fn the_project_a_terminal_works_in_is_on_its_record_and_follows_its_branch_and_folder() {
+    let mut s = Session::new();
+    s.env.push(("HC_FOREGROUND_MS".into(), "50".into()));
+    let (repo, plain) = (s.root.join("repo"), s.root.join("plain"));
+    let head = |branch: &str| std::fs::write(repo.join(".git/HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+    for folder in [repo.join(".git"), repo.join("src"), plain.clone()] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    head("main");
+    let body = format!("cd {}; w go; cd {}; exec sleep 100", repo.join("src").display(), plain.display());
+    let t = run(&s, &["sh", "-c", &script(&s, &body)]);
+    wait_until("its project", || get(&s, &t)["project"]["branch"] == "main");
+    let root = std::fs::canonicalize(&repo).unwrap();
+    assert_eq!(get(&s, &t)["project"], json!({"root": root, "branch": "main"}));
+
+    let mut conn = s.connect();
+    let listed = conn.call(1, "terminal.list", json!({}));
+    assert_eq!(listed["result"]["terminals"][0]["project"]["root"], json!(root), "in a list as well");
+    conn.call(2, "events.subscribe", json!({"terminal": t}));
+    let mut told = || next_event(&mut conn, |m| m["params"]["type"] == "project")["params"]["data"].clone();
+    head("a-topic");
+    assert_eq!(told(), json!({"project": {"root": root, "branch": "a-topic"}}), "its HEAD changed");
+    touch(&s, "go");
+    assert_eq!(told(), json!({"project": null}), "it left for a folder in no repository");
+    assert!(get(&s, &t).get("project").is_none(), "the record says the same");
+}
+
 #[test]
 fn root_agent_keeps_status_when_a_foreground_tool_returns() {
     let mut s = Session::new();

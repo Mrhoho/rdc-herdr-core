@@ -34,6 +34,8 @@ pub mod paint;
 pub mod paths;
 pub mod picker;
 pub mod platform;
+#[cfg(feature = "nearshell")]
+pub mod project;
 pub mod put;
 pub mod relay;
 pub mod releases;

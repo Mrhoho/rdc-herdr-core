@@ -7,9 +7,9 @@ use crate::branding::COMMAND as CLI_NAME;
 use crate::rpc::RpcError;
 use std::path::{Path, PathBuf};
 
-mod disk;
+pub(crate) mod disk;
 mod list;
-mod place;
+pub(crate) mod place;
 mod resolve;
 mod stream;
 pub use list::{PAGE, list};

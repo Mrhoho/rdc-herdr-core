@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[cfg(feature = "nearshell")]
+mod projects;
 mod sampling;
 
 #[tokio::test(start_paused = true)]

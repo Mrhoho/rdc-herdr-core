@@ -144,6 +144,11 @@ pub struct Terminal {
     /// Machines (core ids) it started work on: they may call back to it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub afar: std::collections::BTreeSet<String>,
+    /// The repository its folder is in and the branch there (Nearshell):
+    /// absent outside any, and until its folder was looked at.
+    #[cfg(feature = "nearshell")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::project::Project>,
 }
 
 impl Terminal {
@@ -152,6 +157,20 @@ impl Terminal {
     }
     pub fn is_live(&self) -> bool {
         self.state == "live"
+    }
+
+    /// The folder it works in as it was reported: where its program is now,
+    /// else last was, else started, if this system calls that an absolute folder.
+    #[cfg(feature = "nearshell")]
+    pub(crate) fn folder_reported(&self) -> Option<&str> {
+        let folders = [self.foreground.as_ref().map(|f| &f.cwd), self.last_cwd.as_ref(), Some(&self.cwd)];
+        folders.into_iter().flatten().map(String::as_str).find(|c| crate::platform::is_absolute_folder(c))
+    }
+
+    /// That folder by its long name (which may ask the disk for it).
+    #[cfg(feature = "nearshell")]
+    pub(crate) fn folder(&self) -> Option<String> {
+        self.folder_reported().map(crate::platform::long_path)
     }
 
     /// Keys go as win32 key events, and kitty flags a program left are
@@ -324,6 +343,8 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 afar: Default::default(),
+                #[cfg(feature = "nearshell")]
+                project: None,
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,

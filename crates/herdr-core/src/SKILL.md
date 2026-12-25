@@ -408,6 +408,11 @@ on the devices). Without `--bg`, `open` attaches
 and needs a person's terminal. `nhc server stop` asks only a person at a
 terminal; it ends every program, so never stop the core yourself.
 
+A terminal's JSON record names the `project` it works in when its current
+folder is in a Git repository: `root` (the repository's main working tree,
+the same for all its worktrees), `branch` (or `commit`, eight digits, when
+HEAD is detached) and `worktree` (its own root, in a linked worktree).
+
 There is no `nhc machine`: Nearshell keeps machines in its node service
 (the app, or `nearshell-node --mac machine` on a Mac), and the core reaches
 none itself (`machines_moved`). The machine paragraphs under "Other machines

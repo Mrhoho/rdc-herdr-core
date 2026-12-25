@@ -692,6 +692,95 @@ On every platform a sample asks all holders at once, and all have one second
 together to answer: a stuck holder delays a sample by that second, however many
 terminals it has.
 
+## Projects
+
+Nearshell builds say which project a terminal works in and advertise the
+hello feature `project`. The terminal record gains an optional `project`:
+
+```json
+{"root": "/Users/me/src/app", "branch": "main"}
+{"root": "/Users/me/src/app", "commit": "89abcdef", "worktree": "/Users/me/src/app-fix"}
+```
+
+- `root`: the working tree of the Git repository the terminal's folder is
+  in. In a linked worktree it is the repository's main working tree, so every
+  worktree of one repository names the same root. A worktree of a bare
+  repository, a worktree whose main tree is the home folder or the top of a
+  drive, and a submodule name their own.
+- `branch`: the branch `HEAD` names. Absent when HEAD is detached, and when
+  it names nothing the core takes: not `ref: refs/heads/<name>`, or a name
+  Git would refuse, longer than 255 bytes or with control or format
+  characters (so also a reftable repository, whose `HEAD` is a placeholder).
+- `commit`: only for a detached HEAD, the first eight digits of its commit.
+- `worktree`: only in a linked worktree, that worktree's own root.
+
+It is absent in no repository and until the folder was looked at. The folder
+is where the terminal's program works (`foreground.cwd`), else where it last
+did, else the record's `cwd`. Each terminal has its own, so each pane of a
+list entry has: a client picks one for the entry as it picks the entry's
+folder. A finished terminal keeps the project it had. A change is the event
+`{"type": "project", "terminal": "t3", "data": {"project": {…}}}`, with
+`null` when it left every repository; the record in snapshots and lists
+carries it too.
+
+How it is read (`crates/herdr-core/src/project.rs`, `project/look.rs`):
+
+- No program is run. From the folder, links followed as the system follows
+  them, the look goes up one folder at a time for a `.git`, and stops before
+  the user's home folder and before the top of the file system or drive:
+  neither is a project, and from below home nothing at or above it is looked
+  at.
+- A `.git` folder is the repository's folder. A `.git` file is read if it is
+  a regular file of at most 4096 bytes holding the one line `gitdir: <path>`
+  (from the folder it is in); that path, if it is a folder, is the
+  repository's folder. A `.git` that is a symbolic link is not followed. A
+  marker that says nothing usable is passed over and the look goes on up.
+- In the repository's folder only `HEAD` and `commondir` are read, each only
+  if it is a regular file of at most 4096 bytes: a link there is never read
+  through, a pipe never waited for (the file is checked, opened without
+  blocking, and checked again by size and time once open). `commondir` (one
+  line, from the repository's folder) names the repository a linked worktree
+  belongs to; when that folder is named `.git`, `root` is the folder it is in.
+- What the files say is untrusted: it must be UTF-8, one line and of the
+  shapes above, and nothing of it reaches the record but a branch name that
+  passed, eight hex digits, and the names of folders that exist.
+- Not looked at, so never in a project: folders where a look may mount a
+  drive, ask another machine or meet a device (`/net` and `/dev`; on macOS
+  also `/network`, `/home` and `/.vol`; on Linux `/proc` and `/sys`; on
+  Windows UNC paths, device paths and drive letters given to another
+  machine's share), whether the terminal is there or a `.git` file or
+  `commondir` points there. Other network mounts are looked at, under the
+  guard below.
+  Windows drive paths work, with either slash in a `.git` file. A worktree's
+  `root` is spelled as its `.git` file spells the repository, so compare the
+  roots of a Windows machine without regard to case.
+
+Cost and timing:
+
+- Looks run on at most two threads of their own, as the file calls do
+  (`files/disk.rs`), never on the foreground sampler or the event loop. The
+  sampler applies what is known and starts what is due, so a project shows
+  one sample after its folder (0.5 to 1 s). Every system call passes the
+  guard the file calls share: a path that held a call for 500 ms fails later
+  calls at or below it at once. A round's looks have 3 s together; one that
+  was not finished leaves what was known and is tried again after 10 s.
+- For each distinct folder a live terminal is in: one `lstat` of its `HEAD`
+  every 2 s (a branch change shows within about 3 s; one that left the
+  file's size and time as they were, at the next whole look), and a whole
+  look every 30 s (an `lstat` for each part of the folder's path and each
+  folder up to the repository, and the reads above), so a repository made or
+  removed under a terminal shows within 30 s. A folder is forgotten 60 s
+  after its last live terminal left it; at most 1024 are kept.
+- Log: `core: project_looks_failed count=<n>`, at most once a minute. No
+  path, branch or commit is ever logged.
+
+A client that reads `project`: check the hello feature; keep `project` from
+the record and take the `project` event (it carries no record, so a client
+that only keeps whitelisted record fields must add both); group by machine
+and `root`, and show `branch`, `commit` or `worktree` on the row.
+`tests/foreground.rs` runs it against a real core, `src/project/tests.rs` on
+folders of every shape above.
+
 ## Agent notifications
 
 Nearshell builds keep agent notifications and advertise the hello feature

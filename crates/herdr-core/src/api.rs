@@ -44,6 +44,8 @@ pub const FEATURES: &[&str] = &[
     // The layout is a list of items; without it, Spaces of tabs.
     #[cfg(feature = "nearshell")]
     "flat-layout",
+    #[cfg(feature = "nearshell")]
+    "project",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
