@@ -49,7 +49,9 @@ impl Project {
     pub(crate) fn holds(&self, folder: &str) -> bool {
         let tree = self.worktree.as_deref().unwrap_or(&self.root);
         let same = |at: &Path| at.to_str().is_some_and(|at| crate::platform::same_folder(at, tree));
-        Path::new(folder).ancestors().any(same)
+        // A name that goes back up says nothing of where it ends.
+        let up = Path::new(folder).components().any(|part| part == std::path::Component::ParentDir);
+        !up && Path::new(folder).ancestors().any(same)
     }
 }
 
@@ -156,6 +158,8 @@ impl Ask {
 struct Known {
     /// None until a look at it was finished: nothing is known of it.
     found: Option<Found>,
+    /// When the first look at it came back.
+    since: Instant,
     /// When it is looked at again: its HEAD only, and whole.
     head_at: Instant,
     whole_at: Instant,
@@ -212,12 +216,14 @@ impl Projects {
     }
 
     /// The looks are back. One that was not finished or not reached leaves
-    /// what was known, and its folder is tried again. The line to log, if any:
-    /// a count, at most once a minute.
+    /// what was known, and its folder is tried again. A folder no look was
+    /// finished at for as long as a whole look is apart counts as in no
+    /// project until one is: what its terminals had is not shown for it any
+    /// longer. The line to log, if any: a count, at most once a minute.
     pub(crate) fn took(&mut self, answers: Vec<(Ask, Answer)>, now: Instant) -> Option<String> {
         self.out = false;
         for (ask, answer) in answers {
-            let unknown = Known { found: None, head_at: now, whole_at: now, used: now };
+            let unknown = Known { found: None, since: now, head_at: now, whole_at: now, used: now };
             let known = self.known.entry(ask.folder().into()).or_insert(unknown);
             known.head_at = now + HEAD_EVERY;
             match answer {
@@ -231,6 +237,9 @@ impl Projects {
                     (known.head_at, known.whole_at) = (now + AGAIN, now + AGAIN);
                 }
                 Answer::Unreached => known.whole_at = now,
+            }
+            if known.found.is_none() && now >= known.since + WHOLE_EVERY {
+                known.found = Some(Found::default());
             }
         }
         let due = self.failed > 0 && self.said.is_none_or(|at| now >= at + Duration::from_secs(60));
@@ -275,7 +284,9 @@ pub(crate) fn found(project: Project) -> Found {
 /// much is known (None: it is in no folder). Of a folder no look was finished
 /// at, nothing is known: what the terminal had stands while that folder is in
 /// the same working tree, and no project is told for a folder elsewhere,
-/// rather than the one of the folder it left.
+/// rather than the one of the folder it left. A repository inside that tree
+/// shows as the one around it until it is looked at: clearing there would
+/// blank the project at every folder of one repository a terminal enters.
 fn standing(had: Option<&Project>, folder: Option<(&str, Option<Option<&Project>>)>) -> Option<Project> {
     match folder? {
         (_, Some(known)) => known.cloned(),

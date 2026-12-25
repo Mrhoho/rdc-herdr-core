@@ -722,8 +722,16 @@ folder is, by its name, in the working tree the project was found for
 (`worktree` if it has one, else `root`; without regard to case on Windows),
 and has none if the folder is elsewhere: after a change of folder it shows no
 project for a moment (a sample, or as long as no look of the new folder can
-be finished) rather than the project of the folder it left. Inside that tree
-only a finished look that found no repository says `null`. The folder
+be finished) rather than the project of the folder it left. A repository,
+submodule or worktree inside that tree cannot be told by name from a folder
+of the tree, so a terminal that enters one shows the project around it until
+the inner folder is looked at (a sample, as a rule): clearing there would
+blank the project at every new folder of one repository. Neither lasts: a
+folder no look could be finished at for 30 s after the first try counts as
+in no project, and its terminals show `null`, until a look is finished.
+Inside the tree, then, `null` comes of a finished look that gave no project
+(no repository, or one of the places below that are not looked at) and of
+those 30 s. A name with `..` in it is never taken to be inside. The folder
 is where the terminal's program works (`foreground.cwd`), else where it last
 did, else the record's `cwd`. Each terminal has its own, so each pane of a
 list entry has: a client picks one for the entry as it picks the entry's
@@ -765,16 +773,18 @@ How it is read (`crates/herdr-core/src/project.rs`, `project/look.rs`):
   `commondir` points there. Other network mounts are looked at, under the
   guard below. A share or a device is refused by its name alone, before the
   folder's long name is asked for (Windows, for a name with `~`).
+  Windows drive paths work, with either slash in a `.git` file. A worktree's
+  `root` is spelled as its `.git` file spells the repository, so compare the
+  roots of a Windows machine without regard to case.
 - Not read either: what the system would have to fetch, as the file calls
   tell it with `offline` (`platform::is_offline`: a dataless file or folder
   on macOS, as iCloud Drive leaves them; the offline and recall attributes on
   Windows). When the terminal's folder, a `.git`, the folder a `.git` file or
-  `commondir` names, `HEAD` or `commondir` is such, the look ends there and
-  the folder is in no project until it is on the disk again. The folders
-  above the terminal's are not checked for it.
-  Windows drive paths work, with either slash in a `.git` file. A worktree's
-  `root` is spelled as its `.git` file spells the repository, so compare the
-  roots of a Windows machine without regard to case.
+  `commondir` names, or `commondir` is such, the look ends there, finished,
+  and the folder is in no project until it is on the disk again (seen at the
+  next whole look). A `HEAD` that is such is as one that cannot be read: the
+  project is known without it and is told with `root` and no `branch`. The
+  folders above the terminal's are not checked for it.
 
 Cost and timing:
 
@@ -786,8 +796,8 @@ Cost and timing:
   calls at or below it at once. A round's looks have 3 s together. One that
   failed is tried again after 10 s, one that was not reached in the next
   round, and neither changes what is known of its folder: a project found
-  before stands, and a folder never looked at to the end stays unknown (see
-  above for what its terminals show).
+  before stands, and a folder never looked at to the end stays unknown, for
+  30 s at most (see above for what its terminals show).
 - For each distinct folder a live terminal is in: one `lstat` of its `HEAD`
   every 2 s (a branch change shows within about 3 s; one that left the
   file's size and time as they were, at the next whole look), and a whole
@@ -801,8 +811,10 @@ Cost and timing:
 macOS privacy, not checked on a device: the core has no rule for the folders
 macOS asks consent for (Desktop, Documents, Downloads and the like), in looks
 or in the file calls. For a terminal in such a folder a look calls `lstat`
-on `.git` there and in each folder up to home, and opens files (a `.git`
-file, `HEAD`, `commondir`) only where it found a `.git`. So in a repository
+on each part of the folder's path (and of a path a `.git` file or
+`commondir` names) and on `.git` there and in each folder up to home, and
+opens files (a `.git` file, `HEAD`, `commondir`) only where it found a
+`.git`. So in a repository
 there, a look reads files without anyone having asked, and the system's
 request may come up for it before anything the user did in that terminal;
 whether `lstat` alone brings it up is not known. A refusal reads as the

@@ -133,9 +133,13 @@ pub(crate) fn look(named: &str, home: Option<&Path>) -> io::Result<Found> {
 /// as a share is not: nobody asked for it, and the folder is in no project.
 pub(super) fn look_as(named: &str, home: Option<&Path>, away: Away) -> io::Result<Found> {
     match look_in(named, home, away) {
-        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Left>()) => Ok(Found::default()),
+        Err(e) if left(&e) => Ok(Found::default()),
         found => found,
     }
+}
+
+fn left(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Left>())
 }
 
 fn look_in(named: &str, home: Option<&Path>, away: Away) -> io::Result<Found> {
@@ -187,8 +191,13 @@ fn repository(at: &Path, git: &Path, outside: &dyn Fn(&Path) -> bool, away: Away
         None => (own, None),
     };
     let at_head = git.join("HEAD");
-    let read = small(&at_head, away)?;
-    let (branch, commit) = read.as_ref().map_or((None, None), |(bytes, _)| head(bytes));
+    // A HEAD that is elsewhere is as one that cannot be read: the project is
+    // known without it, and is told on no branch.
+    let (said, was) = match small(&at_head, away) {
+        Err(e) if left(&e) => (None, stamp_of(&at_head)?),
+        read => read?.map_or((None, None), |(bytes, stamp)| (Some(bytes), Some(stamp))),
+    };
+    let (branch, commit) = said.as_deref().map_or((None, None), head);
     let project = Project { root, branch, commit, worktree };
-    Ok(Found { project: Some(project), head: Some((at_head, read.map(|(_, stamp)| stamp))) })
+    Ok(Found { project: Some(project), head: Some((at_head, was)) })
 }

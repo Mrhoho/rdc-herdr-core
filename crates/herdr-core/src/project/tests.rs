@@ -1,4 +1,4 @@
-use super::look::{MARKER_MAX, look, look_as, named_here, read_as};
+use super::look::{MARKER_MAX, look, look_as, named_here, read_as, stamp_of};
 use super::*;
 use crate::platform;
 
@@ -302,25 +302,33 @@ fn what_the_system_would_have_to_fetch_is_left_where_it_is() {
     let look = |rel: &str| look_as(&t.at(rel), Some(&t.0), readonly).unwrap().project;
     assert_eq!(look("repo/src"), t.project("repo", Some("main")));
     assert_eq!(look("wt").unwrap().branch.as_deref(), Some("topic"));
-    // Whichever it is on the way to the answer: the folder is in no project.
+    // Whichever it is on the way to where the project is: the folder is in
+    // none. A HEAD alone leaves the project known, on no branch, and is not
+    // looked at whole again for being as it was.
     let own = "repo/.git/worktrees/w";
-    for (away, from) in [
-        ("repo/src", "repo/src"),
-        ("repo/.git", "repo/src"),
-        ("repo/.git/HEAD", "repo/src"),
-        ("wt/.git", "wt"),
-        (own, "wt"),
-        ("repo/.git/worktrees/w/commondir", "wt"),
-        ("repo/.git/worktrees/w/HEAD", "wt"),
-        ("repo/.git", "wt"),
+    let on_no_branch = |found: Option<Project>| found.map(|p| Project { branch: None, ..p });
+    let (in_repo, in_tree) = (on_no_branch(look("repo/src")), on_no_branch(look("wt")));
+    for (away, from, told) in [
+        ("repo/src", "repo/src", None),
+        ("repo/.git", "repo/src", None),
+        ("repo/.git/HEAD", "repo/src", in_repo),
+        ("wt/.git", "wt", None),
+        (own, "wt", None),
+        ("repo/.git/worktrees/w/commondir", "wt", None),
+        ("repo/.git/worktrees/w/HEAD", "wt", in_tree),
+        ("repo/.git", "wt", None),
     ] {
         let was = std::fs::metadata(t.path(away)).unwrap().permissions();
         let mut marked = was.clone();
         marked.set_readonly(true);
         std::fs::set_permissions(t.path(away), marked).unwrap();
-        let found = look(from);
+        let found = look_as(&t.at(from), Some(&t.0), readonly).unwrap();
         std::fs::set_permissions(t.path(away), was).unwrap();
-        assert_eq!(found, None, "{away}");
+        assert_eq!(found.project, told, "{away}");
+        if let Some((head, stamp)) = found.head {
+            assert_eq!((head.as_path(), stamp), (t.path(away).as_path(), stamp_of(&head).unwrap()), "{away}");
+            assert!(stamp.is_some());
+        }
     }
     assert_eq!(look("wt").unwrap().branch.as_deref(), Some("topic"), "read once it is here again");
 }
@@ -385,8 +393,12 @@ fn a_folder_nothing_is_known_of_keeps_the_project_of_its_own_tree_alone() {
     // In the tree it was found for: it stands until that folder is looked at.
     assert_eq!(unknown(&had, "/work/app"), Some(had.clone()));
     assert_eq!(unknown(&had, "/work/app/src/deep"), Some(had.clone()));
+    // So also in a repository inside that tree, which no name tells from a
+    // folder of the tree: the one around it shows until it is looked at.
+    assert_eq!(unknown(&had, "/work/app/vendor/inner-repository"), Some(had.clone()));
     // Elsewhere: no project rather than the one of the folder it left.
-    for elsewhere in ["/work/application", "/work", "/other/app", "/"] {
+    // (A name that goes back up is not followed to where it ends.)
+    for elsewhere in ["/work/application", "/work", "/other/app", "/", "/work/app/../other", "/work/app/src/.."] {
         assert_eq!(unknown(&had, elsewhere), None, "{elsewhere}");
     }
     // A linked worktree's project is that worktree's, not its repository's.
@@ -465,6 +477,29 @@ async fn a_look_that_fails_keeps_what_was_known_and_is_said_by_count_alone() {
     projects.due(&["/secret/folder"], later);
     let line = projects.took(vec![(whole(), Answer::Failed), (whole(), Answer::Failed)], later).unwrap();
     assert_eq!(line, "core: project_looks_failed count=3", "what was not said is counted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_folder_no_look_finishes_at_counts_as_in_no_project_after_a_while() {
+    let mut projects = Projects::default();
+    let start = Instant::now();
+    let whole = || Ask::Whole("/a".into());
+    let mut at = start;
+    // Failed, or not reached: nothing is known for as long as whole looks are apart.
+    for answer in [Answer::Failed, Answer::Unreached, Answer::Failed] {
+        assert_eq!(projects.due(&["/a"], at), [whole()]);
+        projects.took(vec![(whole(), answer)], at);
+        assert_eq!(projects.known("/a"), None, "{:?}", at - start);
+        at += AGAIN;
+    }
+    assert_eq!(at, start + WHOLE_EVERY);
+    assert_eq!(projects.due(&["/a"], at), [whole()]);
+    projects.took(vec![(whole(), Answer::Failed)], at);
+    assert_eq!(projects.known("/a"), Some(None), "what a terminal had is shown for it no longer");
+    // It is still tried, and known for what it is once a look is finished.
+    assert_eq!(projects.due(&["/a"], at + AGAIN), [whole()]);
+    projects.took(vec![(whole(), Answer::Found(found("/a", None)))], at + AGAIN);
+    assert_eq!(projects.known("/a").unwrap().map(|p| p.root.as_str()), Some("/a"));
 }
 
 #[tokio::test(start_paused = true)]
