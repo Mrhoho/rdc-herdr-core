@@ -628,6 +628,11 @@ impl Core {
             crate::status::reset(t)
         });
         let foreground_changed = t.foreground != now;
+        // What a list shows of it: its folder alone.
+        #[cfg(feature = "nearshell")]
+        if t.foreground.as_ref().map(|f| &f.cwd) != now.as_ref().map(|f| &f.cwd) {
+            self.notify.listed();
+        }
         if let Some(f) = &now {
             t.last_cwd = Some(f.cwd.clone());
         }

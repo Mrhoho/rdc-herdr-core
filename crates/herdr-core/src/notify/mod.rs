@@ -36,8 +36,8 @@ const FEED: usize = 1024;
 const MAX_ACTIVITIES: usize = 512;
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 const RETIRE_EVERY: Duration = Duration::from_secs(60);
-/// A change of activity alone is told at most this often; records,
-/// reads and mutes are told at once.
+/// A change of activity or of the list alone is told at most this often;
+/// records, reads and mutes are told at once.
 const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 /// `notify.subscribe` channels one connection may hold.
 const SUBS_PER_CONN: usize = 1;
@@ -45,13 +45,20 @@ const SUBS_PER_CONN: usize = 1;
 /// The event kinds the notifier reads.
 pub const KINDS: &[&str] = &["status", "foreground", "title", "created", "restarted", "finished", "lost", "removed"];
 
-/// Where a client is: the records' epoch and revision, and which activity it saw.
+/// Where a client is: the records' epoch and revision, and which activity
+/// and which list of terminals it saw.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Mark {
     pub epoch: String,
     pub revision: u64,
     pub activity: u64,
+    pub list: u64,
 }
+
+/// The terminal events after which a list shows something else (`listed`).
+/// A program's folder is counted where it is sampled: its other foreground
+/// changes move no list.
+pub(crate) const LIST_KINDS: &[&str] = &["created", "restarted", "lost", "finished", "removed", "labels", "project"];
 
 struct Sub {
     conn: Weak<Conn>,
@@ -65,6 +72,8 @@ pub struct Hub {
     /// The activities now, by target.
     activities: Mutex<Vec<Activity>>,
     activity: AtomicU64,
+    /// Counts the changes of what `layout.get` gives with `terminals`.
+    list: AtomicU64,
     feed: Mutex<Option<mpsc::Receiver<Value>>>,
     pub(crate) feed_tx: mpsc::Sender<Value>,
     pub(crate) behind: Arc<AtomicBool>,
@@ -110,6 +119,7 @@ impl Hub {
             journal: Mutex::new(journal),
             activities: Mutex::new(Vec::new()),
             activity: AtomicU64::new(0),
+            list: AtomicU64::new(0),
             feed: Mutex::new(Some(feed)),
             feed_tx,
             behind: Arc::default(),
@@ -133,7 +143,15 @@ impl Hub {
             epoch: j.saved.epoch.clone(),
             revision: j.saved.revision,
             activity: self.activity.load(Ordering::SeqCst),
+            list: self.list.load(Ordering::SeqCst),
         }
+    }
+
+    /// The layout or a terminal's entry in the list changed (the caller
+    /// holds the state's lock): subscribers hear of it, as of activity.
+    pub(crate) fn listed(&self) {
+        self.list.fetch_add(1, Ordering::SeqCst);
+        self.due.notify_one();
     }
 
     pub fn activities(&self) -> Vec<Activity> {
@@ -228,7 +246,7 @@ impl Hub {
     fn push(&self, mark: &Mark) -> bool {
         let line = format!(
             "{}\n",
-            json!({"jsonrpc": "2.0", "method": "notify", "params": {"epoch": mark.epoch, "revision": mark.revision, "activity": mark.activity}})
+            json!({"jsonrpc": "2.0", "method": "notify", "params": {"epoch": mark.epoch, "revision": mark.revision, "activity": mark.activity, "list": mark.list}})
         );
         let mut waiting = false;
         guard(&self.subs).retain_mut(|sub| {
@@ -600,7 +618,8 @@ impl Core {
             }
             let mark = hub.mark();
             let records_moved = mark.epoch != published.epoch || mark.revision != published.revision;
-            let activity_moved = mark.activity != published.activity;
+            // The list as activity: it can change as often.
+            let activity_moved = mark.activity != published.activity || mark.list != published.list;
             if records_moved || (activity_moved && activity_due) {
                 if activity_moved {
                     activity_told = Some(now);

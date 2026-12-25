@@ -367,11 +367,11 @@ fn a_subscriber_hears_the_latest_revision() {
 }
 
 #[test]
-fn a_watch_connection_reaches_notifications_only() {
+fn a_watch_connection_reaches_notifications_and_the_list_only() {
     let core = Core::new();
     let mut watch = core.plain(Some((PHONE, true)));
     let hello = watch.result("hello", json!({}));
-    let allowed = ["hello", "notify.read", "notify.apply", "notify.subscribe"];
+    let allowed = ["hello", "notify.read", "notify.apply", "notify.subscribe", "layout.get"];
     let methods: Vec<String> = serde_json::from_value(hello["methods"].clone()).unwrap();
     assert!(methods.len() > 30, "{hello}");
     for method in methods.iter().filter(|m| !allowed.contains(&m.as_str())) {
@@ -381,6 +381,54 @@ fn a_watch_connection_reaches_notifications_only() {
     assert!(watch.call("notify.read", json!({}))["result"].is_object());
     // subscribe needs framing; on a plain connection that is its own refusal.
     assert_eq!(watch.call("notify.subscribe", json!({}))["error"]["data"]["kind"], "needs_framed");
+    // The list is read as every client of this core reads it, or not at all.
+    assert_eq!(watch.call("layout.get", json!({}))["error"]["data"]["kind"], "client_outdated");
+    assert!(watch.call("layout.get", json!({"items": true}))["result"]["items"].is_array());
+}
+
+#[test]
+fn a_watch_hears_that_the_list_changed_and_reads_names_folders_and_projects() {
+    let core = Core::new();
+    let mut watch = Framed::open(&core, Some((PHONE, true)));
+    let subscribed = watch.call("notify.subscribe", json!({}))["result"].clone();
+    let (channel, list) = (subscribed["channel"].as_u64().unwrap() as u32, subscribed["list"].as_u64().unwrap());
+    let read =
+        |watch: &mut Framed| watch.call("layout.get", json!({"items": true, "terminals": true}))["result"].clone();
+    let first = read(&mut watch);
+    assert_eq!((&first["terminals"], first["list"].as_u64()), (&json!([]), Some(list)), "{first}");
+
+    // A terminal started in a repository of its own making.
+    let repo = core.root().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let run = json!({"argv": ["sh", "-c", "sleep 100"], "cwd": repo});
+    let t = core.plain(None).result("terminal.run", run)["address"].as_str().unwrap().to_string();
+    let mut latest = list;
+    let mut told = |watch: &mut Framed, wait: u64| {
+        let lines = watch.notifies(channel, Instant::now() + Duration::from_millis(wait));
+        latest = lines.iter().filter_map(|(_, n)| n["list"].as_u64()).fold(latest, u64::max);
+        latest
+    };
+    assert!(told(&mut watch, 3000) > list, "the list changed");
+    let listed =
+        |watch: &mut Framed| read(watch)["terminals"].as_array().unwrap().iter().find(|e| e["address"] == t).cloned();
+    wait_until("its project in the list", || listed(&mut watch).is_some_and(|e| e["project"]["branch"] == "main"));
+    let entry = listed(&mut watch).unwrap();
+    let keys: Vec<&str> =
+        entry.as_object().unwrap().keys().map(String::as_str).filter(|k| *k != "foreground").collect();
+    assert_eq!(keys, ["address", "created_ms", "cwd", "project", "state"], "{entry}");
+    assert!(entry["foreground"].as_object().is_none_or(|front| front.keys().eq(["cwd"])), "{entry}");
+    let folder = |path: &Value| std::fs::canonicalize(path.as_str().unwrap()).unwrap();
+    assert_eq!(folder(&entry["project"]["root"]), std::fs::canonicalize(&repo).unwrap(), "{entry}");
+    assert_eq!(folder(&entry["cwd"]), std::fs::canonicalize(&repo).unwrap(), "{entry}");
+    // Once nothing moves, the count it was told is the count of what it reads.
+    wait_until("the count told to be the count read", || {
+        let told = told(&mut watch, 300);
+        read(&mut watch)["list"].as_u64() == Some(told)
+    });
+    // The terminal saw none of it, and its device is no nearer: it took no seat.
+    assert_eq!(core.json(&["get", &t])["state"], "live");
+    assert_eq!(read(&mut watch)["owners"], json!({}));
 }
 
 #[test]

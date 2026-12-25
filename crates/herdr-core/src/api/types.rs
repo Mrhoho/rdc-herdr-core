@@ -556,9 +556,9 @@ pub struct Declared {
     pub device: String,
     /// `admin` or `member`.
     pub role: String,
-    /// Only to watch notifications: `hello`, `notify.read`, `notify.apply`
-    /// and `notify.subscribe`, nothing else. One per device: a new one ends
-    /// the device's previous one.
+    /// Only to watch: notifications (`notify.read`, `notify.apply`,
+    /// `notify.subscribe`) and the list (`layout.get`), besides `hello`;
+    /// nothing else. One per device: a new one ends the device's previous one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch: bool,
 }
@@ -1183,6 +1183,12 @@ pub struct LayoutResult {
     /// names it. Absent: it acts for this machine's user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+    /// `layout.get` asked for `terminals`: every terminal here as a list
+    /// shows it, and the `list` count of `notify` this answer is at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminals: Option<Vec<super::listed::Listed>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<u64>,
 }
 
 #[cfg(feature = "nearshell")]
@@ -1193,6 +1199,9 @@ pub struct LayoutGetParams {
     /// with `spaces`, such a client does not send it (client_outdated).
     #[allow(dead_code)] // Checked before the params are read (`check_client`).
     pub items: bool,
+    /// Also give `terminals`: what a list shows of each terminal here.
+    #[serde(default)]
+    pub terminals: bool,
 }
 
 /// Take an item over: from now on only the caller types into it.

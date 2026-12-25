@@ -171,14 +171,20 @@ fn result(core: &Core, st: &State) -> LayoutResult {
         background: background(core, st).into_iter().map(|u| u.identity).collect(),
         owners: st.owners.list(),
         caller: None,
+        terminals: None,
+        list: None,
     }
 }
 
-pub(super) async fn layout_get(core: Ctx<'_>, _: LayoutGetParams) -> Result<LayoutResult, RpcError> {
+/// Reads, and changes nothing: not who is here, nor who owns what.
+pub(super) async fn layout_get(core: Ctx<'_>, p: LayoutGetParams) -> Result<LayoutResult, RpcError> {
     let caller = core.declared().map(|d| d.device.clone());
     let st = core.lock();
     check_read(&st)?;
-    Ok(LayoutResult { caller, ..result(core, &st) })
+    // Under the lock every change of either is made under: one moment's list.
+    let terminals = p.terminals.then(|| super::listed::listed(&st.reg));
+    let list = p.terminals.then(|| core.notify.mark().list);
+    Ok(LayoutResult { caller, terminals, list, ..result(core, &st) })
 }
 
 pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<LayoutResult, RpcError> {

@@ -54,8 +54,11 @@ pub(super) async fn connection_declare(call: Ctx<'_>, p: Declared) -> Result<Dec
     Ok(p)
 }
 
-/// What a watch connection may call: nothing that reaches a terminal.
-const WATCH_METHODS: &[&str] = &["hello", "notify.read", "notify.apply", "notify.subscribe"];
+/// What a watch connection may call, and nothing else: notifications, and
+/// the list as `layout.get` gives it. Nothing that reaches what a terminal
+/// shows or takes, that changes anything but its own reads and mutes, or
+/// that goes on to another machine.
+const WATCH_METHODS: &[&str] = &["hello", "notify.read", "notify.apply", "notify.subscribe", "layout.get"];
 
 /// A watch connection's call to anything else, refused before it is routed.
 pub(crate) fn watch_refuses(call: &Call<'_>, method: &str) -> Option<RpcError> {
@@ -70,7 +73,11 @@ pub(crate) fn watch_refuses(call: &Call<'_>, method: &str) -> Option<RpcError> {
             crate::notify::log("watch_refused", &[("count", crate::notify::F::N(refused.1))]);
             *refused = (Some(std::time::Instant::now()), 0);
         }
-        RpcError::new("watch_only", "this connection only watches notifications", "open another connection")
+        RpcError::new(
+            "watch_only",
+            "this connection only watches notifications and the list",
+            "open another connection",
+        )
     })
 }
 

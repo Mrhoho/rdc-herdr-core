@@ -99,12 +99,14 @@ pub struct NotifyApplyResult {
 
 #[derive(Serialize, JsonSchema)]
 pub struct NotifySubscribed {
-    /// Where `notify` notifications arrive: `{epoch, revision, activity}`,
-    /// the latest only. Read when they differ from what you have.
+    /// Where `notify` notifications arrive: `{epoch, revision, activity, list}`,
+    /// the latest only. Read when they differ from what you have: `list`
+    /// counts the changes of what `layout.get` gives with `terminals`.
     pub channel: u32,
     pub epoch: String,
     pub revision: u64,
     pub activity: u64,
+    pub list: u64,
 }
 
 fn policy_now(p: &crate::notify::journal::Policy) -> NotifyPolicy {
@@ -232,5 +234,6 @@ pub(super) async fn notify_subscribe(call: Ctx<'_>, _: Empty) -> Result<NotifySu
         }
         mark
     };
-    Ok(NotifySubscribed { channel, epoch: mark.epoch, revision: mark.revision, activity: mark.activity })
+    let Mark { epoch, revision, activity, list } = mark;
+    Ok(NotifySubscribed { channel, epoch, revision, activity, list })
 }

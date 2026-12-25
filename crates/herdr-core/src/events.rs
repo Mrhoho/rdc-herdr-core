@@ -182,6 +182,10 @@ impl Core {
         // A terminal changed: the layout may follow.
         #[cfg(feature = "nearshell")]
         self.layout_due.notify_one();
+        #[cfg(feature = "nearshell")]
+        if crate::notify::LIST_KINDS.contains(&kind) && !address.contains('/') {
+            self.notify.listed();
+        }
         let params = json!({"type": kind, "terminal": address, "data": data});
         self.deliver_event(st, params, Target::Terminal { record, was });
     }
@@ -190,6 +194,8 @@ impl Core {
     /// It takes no place in the event sequence (the version orders it), so
     /// subscribers that did not ask still see every `seq`.
     pub fn layout_event(&self, st: &mut State, version: u64) {
+        #[cfg(feature = "nearshell")]
+        self.notify.listed();
         let line = notification("event", json!({"type": "layout", "data": {"version": version}}));
         let mut subs = std::mem::take(&mut st.events.subs);
         subs.retain(|sub| {

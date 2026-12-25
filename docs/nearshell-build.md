@@ -848,24 +848,62 @@ is set aside as `notifications.json.invalid`.
   `scope_limit` past 4096 scopes); it answers once the file holds the change
   (`unavailable` if it cannot be saved, or once the core is stopping).
 - `notify.subscribe` (framed; one a connection, `capacity` past that) opens
-  a channel of `notify` lines `{epoch, revision, activity}`: the latest only,
-  sent once the channel's queue is empty (its writer tells the notifier when
-  it empties; nothing polls). Records, reads and mutes are told at once; a
-  change of activity alone at most once a second, and a change of title
-  alone (which no transition comes of) goes into the activities only then.
+  a channel of `notify` lines `{epoch, revision, activity, list}`: the latest
+  only, sent once the channel's queue is empty (its writer tells the notifier
+  when it empties; nothing polls). Records, reads and mutes are told at once;
+  a change of activity or of `list` alone at most once a second, and a change
+  of title alone (which no transition comes of) goes into the activities only
+  then.
 
 `connection.declare {device, role, watch: true}` (`nhc connect --watch`)
-makes a watch connection: it may call only `hello`, `notify.read`,
-`notify.apply` and `notify.subscribe`; anything else is refused before
-routing with `watch_only` (logged at most once a minute, with a count), and
-frames on its channels other than credit and close are dropped. It takes no
-owner seat. A device has at most one:
-a newer watch connection ends the older. Log lines are
+makes a watch connection: it may call only the methods in the table below;
+anything else is refused before routing with `watch_only` (logged at most
+once a minute, with a count), and frames on its channels other than credit
+and close are dropped. It takes no owner seat, so nothing it calls counts as
+its device being here: reading leaves who owns each item, and how long a
+device has been away, as they were. A device has at most one: a newer watch
+connection ends the older.
+
+| A watch connection may call | It gets |
+| --- | --- |
+| `hello` | what any connection gets |
+| `notify.read` | notification records, every agent's activity, the mute policy |
+| `notify.apply` | its reads and mutes taken; the policy |
+| `notify.subscribe` | `channel`, `epoch`, `revision`, `activity`, `list`, then the `notify` lines |
+| `layout.get {items: true}` | `version`; `items` (each `id`, `name`, `automaticName`, `colorIndex`, `generation`, `zoom`, `wasSpace` and its tree of panes: `id`, `terminal` `{coreID, address, createdMs}`, `axis`, `children`, `weights`, `adoption`, `displayName`); `background` (identities); `owners` (item id to device); `caller` |
+| `layout.get {items: true, terminals: true}` | the same, and `list` and `terminals`: for each terminal here `address`, `created_ms`, `state`, `name`, `labels` (`nearshell.displayName` alone), `cwd`, `foreground` (`cwd` alone), `project` |
+
+The table is the whole list (`WATCH_METHODS` in `src/api/connection.rs`);
+every other name is refused, known or not: `terminal.list`, `terminal.get`
+and `events.subscribe` (also for layout events alone), everything that reads
+or types into a terminal, starts, ends or labels one, `file.*`, `doc.*`,
+`machine.*`, every other `layout.*`, `server.*`, `templates.list`,
+`rpc.discover`, `connection.declare`. `layout.get` is answered here and never
+sent on to another machine. An entry of `terminals` is built field by field
+(`src/api/listed.rs`), under the names the record has, so a fact added to the
+record later is not in it: no `argv`, title, status, size, pid, exit code,
+other label, nor the foreground program's name, arguments or agent (agents
+come with `notify.read`). Any connection may ask for `terminals` (hello
+feature `watch-list`); without it the answer is what it was.
+
+`list` counts the changes of what `layout.get` gives with `terminals`: a new
+layout version, a terminal created, restarted, lost, finished or removed, its
+labels, its foreground folder, its project. It starts at 0 with each core
+(so a client reads once on every new connection, whatever the count) and
+may move without a visible difference. `layout.get` gives the count its
+answer is at (read under the lock those changes are made under), so a client
+reads again when a `notify` line's `list` differs from its last answer's.
+A client that takes `notify` lines must compare `list` apart from the rest:
+a line where only `list` moved asks for `layout.get`, not for `notify.read`.
+
+Log lines are
 `core: notify event=<code>` with counts and fixed codes only; if the
 notifier ever stops, `event=notifier_ended reason=<panic|returned|cancelled>`.
 `tests/notify.rs` covers reading, reading again, restarts, mutes, the
 subscription and watch connections (managed-test on macOS, `check-remote.sh`
-on Linux); `src/notify/testdata/sequences.json` is shared with the App's
+on Linux); `src/server/watch_tests.rs` asks every method as a watch
+connection, and checks what `terminals` holds, that reading moves no owner
+or time away, and what moves `list`; `src/notify/testdata/sequences.json` is shared with the App's
 comparison test.
 
 ## nhc 命令与环境

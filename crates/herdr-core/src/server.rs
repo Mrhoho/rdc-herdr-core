@@ -812,43 +812,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "nearshell"))]
-mod watch_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn a_watch_takes_no_seat_and_a_full_declaration_does() {
-        let root = std::env::temp_dir().join(format!("hc-watch-{}", platform::random_hex()));
-        let paths = crate::paths::Paths {
-            state: root.join("state"),
-            config: root.join("config.toml"),
-            socket: root.join("run/core.sock"),
-            holder_socket: root.join("run/core.holder.sock"),
-        };
-        paths.create_dirs().unwrap();
-        let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
-        let device = "1".repeat(64);
-        let declare = |watch: bool| {
-            json!({"jsonrpc": "2.0", "id": 1, "method": "connection.declare",
-                "params": {"device": device, "role": "admin", "watch": watch}})
-            .to_string()
-        };
-        let watch = api::Plain::default();
-        {
-            let _seated = api::Seated(&core, &watch);
-            let handled = handle(&core, None, Some(&watch), declare(true).as_bytes()).await;
-            assert!(handled.reply.as_ref().unwrap()["result"].is_object(), "{:?}", handled.reply);
-            assert_eq!(core.lock().owners.seats(), 0, "a watch takes no seat");
-            let full = api::Plain::default();
-            let _full_seated = api::Seated(&core, &full);
-            handle(&core, None, Some(&full), declare(false).as_bytes()).await;
-            assert_eq!(core.lock().owners.seats(), 1);
-        }
-        assert_eq!(core.lock().owners.seats(), 0, "a seat ends with its connection");
-        drop(core);
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+mod watch_tests;
 
 #[cfg(all(test, unix))]
 mod lifecycle_tests;

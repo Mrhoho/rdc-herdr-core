@@ -204,7 +204,7 @@ enum Cmd {
         #[cfg(feature = "nearshell")]
         #[arg(long, requires = "device", hide = true)]
         role: Option<String>,
-        /// The other side only watches notifications (`connection.declare` `watch`).
+        /// The other side only watches notifications and the list (`connection.declare` `watch`).
         #[cfg(feature = "nearshell")]
         #[arg(long, requires = "device", hide = true)]
         watch: bool,

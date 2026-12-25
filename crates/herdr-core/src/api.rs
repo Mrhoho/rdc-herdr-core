@@ -46,6 +46,8 @@ pub const FEATURES: &[&str] = &[
     "flat-layout",
     #[cfg(feature = "nearshell")]
     "project",
+    #[cfg(feature = "nearshell")]
+    "watch-list",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -58,6 +60,8 @@ mod files;
 mod history;
 #[cfg(feature = "nearshell")]
 pub(crate) mod layout;
+#[cfg(feature = "nearshell")]
+mod listed;
 #[cfg(feature = "nearshell")]
 mod notify;
 mod put;
