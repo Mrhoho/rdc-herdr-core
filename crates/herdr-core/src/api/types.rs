@@ -1231,6 +1231,11 @@ pub struct LayoutApplyParams {
     /// Applied in order; all or none. A creation whose pane already shows
     /// its terminal counts as done.
     pub edits: Vec<crate::layout::edit::Edit>,
+    /// Also take over, as `layout.takeover` does, every item the edits name
+    /// in `expected`. Refused, nothing is taken over; an edit found done
+    /// already takes nothing over.
+    #[serde(default)]
+    pub take_over: bool,
 }
 
 #[cfg(feature = "nearshell")]

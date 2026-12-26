@@ -48,6 +48,9 @@ pub const FEATURES: &[&str] = &[
     "project",
     #[cfg(feature = "nearshell")]
     "watch-list",
+    // `take_over` of layout.apply.
+    #[cfg(feature = "nearshell")]
+    "layout-take-over",
 ];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
@@ -232,7 +235,7 @@ methods! { Ctx<'_>;
         errors ["client_outdated"];
     #[cfg(feature = "nearshell")]
     "layout.apply" => layout_apply, LayoutApplyParams => LayoutResult,
-        "Change the layout: every edit names the items it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller. A pane moves only between items with one owner.",
+        "Change the layout: every edit names the items it changes with their generation; all edits apply or none. Ids are UUIDs chosen by the caller. A pane moves only between items with one owner; `take_over` makes the items the caller's first, in the same change.",
         errors ["invalid_params", "conflict", "capacity", "not_owner", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.create" => layout_create, LayoutCreateParams => LayoutResult,

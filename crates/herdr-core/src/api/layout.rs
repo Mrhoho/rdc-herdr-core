@@ -197,6 +197,8 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
     let mut pool = background(core, &st);
     let mut owners = st.owners.clone();
     let mut changed = false;
+    let mut owners_moved = false;
+    let device = core.declared().map(|d| d.device.as_str());
     for (i, mut edit) in p.edits.into_iter().enumerate() {
         edit.fix_ids().map_err(|_| RpcError::invalid_params(format!("edit {i}: ids are UUIDs")))?;
         if edit.done(&doc) {
@@ -204,6 +206,12 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
         }
         match edit.apply(&mut doc, &mut pool) {
             Ok(Ok(())) => {
+                if p.take_over {
+                    let now = crate::platform::clock_ms();
+                    for item in &edit.expected {
+                        owners_moved |= owners.take(&item.id, device, now);
+                    }
+                }
                 settle_owners(core, &mut owners, &edit)?;
                 changed = true;
             }
@@ -219,8 +227,12 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
     }
     if changed {
         Layout::fits(&doc).map_err(|e| refusal(0, e))?;
+        // Taking over is something its user just did there.
+        if let Some(seat) = core.declared().and_then(|d| d.seat).filter(|_| p.take_over) {
+            owners.presence(seat, true, crate::platform::clock_ms());
+        }
         let next = Layout { doc, ..st.layout.clone() };
-        save_with(core, &mut st, next, owners)?;
+        save_with(core, &mut st, next, owners, owners_moved)?;
     }
     Ok(result(core, &st))
 }
@@ -244,10 +256,10 @@ fn settle_owners(call: Ctx<'_>, owners: &mut Owners, edit: &Edit) -> Result<(), 
     Ok(())
 }
 
-/// Saves `next` with `owners`, or leaves both as they were.
-fn save_with(core: &Core, st: &mut State, next: Layout, owners: Owners) -> Result<(), RpcError> {
+/// Saves `next` with `owners`, or leaves both as they were. `moved`: an item changed hands.
+fn save_with(core: &Core, st: &mut State, next: Layout, owners: Owners, moved: bool) -> Result<(), RpcError> {
     let before = std::mem::replace(&mut st.owners, owners);
-    let saved = save(core, st, next);
+    let saved = save_owned(core, st, next, moved);
     if saved.is_err() {
         st.owners = before;
     }
@@ -334,7 +346,7 @@ pub(super) async fn layout_create(core: Ctx<'_>, p: LayoutCreateParams) -> Resul
             let mut owners = st.owners.clone();
             settle_owners(core, &mut owners, &edit)?;
             let next = Layout { doc, ..st.layout.clone() };
-            save_with(core, &mut st, next, owners)?;
+            save_with(core, &mut st, next, owners, false)?;
             Ok(result(core, &st))
         }
         Ok(Err(Conflict)) => Err(conflict("the layout changed while the terminal started; it is in the background")),

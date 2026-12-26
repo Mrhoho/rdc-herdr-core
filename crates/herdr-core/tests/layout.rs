@@ -674,6 +674,33 @@ fn detached_panes_and_moves_keep_their_owner() {
 }
 
 #[test]
+fn a_move_that_takes_over_changes_owner_and_layout_together() {
+    let s = Core::start();
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let mut mac = Framed::new(&s.socket(), None);
+    let new = |item: &str, pane: &str| json!({"operation": {"newItem": {"item": item, "name": "w", "pane": pane}}});
+    let run = json!({"argv": ["sleep", "100"]});
+    phone.call("layout.create", json!({"edit": new(ITEM, PANE), "run": run}));
+    let made = mac.call("layout.create", json!({"edit": new(ITEM2, PANE3), "run": run}))["result"].clone();
+    let t = made["items"][0]["root"]["terminal"]["address"].as_str().unwrap().to_string();
+    mac.attach(&t, 101, 31);
+    let onto = |g: u64| {
+        json!({"operation": {"move": {"source": ITEM2, "destination": ITEM, "pane": PANE3, "beside": PANE, "axis": "vertical",
+            "branch": BRANCH}}, "expected": [{"id": ITEM2, "generation": 1}, {"id": ITEM, "generation": g}]})
+    };
+    // Refused, nobody lost anything.
+    let refused = mac.call("layout.apply", json!({"edits": [onto(7)], "take_over": true}));
+    assert_eq!(refused["error"]["data"]["kind"], "conflict", "{refused}");
+    let same = mac.call("layout.get", list())["result"].clone();
+    assert_eq!((&same["version"], &same["owners"]), (&made["version"], &json!({ITEM: DEVICE})));
+    // The pane and the item it moves into are the caller's, which sizes both.
+    let moved = mac.call("layout.apply", json!({"edits": [onto(1)], "take_over": true}))["result"].clone();
+    assert_eq!((moved["items"].as_array().unwrap().len(), &moved["owners"]), (1, &json!({})));
+    drop(phone);
+    soon("the caller's size", || (s.cli(&["get", &t])["cols"] == 101).then_some(()));
+}
+
+#[test]
 fn clients_that_know_only_spaces_are_told_so_and_change_nothing() {
     let s = Core::start();
     let mut c = Conn::new(&s);
