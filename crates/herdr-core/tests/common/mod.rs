@@ -333,3 +333,15 @@ pub fn wait_until_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> boo
 pub fn pid_alive(pid: i64) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
+
+/// A program on this machine's PATH (the core's cleared one lacks these).
+#[cfg(windows)]
+pub fn tool(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{name}.exe")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("{name}.exe is not on PATH"))
+        .display()
+        .to_string()
+}

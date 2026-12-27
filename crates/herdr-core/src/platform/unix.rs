@@ -201,6 +201,9 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 /// Framed input ends by half-closing the socket, not by a `wire::END` frame.
 pub const INPUT_END_FRAME: bool = false;
 
+/// Programs hear of a new size and draw again; a pty has no screen of its own.
+pub const PTY_HAS_SCREEN: bool = false;
+
 /// Takes the lock on `file` unless someone else holds it.
 pub fn try_lock(file: &File) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }

@@ -8,6 +8,7 @@ mod ffi {
 
     pub type Terminal = *mut c_void;
     pub type Formatter = *mut c_void;
+    pub type TrackedGridRef = *mut c_void;
     pub type Decoder = *mut c_void;
     pub type KeyEncoder = *mut c_void;
     pub type KeyEvent = *mut c_void;
@@ -49,8 +50,11 @@ mod ffi {
     pub const OPT_SCROLLBACK_MAX_BYTES: i32 = 27;
     pub const OPT_CONTINUATION_MAX_BYTES: i32 = 31;
     pub const OPT_MODE_DEFAULT: i32 = 33;
+    pub const OPT_RESIZE_PULL_SCROLLBACK: i32 = 40;
     pub const DATA_COLS: i32 = 1;
     pub const DATA_ROWS: i32 = 2;
+    pub const DATA_CURSOR_X: i32 = 3;
+    pub const DATA_CURSOR_Y: i32 = 4;
     pub const DATA_ACTIVE_SCREEN: i32 = 6;
     pub const DATA_KITTY_KEYBOARD_FLAGS: i32 = 8;
     pub const DATA_SCROLLBAR: i32 = 9;
@@ -65,6 +69,12 @@ mod ffi {
     pub const DATA_COLOR_PALETTE_DEFAULT: i32 = 25;
     pub const DATA_MODE: i32 = 37;
     pub const DATA_VT_GROUND: i32 = 38;
+    pub const DATA_CURSOR_AT_PROMPT: i32 = 39;
+    pub const CELL_CODEPOINT: i32 = 1;
+    pub const CELL_CONTENT_TAG: i32 = 2;
+    pub const CELL_WIDE: i32 = 3;
+    pub const CELL_HAS_STYLING: i32 = 5;
+    pub const ROW_WRAP: i32 = 1;
     pub const FORMAT_PLAIN: i32 = 0;
     pub const FORMAT_VT: i32 = 1;
     pub const POINT_ACTIVE: i32 = 0;
@@ -116,7 +126,7 @@ mod ffi {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct Coord {
         pub x: u16,
         pub y: u32,
@@ -132,6 +142,12 @@ mod ffi {
     pub struct Point {
         pub tag: i32,
         pub value: PointValue,
+    }
+
+    impl Point {
+        pub fn new(tag: i32, x: u16, y: u32) -> Point {
+            Point { tag, value: PointValue { coord: Coord { x, y } } }
+        }
     }
 
     #[repr(C)]
@@ -224,6 +240,13 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_terminal_grid_ref_track(t: Terminal, point: Point, out: *mut TrackedGridRef) -> i32;
+        pub fn ghostty_tracked_grid_ref_free(r: TrackedGridRef);
+        pub fn ghostty_tracked_grid_ref_point(r: TrackedGridRef, tag: i32, out: *mut Coord) -> i32;
+        pub fn ghostty_grid_ref_cell(r: *const GridRef, out: *mut u64) -> i32;
+        pub fn ghostty_grid_ref_row(r: *const GridRef, out: *mut u64) -> i32;
+        pub fn ghostty_cell_get(cell: u64, data: i32, out: *mut c_void) -> i32;
+        pub fn ghostty_row_get(row: u64, data: i32, out: *mut c_void) -> i32;
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -330,6 +353,9 @@ struct Hooks {
 pub struct Terminal {
     raw: ffi::Terminal,
     hooks: Box<Hooks>,
+    /// The primary screen as it was before the resizes an alternate screen
+    /// has seen (`resize_console`).
+    behind: Option<Box<conpty::Behind>>,
     // Must outlive raw: Drop frees the terminal before this allocator context.
     allocator: Option<Box<budget::Allocator>>,
 }
@@ -428,7 +454,7 @@ impl Terminal {
             dark: true,
             dark_override: None,
         });
-        let term = Terminal { raw, hooks, allocator: None };
+        let term = Terminal { raw, hooks, behind: None, allocator: None };
         let ud: *const Hooks = &*term.hooks;
         let continuation = CONTINUATION_MAX_BYTES;
         unsafe {
@@ -717,7 +743,12 @@ impl Terminal {
 
     /// A DEC private mode (e.g. 1004 focus reporting).
     pub fn dec_mode(&self, mode: u16) -> bool {
-        let mut cfg = ffi::ModeConfig { mode: mode & 0x7FFF, value: false };
+        self.mode(mode & 0x7FFF)
+    }
+
+    /// A mode by its tag: a DEC private one's number, an ANSI one's with the top bit.
+    fn mode(&self, mode: u16) -> bool {
+        let mut cfg = ffi::ModeConfig { mode, value: false };
         unsafe { ffi::ghostty_terminal_get(self.raw, ffi::DATA_MODE, (&raw mut cfg).cast()) };
         cfg.value
     }
@@ -737,7 +768,7 @@ impl Terminal {
     }
 
     fn grid_ref(&self, tag: i32, x: u16, y: u32) -> Option<ffi::GridRef> {
-        let point = ffi::Point { tag, value: ffi::PointValue { coord: ffi::Coord { x, y } } };
+        let point = ffi::Point::new(tag, x, y);
         let mut out = ffi::GridRef { size: size_of::<ffi::GridRef>(), node: ptr::null_mut(), x: 0, y: 0 };
         (unsafe { ffi::ghostty_terminal_grid_ref(self.raw, point, &mut out) } == ffi::SUCCESS).then_some(out)
     }
@@ -801,22 +832,34 @@ impl Terminal {
             kitty_keyboard: extras,
             charsets: extras,
         };
+        let extra = ffi::TerminalExtra {
+            size: size_of::<ffi::TerminalExtra>(),
+            // The full palette would paint over the viewer's own theme.
+            palette: false,
+            modes: extras,
+            scrolling_region: extras,
+            tabstops: extras,
+            pwd: extras,
+            keyboard: extras,
+            screen,
+        };
+        self.format_extra(emit, selection, extra, unwrap, trim)
+    }
+
+    fn format_extra(
+        &self,
+        emit: i32,
+        selection: Option<&ffi::Selection>,
+        extra: ffi::TerminalExtra,
+        unwrap: bool,
+        trim: bool,
+    ) -> Vec<u8> {
         let opts = ffi::FormatterOptions {
             size: size_of::<ffi::FormatterOptions>(),
             emit,
             unwrap,
             trim,
-            extra: ffi::TerminalExtra {
-                size: size_of::<ffi::TerminalExtra>(),
-                // The full palette would paint over the viewer's own theme.
-                palette: false,
-                modes: extras,
-                scrolling_region: extras,
-                tabstops: extras,
-                pwd: extras,
-                keyboard: extras,
-                screen,
-            },
+            extra,
             selection: selection.map_or(ptr::null(), |s| s as *const _),
         };
         let mut f = ptr::null_mut();
@@ -970,6 +1013,7 @@ pub mod budget;
 #[cfg(test)]
 mod paint_tests;
 
+mod conpty;
 mod paint;
 
 #[cfg(test)]

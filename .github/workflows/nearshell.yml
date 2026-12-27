@@ -538,7 +538,7 @@ jobs:
         env:
           HC_TEST_EXE_TARGET_ENV: gnu
         run: |
-          $suites = "windows", "history", "input_end", "windows_keys", "platform_facts"
+          $suites = "windows", "history", "input_end", "windows_keys", "windows_resize", "platform_facts"
           cargo test --locked --target x86_64-pc-windows-msvc @($suites | ForEach-Object { "--test", $_ }) --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"

@@ -585,11 +585,21 @@ impl Core {
             return;
         }
         self.apply_display(st, id, display.as_ref());
+        self.set_size(st, id, cols, rows);
+    }
+
+    /// Resizes a live terminal: its screen, its program and its viewers.
+    pub(crate) fn set_size(&self, st: &mut State, id: u32, cols: u16, rows: u16) {
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
         if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
             return;
         }
-        st.screens.get_mut(&id).expect("live screen").resize(cols, rows);
+        let screen = st.screens.get_mut(&id).expect("live screen");
+        if crate::platform::PTY_HAS_SCREEN {
+            screen.resize_console(cols, rows);
+        } else {
+            screen.resize(cols, rows);
+        }
         rec.cols = cols;
         rec.rows = rows;
         if let Some(link) = st.link(id) {

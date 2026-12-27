@@ -631,7 +631,15 @@ impl Core {
     /// Resize down and back so full-screen programs repaint.
     fn nudge(&self, terminals: Vec<(u32, u16, u16)>) {
         let send = |id, cols, rows| {
-            if let Some(link) = self.lock().link(id) {
+            let mut st = self.lock();
+            if crate::platform::PTY_HAS_SCREEN {
+                // It can lose its top row to this, and then so must ours. A viewer
+                // may have set another size since: that one stays.
+                let nudged = |t: &crate::terminals::Terminal| t.cols == cols && t.rows.abs_diff(rows) == 1;
+                if st.screens.contains_key(&id) && st.reg.terminals.get(&id).is_some_and(nudged) {
+                    self.set_size(&mut st, id, cols, rows);
+                }
+            } else if let Some(link) = st.link(id) {
                 link.send(&proto::json_frame(proto::RESIZE, id, &proto::Size { cols, rows }));
             }
         };

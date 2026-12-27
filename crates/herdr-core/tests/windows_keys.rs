@@ -12,17 +12,6 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// A program on this machine's PATH (the core's cleared one lacks these).
-fn tool(name: &str) -> String {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(format!("{name}.exe")))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| panic!("{name}.exe is not on PATH"))
-        .display()
-        .to_string()
-}
-
 fn helper() -> String {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("windows_keys_helper.py").display().to_string()
 }
