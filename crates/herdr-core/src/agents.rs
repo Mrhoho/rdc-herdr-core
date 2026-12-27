@@ -125,8 +125,20 @@ pub fn by_argv(words: &[String]) -> Option<&'static str> {
     by_name(script).or_else(|| if cfg!(windows) { by_package(script) } else { None })
 }
 
-/// npm packages whose script names no agent, by the agent they are.
-const PACKAGES: &[(&str, &str)] = &[("@anthropic-ai/claude-code", "claude"), ("@openai/codex", "codex")];
+/// npm packages whose script names no agent (`cli.js`, `main.mjs`), by the agent they are.
+const PACKAGES: &[(&str, &str)] = &[
+    ("@anthropic-ai/claude-code", "claude"),
+    ("@openai/codex", "codex"),
+    ("@github/copilot", "copilot"),
+    ("@moonshot-ai/kimi-code", "kimi"),
+    ("@qwen-code/qwen-code", "qwen"),
+    ("@earendil-works/pi-coding-agent", "pi"),
+    ("@mariozechner/pi-coding-agent", "pi"),
+    ("mastracode", "mastracode"),
+    ("@charmland/crush", "crush"),
+    ("command-code", "command-code"),
+    ("@oh-my-pi/pi-coding-agent", "omp"),
+];
 
 /// The agent whose npm package holds `script`: the package after its last
 /// `node_modules` folder, with Windows' separators (`\\` and `/`, mixed or doubled).
@@ -374,6 +386,19 @@ mod tests {
             assert_eq!(by_package(script), Some("claude"), "{script}");
         }
         assert_eq!(by_package(r"C:\x\node_modules\@openai\codex\bin\launcher.js"), Some("codex"));
+        for (script, agent) in [
+            // What pi's own installer starts, through a launcher that names no agent.
+            (
+                r"C:\Users\u\.pi\agent\install\releases\1.12.0\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js",
+                "pi",
+            ),
+            (r"C:\n\node_modules\@github\copilot\npm-loader.js", "copilot"),
+            (r"C:\n\node_modules\@oh-my-pi\pi-coding-agent\dist\cli.js", "omp"),
+            (r"C:\n/node_modules/mastracode/./dist/cli.js", "mastracode"),
+        ] {
+            assert_eq!(by_package(script), Some(agent), "{script}");
+        }
+        assert!(PACKAGES.iter().all(|(_, key)| CATALOG.iter().any(|(k, _)| k == key)));
         // The last node_modules counts: a package inside another's.
         assert_eq!(by_package(r"C:\x\node_modules\@openai\codex\node_modules\left-pad\i.js"), None);
         for not in [r"C:\x\node_modules\nsbagent\cli.js", r"C:\x\claude-code\cli.js", r"C:\x\node_modules", ""] {
@@ -394,6 +419,10 @@ mod tests {
         assert_eq!(by_argv(&words(&[fnm, "--no-warnings", &pwsh])), Some("claude"));
         let codex = format!(r"{npm}\\node_modules\@openai\codex\bin\codex.js");
         assert_eq!(by_argv(&words(&["node", &codex])), Some("codex"));
+        let node = r"C:\Program Files\nodejs\node.exe";
+        assert_eq!(by_argv(&words(&[node, r"C:\Users\u\.pi\agent\bin\pi-launcher.js"])), None);
+        let pi = r"C:\Users\u\.pi\agent\install\releases\1.12.0\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js";
+        assert_eq!(by_argv(&words(&[node, pi])), Some("pi"));
         assert_eq!(by_argv(&words(&["node", r"C:\x\node_modules\nsbagent\cli.js"])), None);
         assert_eq!(by_name(r"C:\Users\u\bin\claude.exe"), Some("claude"));
     }
