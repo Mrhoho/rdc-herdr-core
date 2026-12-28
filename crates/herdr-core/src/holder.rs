@@ -88,6 +88,7 @@ struct Holder {
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
 pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
+    platform::split_groups();
     let login_session = platform::login_session();
     platform::prepare_holder();
     platform::raise_nofile_limit();
@@ -332,7 +333,7 @@ impl Holder {
             );
             return self.to_core(&mut st, &frame);
         }
-        let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
+        let started = platform::spawn_pty(id, &spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
@@ -432,6 +433,8 @@ impl Holder {
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner()).0;
         }
+        // Under the lock: no terminal starts meanwhile.
+        platform::tidy_groups();
         if let Some(t) = st.terms.get_mut(&id) {
             t.exit = Some(exit);
             self.to_core(&mut st, &proto::json_frame(proto::EXITED, id, &exit));

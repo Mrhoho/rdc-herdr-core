@@ -770,8 +770,10 @@ impl Write for PtyIo {
 
 pub type Process = Child;
 
-/// Starts `argv` on a new terminal of `cols`x`rows`.
+/// Starts `argv` on a new terminal of `cols`x`rows`, terminal `id`.
+#[allow(unused_variables)]
 pub fn spawn_pty(
+    id: u32,
     argv: &[String],
     env: &std::collections::BTreeMap<String, String>,
     cwd: &str,
@@ -802,8 +804,15 @@ pub fn spawn_pty(
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
+    #[cfg(target_os = "linux")]
+    let group = super::linux_groups::of_terminal(id);
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            // Whatever comes of it: the terminal opens all the same.
+            #[cfg(target_os = "linux")]
+            if let Some(group) = &group {
+                libc::write(group.as_raw_fd(), b"0".as_ptr().cast(), 1);
+            }
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }

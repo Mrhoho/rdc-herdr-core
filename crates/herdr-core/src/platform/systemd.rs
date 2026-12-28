@@ -259,7 +259,8 @@ pub(super) fn session_of(mut env: BTreeMap<String, String>) -> BTreeMap<String, 
 /// No ManagedOOMPreference: systemd rewrites its cgroup xattr on every property
 /// change, and uresourced < 0.5.5 answers each rewrite with another change,
 /// flooding the user manager until it starts nothing. KillMode: when the core
-/// or holder exits, nothing else goes with it.
+/// or holder exits, nothing else goes with it. Delegate: a holder gives each
+/// terminal a group of its own (`linux_groups`), which systemd-oomd ends alone.
 fn unit_args(name: &str, environment: &Path, unset: &[&str], log: &Path, here: &Path, version: u32) -> Vec<OsString> {
     let mut unset_environment_names = unset.to_vec();
     unset_environment_names.sort_unstable();
@@ -274,6 +275,9 @@ fn unit_args(name: &str, environment: &Path, unset: &[&str], log: &Path, here: &
     let mut out: Vec<OsString> = ["--user", "--quiet", "--collect", service_type].map(OsString::from).into();
     if version >= 243 {
         out.extend([OsString::from("-p"), OsString::from("OOMPolicy=continue")]);
+        if name.starts_with(&format!("{UNIT}-hold-")) {
+            out.extend([OsString::from("-p"), OsString::from("Delegate=memory")]);
+        }
     }
     for p in [
         format!("--unit={name}"),
@@ -765,7 +769,7 @@ mod tests {
     fn a_service_command_line_holds_no_values_and_no_expansions() {
         let socket = OsStr::new("/run/${USER}.sock");
         let args = super::unit_args(
-            "hc-hold-1",
+            &format!("{}-hold-1", super::UNIT),
             Path::new("/run/user/1/hc-hold-1/environment"),
             &["HC_SCOPE"],
             Path::new("/s/x.log"),
@@ -781,6 +785,7 @@ mod tests {
             "RuntimeDirectoryPreserve=restart",
             "UnsetEnvironment=HC_SCOPE",
             "OOMPolicy=continue",
+            "Delegate=memory",
             "WorkingDirectory=/",
             "--service-type=exec",
             "StandardError=append:/s/x.log",

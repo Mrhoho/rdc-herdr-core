@@ -16,6 +16,8 @@ mod unix_files;
 pub use unix_files::*;
 
 #[cfg(target_os = "linux")]
+mod linux_groups;
+#[cfg(target_os = "linux")]
 mod linux_login;
 #[cfg(target_os = "linux")]
 pub mod systemd;
@@ -41,6 +43,20 @@ compile_error!("Nearshell's agent walk reads processes on macOS, Linux and Windo
 pub fn core_environment(cmd: &mut std::process::Command, state: &std::path::Path) {
     #[cfg(target_os = "linux")]
     linux_login::apply(cmd, state);
+}
+
+/// A holder gives each terminal a group of its own from here on, where the
+/// system ends whole groups for memory (Linux).
+pub fn split_groups() {
+    #[cfg(target_os = "linux")]
+    linux_groups::split();
+}
+
+/// Removes the groups of terminals that left nothing running. Not while one
+/// starts.
+pub fn tidy_groups() {
+    #[cfg(target_os = "linux")]
+    linux_groups::tidy_groups();
 }
 
 /// The managed core's launch agent: launchd is its only starter.

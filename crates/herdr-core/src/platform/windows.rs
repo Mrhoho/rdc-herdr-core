@@ -905,6 +905,7 @@ pub(super) unsafe fn start_in(job: &OwnedHandle, process: &OwnedHandle, thread: 
 }
 
 pub fn spawn_pty(
+    _id: u32,
     argv: &[String],
     env: &BTreeMap<String, String>,
     cwd: &str,
