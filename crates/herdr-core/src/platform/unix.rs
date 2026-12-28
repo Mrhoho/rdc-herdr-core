@@ -1057,3 +1057,25 @@ pub fn managed_private_dir(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Git, from the folders of `path`. macOS has a stand-in at /usr/bin/git
+/// that asks a person to install the developer tools when there are none:
+/// the tools' own is taken instead, if it is there.
+#[cfg(feature = "nearshell")]
+pub fn find_git(path: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "macos")]
+    const TOOLS: &[&str] = &[
+        "/var/db/xcode_select_link/usr/bin",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin",
+        "/Library/Developer/CommandLineTools/usr/bin",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const TOOLS: &[&str] = &["/usr/bin"];
+    let stand_in = |dir: &PathBuf| cfg!(target_os = "macos") && dir == Path::new("/usr/bin");
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && !stand_in(dir))
+        .chain(TOOLS.iter().map(PathBuf::from))
+        .map(|dir| dir.join("git"))
+        .find(|git| std::fs::metadata(git).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}

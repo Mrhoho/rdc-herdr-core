@@ -37,6 +37,9 @@ pub const FEATURES: &[&str] = &[
     "history-segments",
     // file.list, file.resolve and file.stream.
     "files",
+    // git.status and git.diff.
+    #[cfg(feature = "nearshell")]
+    "git",
     #[cfg(feature = "nearshell")]
     "agents",
     #[cfg(feature = "nearshell")]
@@ -223,6 +226,14 @@ methods! { Ctx<'_>;
     "file.stream" => file_stream, FileStreamParams => FileStreamResult,
         "A regular file's bytes, or a range of them, on a channel of this framed connection (see the README), as fast as CREDIT allows.",
         errors ["invalid_params", "not_found", "not_regular", "permission_denied", "changed", "busy", "timed_out", "io", "needs_framed", "connection_closed"];
+    #[cfg(feature = "nearshell")]
+    "git.status" => git_status, GitStatusParams => GitStatusResult,
+        "What differs from the last commit (or, `against` the main branch, from where this one left it) in the Git working tree a folder here is in, staged or not, and what is new there. Without `root` the folder is in none. Runs this machine's git and writes nothing.",
+        errors ["invalid_params", "not_found", "not_directory", "permission_denied", "git_missing", "git_failed", "no_base", "busy", "timed_out", "spawn_failed", "unavailable", "io"];
+    #[cfg(feature = "nearshell")]
+    "git.diff" => git_diff, GitDiffParams => GitDiffResult,
+        "One file's patch in a Git working tree here, against what git.status told it against.",
+        errors ["invalid_params", "not_found", "not_directory", "permission_denied", "git_missing", "git_failed", "no_base", "busy", "timed_out", "spawn_failed", "unavailable", "io"];
     "doc.get" => doc_get, DocGetParams => DocGetResult,
         "Read an opaque JSON document and its version (zero when never written). Optional on selects another machine.",
         errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];

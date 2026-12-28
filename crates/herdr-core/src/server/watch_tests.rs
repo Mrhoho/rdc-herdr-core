@@ -154,6 +154,8 @@ async fn a_watch_is_refused_every_method_but_notifications_and_the_list() {
         ("file.list", json!({"path": "/"})),
         ("file.resolve", json!({"candidates": ["/"]})),
         ("file.stream", json!({"path": "/etc/hosts"})),
+        ("git.status", json!({"path": "/"})),
+        ("git.diff", json!({"path": "/", "file": "x"})),
         ("doc.get", json!({"name": "x"})),
         ("doc.set", json!({"name": "x", "value": {}})),
         ("layout.apply", json!({"edits": [{"operation": {"renameItem": {"item": "i", "name": "n"}}}]})),

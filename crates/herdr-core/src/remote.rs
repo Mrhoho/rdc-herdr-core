@@ -863,7 +863,7 @@ fn named(core: &Core, st: &State, prefix: &str) -> Result<Option<To>, RpcError> 
 pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Value)>, RpcError> {
     let st = core.lock();
     let mut params = params.clone();
-    if matches!(method, "file.list" | "file.resolve" | "file.stream") {
+    if matches!(method, "file.list" | "file.resolve" | "file.stream" | "git.status" | "git.diff") {
         // Never this machine's files for another's.
         return match params["on"].is_null() {
             true => Ok(None),

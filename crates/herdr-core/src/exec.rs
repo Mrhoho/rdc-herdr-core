@@ -6,7 +6,6 @@
 use crate::api::{ExecParams, ExecResult};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
-#[cfg(not(feature = "managed"))]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,7 +135,17 @@ pub fn folder(cwd: Option<&str>, from_afar: bool) -> String {
 
 /// Runs it to the end (exit, timeout, or the core stopping) and returns what it wrote.
 pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<ExecResult, RpcError> {
-    let argv = program(&p)?;
+    run_as(core, p, from_afar, |_, _| Ok(())).await
+}
+
+/// As `run`, with a last word on its arguments and its environment.
+pub async fn run_as(
+    core: &Arc<Core>,
+    p: ExecParams,
+    from_afar: bool,
+    settle: impl FnOnce(&mut Vec<String>, &mut BTreeMap<String, String>) -> Result<(), RpcError>,
+) -> Result<ExecResult, RpcError> {
+    let mut argv = program(&p)?;
     let limit = timeout(p.timeout)?;
     let input = match &p.input {
         Some(data) => Some(
@@ -151,7 +160,7 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
     let cwd = folder(p.cwd.as_deref(), from_afar);
     let token = crate::sweep::token();
     #[cfg(feature = "managed")]
-    let program_env = {
+    let mut program_env = {
         let settings = crate::config::load(&core.paths.config)?;
         let mut env = crate::program_env::build(
             crate::platform::program_env().await,
@@ -162,6 +171,11 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
         env.insert(crate::sweep::VAR.into(), token.clone());
         env
     };
+    #[cfg(not(feature = "managed"))]
+    let mut program_env = env(crate::platform::program_env().await, crate::api::labels(&p.env), &token, &cwd);
+    #[cfg(all(feature = "nearshell", not(feature = "managed")))]
+    crate::remote_build::add_entry(&mut program_env, core.paths.root());
+    settle(&mut argv, &mut program_env)?;
     let dir = tokens_dir(&core.paths.state);
     let file = dir.join(&token);
     std::fs::create_dir_all(&dir)
@@ -176,11 +190,6 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
     }
     #[cfg(unix)]
     cmd.args(&argv[1..]);
-    #[cfg(not(feature = "managed"))]
-    #[allow(unused_mut)]
-    let mut program_env = env(crate::platform::program_env().await, crate::api::labels(&p.env), &token, &cwd);
-    #[cfg(all(feature = "nearshell", not(feature = "managed")))]
-    crate::remote_build::add_entry(&mut program_env, core.paths.root());
     cmd.current_dir(&cwd)
         .env_clear()
         .envs(program_env)

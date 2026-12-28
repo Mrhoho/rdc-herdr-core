@@ -1267,3 +1267,108 @@ pub struct LayoutCloseParams {
     #[serde(default)]
     pub expected: Vec<crate::layout::edit::Expected>,
 }
+
+/// What the files of a Git working tree are compared with.
+#[cfg(feature = "nearshell")]
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GitAgainst {
+    /// The last commit.
+    #[default]
+    Commit,
+    /// Where this branch left the main one: what was committed on it since counts too.
+    Branch,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GitStatusParams {
+    /// A folder in the working tree: absolute, from `cwd`, or from `~`.
+    #[serde(default)]
+    pub path: String,
+    /// Instead of `path`: a `path_raw` from an earlier answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// Where a relative path starts (default: the core's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub against: GitAgainst,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Default, Serialize, JsonSchema)]
+pub struct GitStatusResult {
+    /// The working tree's folder, absolute; absent when the folder is in none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// The branch checked out; absent when HEAD is detached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// A detached HEAD's commit: its first eight digits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// `against` the main branch: its name (`origin/main`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// By path; at most 2,000, tracked files before new ones.
+    pub changes: Vec<GitChange>,
+    /// How many there are.
+    pub total: usize,
+    /// Some are not in `changes`.
+    pub truncated: bool,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Default, Serialize, JsonSchema)]
+pub struct GitChange {
+    /// From `root`, with `/` between its parts on every system.
+    pub path: String,
+    /// `modified`, `added`, `deleted`, `renamed`, `conflicted`, or
+    /// `untracked` (new, and not told to Git).
+    pub change: String,
+    /// What a renamed file was called.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Lines added and removed; absent for a binary or an untracked file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+    /// An untracked folder that is a repository of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GitDiffParams {
+    /// A folder in the working tree, as for git.status (its `root`, say).
+    #[serde(default)]
+    pub path: String,
+    /// Instead of `path`: a `path_raw` from an earlier answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_raw: Option<String>,
+    /// Where a relative path starts (default: the core's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The changed file: a `path` from git.status.
+    pub file: String,
+    /// Its `from`, for a renamed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub against: GitAgainst,
+}
+
+#[cfg(feature = "nearshell")]
+#[derive(Serialize, JsonSchema)]
+pub struct GitDiffResult {
+    /// As `git diff` prints it, with three lines around each change; empty
+    /// when the file no longer differs, or is untracked.
+    pub patch: String,
+    /// It is not a text: the patch only says that it differs.
+    pub binary: bool,
+    /// The patch was longer than 512 KiB: whole lines of its start.
+    pub truncated: bool,
+}

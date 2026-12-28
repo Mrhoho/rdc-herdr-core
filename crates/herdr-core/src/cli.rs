@@ -1378,6 +1378,11 @@ pub const API_ONLY: &[&str] = &[
     "layout.presence",
     #[cfg(feature = "nearshell")]
     "layout.release",
+    // For who looks around a machine's files; at a terminal there is git itself.
+    #[cfg(feature = "nearshell")]
+    "git.status",
+    #[cfg(feature = "nearshell")]
+    "git.diff",
     #[cfg(feature = "nearshell")]
     "notify.read",
     #[cfg(feature = "nearshell")]

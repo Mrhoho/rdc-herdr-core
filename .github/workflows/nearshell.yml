@@ -557,7 +557,7 @@ jobs:
         # Each suite runs whatever failed before it: one run shows every failure.
         if: ${{ !cancelled() && matrix.runner == 'windows-2022' }}
         run: |
-          $suites = "windows_nearshell", "layout", "notify", "agents"
+          $suites = "windows_nearshell", "layout", "notify", "agents", "git"
           cargo test --locked --target x86_64-pc-windows-msvc --features nearshell-test @($suites | ForEach-Object { "--test", $_ }) --no-run
           if ($LASTEXITCODE) { throw "build failed" }
           $dir = "target/x86_64-pc-windows-msvc/debug"

@@ -535,6 +535,7 @@ fn a_framed_watch_reaches_notifications_only_and_its_channels_do_nothing() {
         ("file.list", json!({"path": "/"})),
         ("file.resolve", json!({"candidates": ["/"]})),
         ("file.stream", json!({"path": "/etc/hosts"})),
+        ("git.status", json!({"path": "/"})),
         ("connection.declare", json!({"device": PHONE, "role": "admin"})),
     ] {
         let reply = watch.call(method, params);

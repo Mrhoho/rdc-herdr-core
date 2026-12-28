@@ -82,6 +82,11 @@ pub(crate) struct Found {
     head: Option<(PathBuf, Option<Stamp>)>,
 }
 
+/// The project a folder is in. May block.
+pub(crate) fn project_of(folder: &str) -> io::Result<Option<Project>> {
+    look::look(folder, look::home().as_deref()).map(|found| found.project)
+}
+
 /// One line of a marker file.
 fn line(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;

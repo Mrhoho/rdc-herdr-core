@@ -829,6 +829,47 @@ and `root`, and show `branch`, `commit` or `worktree` on the row.
 `tests/foreground.rs` runs it against a real core, `src/project/tests.rs` on
 folders of every shape above.
 
+## Git changes
+
+Nearshell builds advertise the hello feature `git` and answer two calls that
+only read, for a client that shows a machine's files. They run that machine's
+own git with its user's rights, act on the core's own machine (no `on`), and
+are refused to a watch-only connection. Errors never name a path or repeat
+what git said.
+
+- `git.status {path | path_raw, cwd?, against?}`: `path` is any folder in the
+  working tree, given as for `file.list`. The answer has the tree's `root`,
+  its `branch` (or a detached HEAD's `commit`), and `changes` by path: what
+  differs from the last commit, staged and unstaged together, and untracked
+  files that are not ignored. A `path` in it is from `root`, with `/` on every
+  system. At most 2,000 are given, tracked ones first; `total` counts them
+  and `truncated` says that some are missing. Without `root` the folder is in
+  no working tree. As for a terminal's `project`, a repository in the user's
+  home folder itself or on a share is none.
+- `git.diff {path | path_raw, cwd?, file, from?, against?}`: one file's patch,
+  as `git diff` prints it, at most 512 KiB of whole lines (`truncated`).
+  `binary` files have no lines. An untracked file has an empty patch: read
+  the file itself.
+
+`against: "branch"` compares with where HEAD left the main branch instead, so
+what was committed since counts too. The main branch is what `origin/HEAD`
+says, else `origin/main`, `origin/master`, `main` or `master`; `base` names
+it. With none of them, or nothing in common, the call fails with `no_base`.
+
+Nothing is written: not the index either. A file system monitor, an external
+diff, a text converter and a pager that a repository's settings name are not
+started, and nothing is fetched. A content filter (`filter.*.clean`, as Git
+LFS has) does run where git needs it to compare a file, as in any
+`git status`.
+
+Two calls run at once and others wait 2 s (`busy`). A run of git gets 10 s
+(`timed_out`). On macOS `/usr/bin/git` is never started: with no developer
+tools installed it would ask whoever is at the screen to install them. Git is
+taken from the other folders of `PATH`, then from the developer tools; with
+none the call fails with `git_missing`.
+
+A client treats every error as "no marks" and shows the files all the same.
+
 ## Agent notifications
 
 Nearshell builds keep agent notifications and advertise the hello feature

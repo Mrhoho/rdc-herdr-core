@@ -38,3 +38,13 @@ pub(super) async fn file_resolve(core: Ctx<'_>, p: FileResolveParams) -> Result<
 pub(super) async fn file_stream(core: Ctx<'_>, p: FileStreamParams) -> Result<FileStreamResult, RpcError> {
     files::stream(core, core.conn, p, from_afar(core)).await
 }
+
+#[cfg(feature = "nearshell")]
+pub(super) async fn git_status(core: Ctx<'_>, p: GitStatusParams) -> Result<GitStatusResult, RpcError> {
+    crate::git::status(core, p, from_afar(core)).await
+}
+
+#[cfg(feature = "nearshell")]
+pub(super) async fn git_diff(core: Ctx<'_>, p: GitDiffParams) -> Result<GitDiffResult, RpcError> {
+    crate::git::diff(core, p, from_afar(core)).await
+}

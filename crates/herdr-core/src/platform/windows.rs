@@ -1193,3 +1193,14 @@ pub mod console {
         }
     }
 }
+
+/// Git, from the folders of `path`, else where its installer puts it.
+#[cfg(feature = "nearshell")]
+pub fn find_git(path: &str) -> Option<PathBuf> {
+    let installed = [("ProgramFiles", r"Git\cmd"), ("LOCALAPPDATA", r"Programs\Git\cmd")];
+    std::env::split_paths(path)
+        .chain(installed.iter().filter_map(|(var, at)| Some(PathBuf::from(std::env::var_os(var)?).join(at))))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("git.exe"))
+        .find(|git| git.is_file())
+}
