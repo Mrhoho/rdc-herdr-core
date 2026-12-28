@@ -72,7 +72,7 @@ home 取自账户数据库（`getpwuid_r`），不读 `HOME`；XDG 变量不改�
 
 与上游相同：`connect` 及其他普通命令在 core 未运行时启动它（Linux 有 systemd 用户管理器时作为用户服务，否则作为独立进程），holder 在 core 崩溃后把它拉起；`server restart`、`server stop` 不需要任何凭据，重启期间 PTY 由 holder 保留；linger 处理与 `keeps_running_after_logout` 照上游；`restart --fresh` 与重启环境可用。
 
-Linux 上 holder 的服务（systemd 243 起）带 `Delegate=memory`：holder 启动时把自己移进服务下的 `holder` 控制组，每个终端的程序进各自的 `terminal-<编号>`（`src/platform/linux_groups.rs`）。systemd-oomd 只整组结束最末级的控制组，所以内存不足时只结束占用最多的那个终端，其他终端与 holder 不受影响；以前全部终端同在一组，会一起结束。终端结束且没有留下进程时删掉它的组。没有 systemd 用户管理器、不是统一层级（cgroup v2）或没有 memory 控制器时与以前相同；更新前已在运行的 holder 不改变，它的终端结束后才换成新的。由 `scripts/check-memory-groups.sh`（CI，真实的 systemd-oomd）验证。
+Linux 上 holder 的服务（systemd 243 起）带 `Delegate=memory`：holder 启动时把自己移进服务下的 `holder` 控制组，每个终端的程序进各自的 `terminal-<编号>`（`src/platform/linux_groups.rs`）。systemd-oomd 只整组结束最末级的控制组，所以内存不足时只结束占用最多的那个终端，其他终端与 holder 不受影响；以前全部终端同在一组，会一起结束。终端结束且没有留下进程时删掉它的组。没有 systemd 用户管理器、不是统一层级（cgroup v2）或没有 memory 控制器时与以前相同；更新前已在运行的 holder 不改变：更新后新开的终端用新的 holder，已开着的要重开才有自己的组。由 `scripts/check-memory-groups.sh`（CI，真实的 systemd-oomd）验证。
 
 core 与 holder 的启动环境不继承任何 `HC_*`（只保留 core 自己设置的 `HC_RUNTIME`），包括 SSH 首次启动时从登录 shell 导入的变量；`HC_SESSION`、`HC_SOCKET` 始终列入 systemd 的 `UnsetEnvironment`，用户管理器里的同名变量也进不了服务。重启恢复的环境同样去掉 `HC_*`。
 

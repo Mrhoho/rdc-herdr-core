@@ -780,7 +780,7 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("secret-canary")), "{args:?}");
         for want in [
             "EnvironmentFile=/run/user/1/hc-hold-1/environment",
-            "RuntimeDirectory=hc-hold-1",
+            &format!("RuntimeDirectory={}-hold-1", super::UNIT),
             "RuntimeDirectoryMode=0700",
             "RuntimeDirectoryPreserve=restart",
             "UnsetEnvironment=HC_SCOPE",
