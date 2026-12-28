@@ -173,6 +173,15 @@ fn look_in(named: &str, home: Option<&Path>, away: Away) -> io::Result<Found> {
     Ok(Found::default())
 }
 
+/// `named` from the top of the working tree at `root`, as a look goes to it,
+/// with `/` between its parts. None: it is not in there.
+pub(crate) fn within(named: &str, root: &str) -> io::Result<Option<String>> {
+    let Some(named) = named_here(named, platform::long_path)? else { return Ok(None) };
+    let Some((at, _)) = absent(follow(&named, platform::is_local_disk))? else { return Ok(None) };
+    let Ok(rest) = at.strip_prefix(root) else { return Ok(None) };
+    Ok(Some(rest.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")))
+}
+
 /// The project whose working tree is `at` and whose repository folder is `git`.
 fn repository(at: &Path, git: &Path, outside: &dyn Fn(&Path) -> bool, away: Away) -> io::Result<Found> {
     // A linked worktree's folder names the repository's own in `commondir`.

@@ -1072,10 +1072,14 @@ pub fn find_git(path: &str) -> Option<PathBuf> {
     ];
     #[cfg(not(target_os = "macos"))]
     const TOOLS: &[&str] = &["/usr/bin"];
-    let stand_in = |dir: &PathBuf| cfg!(target_os = "macos") && dir == Path::new("/usr/bin");
+    // Also through a link to it.
+    let stand_in =
+        |git: &Path| cfg!(target_os = "macos") && std::fs::canonicalize(git).is_ok_and(|to| to.starts_with("/usr/bin"));
     std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute() && !stand_in(dir))
+        .filter(|dir| dir.is_absolute())
         .chain(TOOLS.iter().map(PathBuf::from))
         .map(|dir| dir.join("git"))
-        .find(|git| std::fs::metadata(git).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .find(|git| {
+            std::fs::metadata(git).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) && !stand_in(git)
+        })
 }

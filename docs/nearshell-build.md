@@ -839,11 +839,12 @@ what git said.
 
 - `git.status {path | path_raw, cwd?, against?}`: `path` is any folder in the
   working tree, given as for `file.list`. The answer has the tree's `root`,
-  its `branch` (or a detached HEAD's `commit`), and `changes` by path: what
+  where in it that `folder` is (links followed, so a client need not compare
+  paths), its `branch` (or a detached HEAD's `commit`), and `changes` by path: what
   differs from the last commit, staged and unstaged together, and untracked
   files that are not ignored. A `path` in it is from `root`, with `/` on every
-  system. At most 2,000 are given, tracked ones first; `total` counts them
-  and `truncated` says that some are missing. Without `root` the folder is in
+  system. At most 2,000 are given, tracked ones first; `total` counts all git
+  told (up to 8 MiB of it) and `truncated` says that some are missing. Without `root` the folder is in
   no working tree. As for a terminal's `project`, a repository in the user's
   home folder itself or on a share is none.
 - `git.diff {path | path_raw, cwd?, file, from?, against?}`: one file's patch,
@@ -856,17 +857,21 @@ what was committed since counts too. The main branch is what `origin/HEAD`
 says, else `origin/main`, `origin/master`, `main` or `master`; `base` names
 it. With none of them, or nothing in common, the call fails with `no_base`.
 
-Nothing is written: not the index either. A file system monitor, an external
-diff, a text converter and a pager that a repository's settings name are not
-started, and nothing is fetched. A content filter (`filter.*.clean`, as Git
-LFS has) does run where git needs it to compare a file, as in any
-`git status`.
+Nothing is written: not the index either, so no other git finds it locked. A
+file system monitor, an external diff, a text converter, a pager and hooks
+that a repository names are not started, and nothing is fetched. A content
+filter (`filter.*.clean`, `filter.*.process`, as Git LFS has) does run where
+git needs it to compare a file, as in any `git status`. A `.git` that is no
+repository, and one whose settings name another working tree
+(`core.worktree`), fail with `git_failed`.
 
 Two calls run at once and others wait 2 s (`busy`). A run of git gets 10 s
-(`timed_out`). On macOS `/usr/bin/git` is never started: with no developer
-tools installed it would ask whoever is at the screen to install them. Git is
-taken from the other folders of `PATH`, then from the developer tools; with
-none the call fails with `git_missing`.
+(`timed_out`). A call ends with its connection, or by `$/cancelRequest`.
+
+On macOS `/usr/bin/git` is never started: with no developer tools installed it
+would ask whoever is at the screen to install them. Git is taken from the
+other folders of `PATH`, then from the developer tools; with none the call
+fails with `git_missing`.
 
 A client treats every error as "no marks" and shows the files all the same.
 

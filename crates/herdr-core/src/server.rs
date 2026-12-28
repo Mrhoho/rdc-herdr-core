@@ -304,10 +304,10 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
             continue;
         }
         let handling = handle(&core, None, Some(&plain), line.as_bytes());
-        // An exec ends when its caller goes away.
+        // What runs a program ends when its caller goes away.
         let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
         let handled = match method.as_deref() {
-            Some("machine.exec") => tokio::select! {
+            Some("machine.exec" | "git.status" | "git.diff") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
@@ -637,7 +637,10 @@ async fn read_frames(
                     continue;
                 }
                 let task = tokio::spawn(call);
-                if matches!(request["method"].as_str(), Some("machine.exec" | "terminal.put")) {
+                if matches!(
+                    request["method"].as_str(),
+                    Some("machine.exec" | "terminal.put" | "git.status" | "git.diff")
+                ) {
                     execs.0.retain(|(_, exec)| !exec.is_finished());
                     execs.0.push((request["id"].to_string(), task.abort_handle()));
                 } else {

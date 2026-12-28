@@ -2,14 +2,15 @@
 //! working tree a folder is in, for a person looking around its files. Git
 //! says it; this only asks. Nothing in the repository or its index is
 //! written, and nothing its configuration names (a file system monitor, an
-//! external diff, a text converter) is started, but a content filter that
-//! Git needs to compare a file (`filter.*.clean`), as any `git status` would.
+//! external diff, a text converter, a hook) is started, but a content filter
+//! that Git needs to compare a file (`filter.*.clean`, `filter.*.process`),
+//! as any `git status` would.
 
 use crate::api::{ExecParams, GitAgainst, GitChange, GitDiffParams, GitDiffResult, GitStatusParams, GitStatusResult};
 use crate::files::disk::{CALL, DISK, PLACE, timed_out};
 use crate::files::place::{given, io, reach};
 use crate::platform;
-use crate::project::{Project, project_of};
+use crate::project::{self, Project};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
 use std::collections::HashMap;
@@ -39,17 +40,22 @@ pub async fn status(core: &Arc<Core>, p: GitStatusParams, from_afar: bool) -> Re
         return Ok(GitStatusResult::default());
     };
     let base = tree.base(p.against).await?;
-    let mut diff = vec!["diff", &base.commit, "--raw", "--numstat", "-z"];
+    let mut diff = vec!["diff", &base.commit, "--raw", "--no-abbrev", "--numstat", "-z"];
     diff.extend(COMPARE);
     let others = ["ls-files", "--others", "--exclude-standard", "-z"];
     let both = ["ls-files", "--unmerged", "-z"];
     let (tracked, untracked, unmerged) = tokio::join!(tree.git(&diff), tree.git(&others), tree.git(&both));
     let (tracked, untracked, unmerged) = (tracked?.done()?, untracked?.done()?, unmerged?.done()?);
     let cut = tracked.cut || untracked.cut || unmerged.cut;
-    let (changes, total) = changes(&records(&tracked), &records(&unmerged), &records(&untracked), MOST);
+    let mut told = told(&records(&tracked));
+    if !tracked.cut {
+        tree.drop_touched(&mut told).await;
+    }
+    let (changes, total) = changes(told, &records(&unmerged), &records(&untracked), MOST);
     Ok(GitStatusResult {
         truncated: cut || changes.len() < total,
         root: Some(tree.root),
+        folder: tree.folder,
         branch: tree.project.branch,
         commit: tree.project.commit,
         base: base.name,
@@ -87,6 +93,8 @@ const COMPARE: [&str; 7] = [
 struct Tree<'a> {
     core: &'a Arc<Core>,
     root: String,
+    /// The folder asked about, in it.
+    folder: String,
     project: Project,
 }
 
@@ -135,19 +143,48 @@ impl<'a> Tree<'a> {
             .run(PLACE, CALL, move || {
                 let folder = reach(&PathBuf::from(crate::exec::folder(cwd.as_deref(), from_afar)), &path)?;
                 // Git is asked in text: a path that is not Unicode has none.
-                folder.to_str().map_or(Ok(None), project_of).map_err(|e| io(&e))
+                folder.to_str().map_or(Ok(None), project::around).map_err(|e| io(&e))
             })
             .await?;
-        Ok(project.map(|project| Tree {
-            core,
-            root: project.worktree.clone().unwrap_or_else(|| project.root.clone()),
-            project,
-        }))
+        let Some((project, root, folder)) = project else { return Ok(None) };
+        let tree = Tree { core, root, folder, project };
+        // Its settings may name another working tree than the one that is told.
+        let up = tree.git(&["rev-parse", "--show-cdup"]).await?.line()?;
+        if up.is_empty() { Ok(Some(tree)) } else { Err(failed()) }
+    }
+
+    /// Takes out the files that are as they were, but for their times. Git
+    /// itself does not list them, and then writes their times into its index:
+    /// for that it takes the lock another git may want, and starts a hook. So
+    /// it is told not to look (`diff.autoRefreshIndex`), and this does.
+    async fn drop_touched(&self, told: &mut Vec<Told>) {
+        // Of a text it says so: there are no lines to count.
+        told.retain(|t| !(t.same_kind && t.lines == Lines::Untold));
+        let unsure = |t: &Told| {
+            let named = !t.change.path.contains('\n') && !t.change.path.starts_with('"');
+            t.same_kind && t.lines == Lines::Binary && t.unread && named
+        };
+        let paths: Vec<&str> = told.iter().filter(|t| unsure(t)).map(|t| t.change.path.as_str()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let input = paths.join("\n") + "\n";
+        // One that went meanwhile ends the run: they are all told as changed.
+        let Ok(Ok(ran)) = self.run(&["hash-object", "--stdin-paths"], Some(&input)).await.map(Ran::done) else {
+            return;
+        };
+        let hashes = String::from_utf8_lossy(&ran.stdout);
+        let mut hashes = hashes.lines();
+        told.retain(|t| !unsure(t) || hashes.next() != Some(&t.was));
     }
 
     async fn git(&self, args: &[&str]) -> Result<Ran, RpcError> {
+        self.run(args, None).await
+    }
+
+    async fn run(&self, args: &[&str], input: Option<&str>) -> Result<Ran, RpcError> {
         let always = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false"];
-        let quote = ["-c", "core.quotePath=false"];
+        let quote = ["-c", "core.quotePath=false", "-c", "diff.autoRefreshIndex=false"];
         let p = ExecParams {
             argv: ["git"].iter().chain(&always).chain(&quote).chain(args).map(ToString::to_string).collect(),
             line: None,
@@ -155,7 +192,7 @@ impl<'a> Tree<'a> {
             cwd: Some(self.root.clone()),
             env: Vec::new(),
             timeout: Some(LIMIT),
-            input: None,
+            input: input.map(|text| crate::put::encode(text.as_bytes())),
             stdin: false,
         };
         let ran = crate::exec::run_as(self.core, p, false, |argv, env| {
@@ -165,14 +202,24 @@ impl<'a> Tree<'a> {
             argv[0] = git.to_string_lossy().into_owned();
             // Whatever repository the core was started in is not this one.
             env.retain(|k, _| !k.to_ascii_uppercase().starts_with("GIT_"));
-            for (name, value) in
-                [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0"), ("LC_ALL", "C")]
-            {
+            // Nor is one further up, where the `.git` here is none.
+            let above = std::path::Path::new(&self.root).parent().map(|up| up.to_string_lossy().into_owned());
+            for (name, value) in [
+                ("GIT_CEILING_DIRECTORIES", above.unwrap_or_default().as_str()),
+                // The first is not known to a git from before 2.45.
+                ("GIT_NO_LAZY_FETCH", "1"),
+                ("GIT_ALLOW_PROTOCOL", ""),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_OPTIONAL_LOCKS", "0"),
+                ("LC_ALL", "C"),
+            ] {
                 env.insert(name.into(), value.into());
             }
             Ok(())
         })
-        .await?;
+        .await
+        // What could not be started is named by its path.
+        .map_err(|e| if e.kind == "spawn_failed" { failed() } else { e })?;
         if ran.timed_out {
             return Err(timed_out());
         }
@@ -227,16 +274,34 @@ fn records(ran: &Ran) -> Vec<String> {
     records.into_iter().map(|r| String::from_utf8_lossy(r).into_owned()).collect()
 }
 
-/// The changes `git diff --raw --numstat -z` told, and `git ls-files -z` of
-/// what is unmerged (once a side) and of what is untracked: by path, `most`
-/// of them (tracked ones first), and how many there are.
-fn changes(tracked: &[String], unmerged: &[String], untracked: &[String], most: usize) -> (Vec<GitChange>, usize) {
-    let mut changes: Vec<GitChange> = Vec::new();
+/// How many lines of a file Git says differ.
+#[derive(PartialEq)]
+enum Lines {
+    Untold,
+    Binary,
+    Counted,
+}
+
+/// What `git diff --raw --numstat` told of one file.
+struct Told {
+    change: GitChange,
+    /// Modified, and a file of the same mode as before.
+    same_kind: bool,
+    /// Git did not look into it: its index has other times.
+    unread: bool,
+    /// The object it was.
+    was: String,
+    lines: Lines,
+}
+
+fn told(records: &[String]) -> Vec<Told> {
+    let mut all: Vec<Told> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    let mut records = tracked.iter();
+    let mut records = records.iter();
     while let Some(record) = records.next() {
         if let Some(facts) = record.strip_prefix(':') {
-            let word = facts.rsplit(' ').next().unwrap_or_default();
+            let facts: Vec<&str> = facts.split(' ').collect();
+            let [mode, now, was, is, word] = facts[..] else { break };
             let Some(mut path) = records.next() else { break };
             let mut from = None;
             let change = match word.as_bytes().first() {
@@ -249,18 +314,34 @@ fn changes(tracked: &[String], unmerged: &[String], untracked: &[String], most: 
                 }
                 _ => "modified",
             };
-            at.insert(path.clone(), changes.len());
-            changes.push(GitChange { path: path.clone(), change: change.into(), from, ..Default::default() });
+            at.insert(path.clone(), all.len());
+            all.push(Told {
+                change: GitChange { path: path.clone(), change: change.into(), from, ..Default::default() },
+                same_kind: word == "M" && mode == now,
+                unread: is.bytes().all(|b| b == b'0'),
+                was: was.into(),
+                lines: Lines::Untold,
+            });
             continue;
         }
         let mut facts = record.splitn(3, '\t');
         let (Some(added), Some(removed), Some(path)) = (facts.next(), facts.next(), facts.next()) else { continue };
         // A renamed one's two names follow by themselves.
         let path = if path.is_empty() { records.nth(1).map(String::as_str) } else { Some(path) };
-        if let Some(change) = path.and_then(|path| at.get(path)).map(|i| &mut changes[*i]) {
-            (change.added, change.removed) = (added.parse().ok(), removed.parse().ok());
+        if let Some(told) = path.and_then(|path| at.get(path)).map(|i| &mut all[*i]) {
+            (told.change.added, told.change.removed) = (added.parse().ok(), removed.parse().ok());
+            told.lines = if told.change.added.is_some() { Lines::Counted } else { Lines::Binary };
         }
     }
+    all
+}
+
+/// All changes by path: those of tracked files, what `git ls-files -z` told
+/// of unmerged ones (once a side) and of untracked ones. `most` of them,
+/// tracked ones first, and how many there are.
+fn changes(told: Vec<Told>, unmerged: &[String], untracked: &[String], most: usize) -> (Vec<GitChange>, usize) {
+    let mut changes: Vec<GitChange> = told.into_iter().map(|t| t.change).collect();
+    let mut at: HashMap<String, usize> = changes.iter().enumerate().map(|(i, c)| (c.path.clone(), i)).collect();
     for (_, path) in unmerged.iter().filter_map(|record| record.split_once('\t')) {
         let known = *at.entry(path.into()).or_insert_with(|| {
             changes.push(GitChange { path: path.into(), ..Default::default() });
@@ -271,18 +352,19 @@ fn changes(tracked: &[String], unmerged: &[String], untracked: &[String], most: 
     let mut total = changes.len();
     changes.truncate(most);
     for path in untracked {
-        // Taken out of the index and still there.
+        // A repository of its own in here is told as a folder.
+        let (path, folder) = path.strip_suffix('/').map_or((path.as_str(), false), |path| (path, true));
+        let change = GitChange { path: path.into(), change: "untracked".into(), folder, ..Default::default() };
+        // Taken out of Git and still there.
         if let Some(known) = at.get(path) {
-            if let Some(change) = changes.get_mut(*known).filter(|c| c.change == "deleted") {
-                change.change = "modified".into();
+            if let Some(known) = changes.get_mut(*known).filter(|c| c.change == "deleted") {
+                *known = change;
             }
             continue;
         }
         total += 1;
         if changes.len() < most {
-            // A repository of its own in here is told as a folder.
-            let (path, folder) = path.strip_suffix('/').map_or((path.as_str(), false), |path| (path, true));
-            changes.push(GitChange { path: path.into(), change: "untracked".into(), folder, ..Default::default() });
+            changes.push(change);
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -309,7 +391,7 @@ mod tests {
         records.iter().map(ToString::to_string).collect()
     }
 
-    fn told(changes: &[GitChange]) -> Vec<(&str, &str, Option<u64>, Option<u64>)> {
+    fn lines(changes: &[GitChange]) -> Vec<(&str, &str, Option<u64>, Option<u64>)> {
         changes.iter().map(|c| (c.path.as_str(), c.change.as_str(), c.added, c.removed)).collect()
     }
 
@@ -332,19 +414,20 @@ mod tests {
             "3\t1\tsrc/a\tb.rs",
             "-\t-\tnew",
             "0\t7\tgone",
+            "0\t5\tlet go",
             "1\t2\t",
             "old name",
             "new name",
         ]);
         let unmerged = strings(&["100644 1 1\tboth", "100644 1 2\tboth", "100644 1 3\ttheirs"]);
-        let (all, total) = changes(&tracked, &unmerged, &strings(&["let go", "inner/", "zz"]), 10);
+        let (all, total) = changes(told(&tracked), &unmerged, &strings(&["let go", "inner/", "zz"]), 10);
         assert_eq!(
-            told(&all),
+            lines(&all),
             [
                 ("both", "conflicted", None, None),
                 ("gone", "deleted", Some(0), Some(7)),
                 ("inner", "untracked", None, None),
-                ("let go", "modified", None, None),
+                ("let go", "untracked", None, None),
                 ("new", "added", None, None),
                 ("new name", "renamed", Some(1), Some(2)),
                 ("src/a\tb.rs", "modified", Some(3), Some(1)),
@@ -360,10 +443,10 @@ mod tests {
     #[test]
     fn too_many_changes_keep_the_tracked_ones_and_say_how_many() {
         let tracked = strings(&[":1 1 1 0 M", "x", ":1 1 1 0 M", "y"]);
-        let (all, total) = changes(&tracked, &[], &strings(&["a", "b"]), 3);
+        let (all, total) = changes(told(&tracked), &[], &strings(&["a", "b"]), 3);
         assert_eq!(all.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["a", "x", "y"]);
         assert_eq!(total, 4);
-        assert_eq!(changes(&tracked, &[], &strings(&["x"]), 1).0.len(), 1);
+        assert_eq!(changes(told(&tracked), &[], &strings(&["x"]), 1).0.len(), 1);
     }
 
     #[test]

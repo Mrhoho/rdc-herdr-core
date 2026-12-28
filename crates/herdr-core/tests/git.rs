@@ -106,6 +106,7 @@ fn a_working_tree_tells_what_differs_from_its_last_commit() {
         "{r}"
     );
     assert_eq!(r["changes"][5]["from"], "src/old name.rs");
+    assert_eq!(r["folder"], "src/deep");
     assert!(Path::new(r["root"].as_str().unwrap()).ends_with("r"), "{r}");
 
     let mut diff = |file: &str, from: Value| {
@@ -182,6 +183,54 @@ fn a_folder_in_no_repository_and_one_git_cannot_read_say_so() {
     let r = c.call("git.status", json!({"path": plain}));
     assert_eq!(kind_of(&r), "git_failed");
     assert!(!r.to_string().contains("plain"), "an error names no path: {r}");
+}
+
+/// Files that were only touched: Git would put their times into its index,
+/// for which it takes the lock and starts a hook.
+#[test]
+fn a_touched_file_is_no_change_and_the_index_is_left_alone() {
+    let s = Session::new();
+    let at = repository(&s, "r");
+    for (name, bytes) in [("text", &b"1\n"[..]), ("picture", &[0, 1, 2]), ("changed", &[0, 1]), ("let go", b"1\n")] {
+        std::fs::write(at.join(name), bytes).unwrap();
+    }
+    commit(&at);
+    git(&at, &["rm", "-q", "--cached", "let go"]);
+    let hook = at.join(".git/hooks/post-index-change");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch ran\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(at.join("changed"), [0, 2]).unwrap();
+    for name in ["text", "picture"] {
+        let file = std::fs::File::options().write(true).open(at.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(9000)).unwrap();
+    }
+    let index = std::fs::read(at.join(".git/index")).unwrap();
+    let mut c = Framed::open(&s);
+    let r = c.call("git.status", json!({"path": at}))["result"].clone();
+    // Taken out of Git and still there: Git does not follow it any more.
+    assert_eq!(told(&r), ["modified changed +null -null", "untracked let go +null -null"], "{r}");
+    let d = c.call("git.diff", json!({"path": at, "file": "text"}))["result"].clone();
+    assert_eq!(d["patch"], "", "{d}");
+    assert_eq!(std::fs::read(at.join(".git/index")).unwrap(), index);
+    assert!(!at.join("ran").exists());
+}
+
+/// Git takes the repository around a `.git` that is none, or the tree its
+/// settings name: neither is the one that is told.
+#[test]
+fn only_the_working_tree_that_is_told_is_looked_at() {
+    let s = Session::new();
+    let at = repository(&s, "r");
+    std::fs::write(at.join("a"), "1\n").unwrap();
+    commit(&at);
+    std::fs::write(at.join("a"), "2\n").unwrap();
+    std::fs::create_dir_all(at.join("inner/.git")).unwrap();
+    let mut c = Framed::open(&s);
+    assert_eq!(kind_of(&c.call("git.status", json!({"path": at.join("inner")}))), "git_failed");
+    git(&at, &["config", "core.worktree", s.root.to_str().unwrap()]);
+    assert_eq!(kind_of(&c.call("git.status", json!({"path": at}))), "git_failed");
 }
 
 /// What a repository's settings name is not started.

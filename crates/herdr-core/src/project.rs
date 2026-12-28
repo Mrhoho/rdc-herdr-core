@@ -82,9 +82,12 @@ pub(crate) struct Found {
     head: Option<(PathBuf, Option<Stamp>)>,
 }
 
-/// The project a folder is in. May block.
-pub(crate) fn project_of(folder: &str) -> io::Result<Option<Project>> {
-    look::look(folder, look::home().as_deref()).map(|found| found.project)
+/// The project a folder is in, the top of the working tree there, and where
+/// in that the folder is. May block.
+pub(crate) fn around(folder: &str) -> io::Result<Option<(Project, String, String)>> {
+    let Some(project) = look::look(folder, look::home().as_deref())?.project else { return Ok(None) };
+    let root = project.worktree.clone().unwrap_or_else(|| project.root.clone());
+    Ok(look::within(folder, &root)?.map(|within| (project, root, within)))
 }
 
 /// One line of a marker file.

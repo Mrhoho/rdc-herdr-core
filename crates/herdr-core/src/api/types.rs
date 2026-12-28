@@ -1302,6 +1302,9 @@ pub struct GitStatusResult {
     /// The working tree's folder, absolute; absent when the folder is in none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Where in it the folder asked about is, links followed: from `root`,
+    /// with `/` between its parts; empty for the top.
+    pub folder: String,
     /// The branch checked out; absent when HEAD is detached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
