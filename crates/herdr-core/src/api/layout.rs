@@ -164,12 +164,13 @@ pub(crate) fn background(core: &Core, st: &State) -> Vec<Background> {
     here.filter(|i| !taken.contains(i)).map(|identity| Background { identity, effect: None }).collect()
 }
 
-fn result(core: &Core, st: &State) -> LayoutResult {
+fn result(call: Ctx<'_>, st: &State) -> LayoutResult {
     LayoutResult {
         version: st.layout.version,
         items: st.layout.doc.items.clone(),
-        background: background(core, st).into_iter().map(|u| u.identity).collect(),
+        background: background(call, st).into_iter().map(|u| u.identity).collect(),
         owners: st.owners.list(),
+        returns: call.declared().map(|d| st.owners.returns(&d.device)).unwrap_or_default(),
         caller: None,
         terminals: None,
         list: None,
@@ -239,7 +240,8 @@ pub(super) async fn layout_apply(core: Ctx<'_>, p: LayoutApplyParams) -> Result<
 
 /// Who owns what `edit` made: the device that made the item (else this
 /// machine's user), or the owner of the item a pane was taken out of.
-/// A pane never changes hands by moving.
+/// A pane never changes hands by moving, nor later with an item that goes
+/// back to a device that never had it.
 fn settle_owners(call: Ctx<'_>, owners: &mut Owners, edit: &Edit) -> Result<(), RpcError> {
     match &edit.operation {
         // Also where its id was another item's until an edit before this one.
@@ -251,6 +253,7 @@ fn settle_owners(call: Ctx<'_>, owners: &mut Owners, edit: &Edit) -> Result<(), 
         Operation::Move { source, destination, .. } if owners.owner(source) != owners.owner(destination) => {
             return Err(not_owner());
         }
+        Operation::Move { source, destination, .. } => owners.joined(source, destination),
         _ => {}
     }
     Ok(())
@@ -662,6 +665,21 @@ pub(super) fn check_typing(call: Ctx<'_>, id: u32) -> Result<(), RpcError> {
     if may_type_here(call, &call.lock(), Some(&d.device), id) { Ok(()) } else { Err(not_owner()) }
 }
 
+/// This machine's user typed into terminal `id` on an attach stream: its item
+/// goes back to no device. `terminal.send`, `keys` and `interrupt` do not
+/// count: those are programs, and never change whose an item is. One that would have had it back hears so (the version stays).
+pub(crate) fn used(core: &Core, st: &mut State, id: u32) {
+    if !st.owners.any_lapsed() {
+        return;
+    }
+    let State { owners, layout, reg, .. } = st;
+    let item = reg.terminals.get(&id).and_then(|t| layout.doc.item_of(&core.info.id, &t.address));
+    if item.is_some_and(|item| owners.used(item)) {
+        let version = st.layout.version;
+        core.layout_event(st, version);
+    }
+}
+
 pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> Result<LayoutResult, RpcError> {
     let mut item = p.item;
     crate::layout::model::fix_id(&mut item).map_err(|_| RpcError::invalid_params("item is a UUID"))?;
@@ -672,12 +690,24 @@ pub(super) async fn layout_takeover(call: Ctx<'_>, p: LayoutTakeoverParams) -> R
         return Err(RpcError::new("not_found", "no such terminal in the list", "read layout.get"));
     }
     let now = crate::platform::clock_ms();
+    let seat = call.declared().and_then(|d| d.seat);
+    if p.returning {
+        if seat.is_some_and(|seat| st.owners.give_back(&item, seat, now)) {
+            owners_changed(call, &mut st);
+        }
+        return Ok(result(call, &st));
+    }
     // Taking over is something its user just did there.
-    if let Some(seat) = call.declared().and_then(|d| d.seat) {
+    if let Some(seat) = seat {
         st.owners.presence(seat, true, now);
     }
+    let returned = st.owners.lapsed_from(&item).is_some();
     if st.owners.take(&item, device.as_deref(), now) {
         owners_changed(call, &mut st);
+    } else if returned {
+        // This machine's user's already; now for good.
+        let version = st.layout.version;
+        call.layout_event(&mut st, version);
     }
     Ok(result(call, &st))
 }

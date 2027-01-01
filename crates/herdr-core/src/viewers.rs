@@ -442,6 +442,11 @@ impl Core {
             self.touch(&mut st, conn, channel, |_| {})
         };
         if let Some(id) = id {
+            // Only this machine's user may type into an item a device gets back.
+            #[cfg(feature = "nearshell")]
+            if !automatic {
+                crate::api::layout::used(self, &mut st, id);
+            }
             let answered = Self::viewer(&mut st, conn, channel).unwrap().1.answers.feed(bytes);
             let mut now = Vec::new();
             let mut from = 0;
@@ -553,16 +558,24 @@ impl Core {
         }
         st.viewers.retain(|_, vs| !vs.is_empty());
         for id in touched {
-            self.apply_size(&mut st, id);
+            self.size_for(&mut st, id, Some(conn));
         }
         if closing {
             conn.end_close(&st);
         }
     }
 
-    /// The most recently active typing viewer sets size and display facts;
-    /// with none, the terminal runs headless.
     fn apply_size(&self, st: &mut State, id: u32) {
+        self.size_for(st, id, None);
+    }
+
+    /// The most recently active typing viewer sets size and display facts;
+    /// with none, the terminal runs headless, unless it is a device's
+    /// (`keeps_size`). `left`: the connection whose viewer just left. Runs
+    /// only for a terminal that has or just lost a viewer: one whose item
+    /// becomes this machine's user's with none attached keeps the size it
+    /// has until a viewer comes and leaves.
+    fn size_for(&self, st: &mut State, id: u32, left: Option<&Conn>) {
         let typist = self.typist(st, id);
         let typing = |v: &&Viewer| !v.observe && Self::may(&typist, &v.conn);
         let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(typing).max_by_key(|v| v.active_at));
@@ -581,11 +594,33 @@ impl Core {
             |v| v.size,
         );
         let display = leader.map(|v| v.display.clone());
+        let keeps = leader.is_none() && self.keeps_size(st, id, left);
         if !st.screens.contains_key(&id) {
             return;
         }
         self.apply_display(st, id, display.as_ref());
-        self.set_size(st, id, cols, rows);
+        if !keeps {
+            self.set_size(st, id, cols, rows);
+        }
+    }
+
+    /// Whether terminal `id`, with no viewer to size it, keeps the size it
+    /// has: a device owns its item, and finds it at its own size again. So
+    /// does one that went back because that device was away, until this
+    /// machine's user sized it and left.
+    fn keeps_size(&self, st: &State, id: u32, left: Option<&Conn>) -> bool {
+        #[cfg(feature = "nearshell")]
+        {
+            let Some(t) = st.reg.terminals.get(&id) else { return false };
+            let Some(item) = st.layout.doc.item_of(&self.info.id, &t.address) else { return false };
+            let users = left.is_some_and(|conn| conn.declared.get().is_none());
+            st.owners.owner(item).is_some() || (st.owners.lapsed_from(item).is_some() && !users)
+        }
+        #[cfg(not(feature = "nearshell"))]
+        {
+            let _ = (st, id, left);
+            false
+        }
     }
 
     /// Resizes a live terminal: its screen, its program and its viewers.

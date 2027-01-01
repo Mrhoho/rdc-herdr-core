@@ -32,8 +32,11 @@ struct Core(scratch::Scratch);
 #[cfg(feature = "managed-test")]
 impl Core {
     fn start() -> Core {
+        Core::configured("")
+    }
+    fn configured(config: &str) -> Core {
         let s = scratch::Scratch::new();
-        s.config(&format!("socket = '{}'", s.socket().display()));
+        s.config(&format!("{config}socket = '{}'", s.socket().display()));
         s.start();
         Core(s)
     }
@@ -57,7 +60,10 @@ struct Core(remote::World);
 #[cfg(not(feature = "managed"))]
 impl Core {
     fn start() -> Core {
-        Core(remote::World::new(std::path::Path::new(remote::NHC)))
+        Core::configured("")
+    }
+    fn configured(config: &str) -> Core {
+        Core(remote::World::with_config(std::path::Path::new(remote::NHC), config))
     }
     fn socket(&self) -> PathBuf {
         self.0.socket()
@@ -463,6 +469,132 @@ fn an_item_a_device_took_over_takes_typing_and_size_from_it_alone() {
     let denied = phone.call("layout.release", json!({"device": DEVICE}));
     assert_eq!(denied["error"]["data"]["kind"], "denied");
     assert_eq!(mac.call("layout.release", json!({"device": DEVICE}))["result"]["owners"], json!({}));
+}
+
+/// The size of terminal `t`.
+fn size(s: &Core, t: &str) -> (u64, u64) {
+    let got = s.cli(&["get", t]);
+    (got["cols"].as_u64().unwrap(), got["rows"].as_u64().unwrap())
+}
+
+#[test]
+fn a_devices_terminal_keeps_its_size_when_the_device_leaves() {
+    let s = Core::start();
+    s.cli(&["run", "--bg", "cat"]);
+    let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+    let mut mac = Framed::new(&s.socket(), None);
+    let identity = mac.call("layout.get", list())["result"]["background"][0].clone();
+    let t = identity["address"].as_str().unwrap().to_string();
+    mac.call("layout.apply", json!({"edits": [new_item(&identity)]}));
+    let headless = size(&s, &t);
+
+    // This machine's user's: headless again once nobody types into it.
+    let on_mac = mac.attach(&t, 101, 31);
+    soon("this machine's size", || (size(&s, &t) == (101, 31)).then_some(()));
+    mac.send(on_mac, herdr_core::wire::CLOSE, b"");
+    soon("headless", || (size(&s, &t) == headless).then_some(()));
+
+    // The device's: the size it left, whoever watches and leaves after it.
+    phone.call("layout.takeover", json!({"item": ITEM}));
+    phone.attach(&t, 51, 41);
+    soon("the device's size", || (size(&s, &t) == (51, 41)).then_some(()));
+    drop(phone);
+    let mut watching = Framed::new(&s.socket(), Some(DEVICE));
+    let seen = watching.attach_with(&t, 80, 24, json!({"observe": true, "marks": true}));
+    let painted = watching.mark(seen, |m| m["type"] == "paint_begin");
+    assert_eq!((painted["cols"].as_u64(), painted["rows"].as_u64()), (Some(51), Some(41)), "{painted}");
+    watching.send(seen, herdr_core::wire::CLOSE, b"");
+    let on_mac = mac.attach(&t, 101, 31);
+    mac.send(on_mac, herdr_core::wire::CLOSE, b"");
+    // Answered after the close was handled.
+    mac.call("layout.get", list());
+    assert_eq!(size(&s, &t), (51, 41));
+}
+
+#[test]
+fn an_item_its_device_left_for_long_is_its_again_once_it_shows_it() {
+    let s = Core::configured("test_away_ms = 700\n");
+    s.cli(&["run", "--bg", "cat"]);
+    let identity = Conn::new(&s).call(1, "layout.get", list())["result"]["background"][0].clone();
+    let t = identity["address"].as_str().unwrap().to_string();
+    Conn::new(&s).call(1, "layout.apply", json!({"edits": [new_item(&identity)]}));
+    let owners = || Conn::new(&s).call(1, "layout.get", list())["result"]["owners"].clone();
+    let returning = json!({"item": ITEM, "returning": true});
+    // The device takes it, sizes it, leaves, and is away long enough.
+    let lapse = || {
+        let mut phone = Framed::new(&s.socket(), Some(DEVICE));
+        phone.call("layout.takeover", json!({"item": ITEM}));
+        phone.attach(&t, 51, 41);
+        soon("the device's size", || (size(&s, &t) == (51, 41)).then_some(()));
+        drop(phone);
+        soon("back to this machine's user", || (owners() == json!({})).then_some(()));
+        assert_eq!(size(&s, &t), (51, 41), "nobody else sized it");
+        Framed::new(&s.socket(), Some(DEVICE))
+    };
+    let result = |c: &mut Framed, method: &str, params: &Value| c.call(method, params.clone())["result"].clone();
+
+    // Connecting, attaching (an app attaches what it does not show) and
+    // watching bring nothing back; it hears that it may have it.
+    let mut phone = lapse();
+    let on_phone = phone.attach(&t, 61, 42);
+    phone.attach_with(&t, 61, 42, json!({"observe": true}));
+    let seen = result(&mut phone, "layout.get", &list());
+    assert_eq!((&seen["owners"], &seen["returns"]), (&json!({}), &json!([ITEM])));
+    assert_eq!(size(&s, &t), (51, 41));
+    // No one else hears that or gets it: not this machine's user, not another device.
+    let mut other = Framed::new(&s.socket(), Some(&DEVICE.chars().rev().collect::<String>()));
+    for c in [&mut other, &mut Framed::new(&s.socket(), None)] {
+        let got = result(c, "layout.takeover", &returning);
+        assert_eq!((&got["owners"], &got["returns"], &got["version"]), (&json!({}), &Value::Null, &seen["version"]));
+    }
+    // In the background it is not back.
+    phone.call("layout.presence", json!({"foreground": false}));
+    assert_eq!(result(&mut phone, "layout.takeover", &returning)["owners"], json!({}));
+    phone.call("layout.presence", json!({"foreground": true}));
+    // It shows it: its, at the size it asked for, and it types.
+    let back = result(&mut phone, "layout.takeover", &returning);
+    assert_eq!((&back["owners"], &back["returns"]), (&json!({ITEM: DEVICE}), &Value::Null));
+    assert!(back["version"].as_u64() > seen["version"].as_u64(), "clients hear of it");
+    soon("its size", || (size(&s, &t) == (61, 42)).then_some(()));
+    phone.send(on_phone, herdr_core::wire::DATA, b"typed-on-phone\r");
+    let screen = || s.cli(&["read", &t])["text"].as_str().unwrap().to_string();
+    soon("its typing", || screen().contains("typed-on-phone").then_some(()));
+    drop(phone);
+
+    // Programs typing for this machine's user change nothing: not whose it is, nor whose it may be again.
+    let mut phone = lapse();
+    for typed in [["send", &t, "from-a-program"], ["keys", &t, "a"]] {
+        s.cli(&typed);
+        assert_eq!(result(&mut phone, "layout.get", &list())["returns"], json!([ITEM]), "{typed:?}");
+    }
+    soon("the program's typing", || screen().contains("from-a-program").then_some(()));
+    assert_eq!(result(&mut phone, "layout.takeover", &returning)["owners"], json!({ITEM: DEVICE}));
+    drop(phone);
+
+    // Used meanwhile, it stays this machine's user's, and the device hears so.
+    let used = |what: &str, by: &dyn Fn()| {
+        let mut phone = lapse();
+        let mut hears = Conn::new(&s);
+        hears.call(1, "events.subscribe", json!({"layout": true}));
+        by();
+        hears.event(|e| e["params"]["type"] == "layout");
+        let got = result(&mut phone, "layout.takeover", &returning);
+        assert_eq!((&got["owners"], &got["returns"]), (&json!({}), &Value::Null), "{what}");
+    };
+    let mac = |kind: u8| {
+        let mut mac = Framed::new(&s.socket(), None);
+        let on_mac = mac.attach(&t, 101, 31);
+        mac.send(on_mac, kind, b"x");
+        mac.call("layout.get", list());
+    };
+    used("typed into", &|| mac(herdr_core::wire::DATA));
+    used("taken over", &|| drop(s.cli(&["takeover", "work"])));
+    // An emulator's own answers are nobody typing.
+    let mut phone = lapse();
+    mac(herdr_core::wire::AUTOMATIC_INPUT);
+    // This machine's user sized it and left: headless, as theirs always is.
+    soon("headless", || (size(&s, &t).0 != 51 && size(&s, &t).0 != 101).then_some(()));
+    assert_eq!(result(&mut phone, "layout.takeover", &returning)["owners"], json!({ITEM: DEVICE}));
 }
 
 #[test]

@@ -53,7 +53,17 @@ impl World {
 
     /// A root whose core `bin` serves, started here.
     pub fn new(bin: &Path) -> World {
+        World::with_config(bin, "")
+    }
+
+    /// With `config` in its config file.
+    pub fn with_config(bin: &Path, config: &str) -> World {
         let mut world = World::empty(bin);
+        if !config.is_empty() {
+            let file = world.root.join("config/herdr-core/config.toml");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, config).unwrap();
+        }
         let log = std::fs::File::create(world.dir.join("core.log")).unwrap();
         let serve = os::clear_env(&mut Command::new(bin))
             .arg("serve")

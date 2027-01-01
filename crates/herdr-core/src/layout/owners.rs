@@ -1,7 +1,9 @@
 //! Who may type into each item of the list: this machine's own user unless a device
 //! took it over. Kept in memory only: a core starts with every item its
-//! user's, and a device takes one over again by hand. Times are
-//! milliseconds on a clock that counts sleep (`platform::clock_ms`).
+//! user's, and a device takes one over again by hand. An item that went back
+//! because its device was away is that device's again once it shows it, if
+//! nobody used it meanwhile. Times are milliseconds on a clock that counts
+//! sleep (`platform::clock_ms`).
 use std::collections::{BTreeMap, HashMap};
 
 /// How long (ms) a device that took an item over may be away before the
@@ -12,6 +14,9 @@ pub const AWAY: u64 = 30 * 60 * 1000;
 pub struct Owners {
     /// Items a device owns; any other item is this machine's user's.
     items: HashMap<String, Owner>,
+    /// Items that went back to this machine's user because their device was
+    /// away, and that device. Nobody has typed into them or taken them since.
+    lapsed: HashMap<String, String>,
     /// Each connection that declared a device, and whether it is in front.
     seats: HashMap<u64, Seat>,
     next_seat: u64,
@@ -53,6 +58,51 @@ impl Owners {
     /// No device owns anything.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Whether any item is a device's again once it shows it.
+    pub fn any_lapsed(&self) -> bool {
+        !self.lapsed.is_empty()
+    }
+
+    /// The device `item` went back from, if it is that device's again once it shows it.
+    pub fn lapsed_from(&self, item: &str) -> Option<&str> {
+        self.lapsed.get(item).map(String::as_str)
+    }
+
+    /// The items that are `device`'s again once it shows them.
+    pub fn returns(&self, device: &str) -> Vec<String> {
+        let mut items: Vec<String> = self.lapsed.iter().filter(|(_, d)| *d == device).map(|(s, _)| s.clone()).collect();
+        items.sort();
+        items
+    }
+
+    /// The device on `seat` shows `item`, which went back from it while it
+    /// was away: its again. Not for a connection in the background. Whether it is.
+    pub fn give_back(&mut self, item: &str, seat: u64, now: u64) -> bool {
+        let Some(device) = self.seats.get(&seat).filter(|s| s.foreground).map(|s| s.device.clone()) else {
+            return false;
+        };
+        if self.lapsed_from(item) != Some(device.as_str()) {
+            return false;
+        }
+        self.arrived(seat);
+        self.take(item, Some(&device), now)
+    }
+
+    /// This machine's user typed into `item`: it stays theirs. Whether a
+    /// device would have had it back.
+    pub fn used(&mut self, item: &str) -> bool {
+        self.lapsed.remove(item).is_some()
+    }
+
+    /// A pane of `source` moved into `item`. A device gets back only what it
+    /// had: where the two did not go back from the same one, `item` stays
+    /// this machine's user's.
+    pub fn joined(&mut self, source: &str, item: &str) {
+        if self.lapsed.get(source) != self.lapsed.get(item) {
+            self.lapsed.remove(item);
+        }
     }
 
     /// Each owned item and its device.
@@ -107,6 +157,7 @@ impl Owners {
     /// `item` becomes `device`'s (None: this machine's user's). Whether its owner changed.
     pub fn take(&mut self, item: &str, device: Option<&str>, now: u64) -> bool {
         let before = self.owner(item).map(String::from);
+        self.lapsed.remove(item);
         match device {
             None => {
                 self.items.remove(item);
@@ -120,17 +171,23 @@ impl Owners {
         before.as_deref() != device
     }
 
-    /// `new` was split off `item`: its owner's too, away as long as with `item`.
+    /// `new` was split off `item`: its owner's too, away as long as with
+    /// `item`, or given back to the same device.
     pub fn inherit(&mut self, item: &str, new: &str) {
         match self.items.get(item).cloned() {
             Some(owner) => self.items.insert(new.into(), owner),
             None => self.items.remove(new),
         };
+        match self.lapsed.get(item).cloned() {
+            Some(device) => self.lapsed.insert(new.into(), device),
+            None => self.lapsed.remove(new),
+        };
     }
 
     /// Every item `device` owns goes back to this machine's user: it may no
-    /// longer connect. Whether any did.
+    /// longer connect, and gets nothing back. Whether any did.
     pub fn release(&mut self, device: &str) -> bool {
+        self.lapsed.retain(|_, d| d != device);
         let before = self.items.len();
         self.items.retain(|_, o| o.device != device);
         self.items.len() != before
@@ -138,17 +195,25 @@ impl Owners {
 
     /// Forgets items that are gone. Whether any were owned.
     pub fn keep(&mut self, exists: impl Fn(&str) -> bool) -> bool {
+        self.lapsed.retain(|s, _| exists(s));
         let before = self.items.len();
         self.items.retain(|s, _| exists(s));
         self.items.len() != before
     }
 
     /// Items whose device has been away for `AWAY` go back to this
-    /// machine's user. Whether any did.
+    /// machine's user, until it shows them again. Whether any did.
     pub fn expire(&mut self, now: u64) -> bool {
         let before = self.items.len();
         let away = self.away.unwrap_or(AWAY);
-        self.items.retain(|_, o| o.left_at.is_none_or(|at| now < at + away));
+        let Owners { items, lapsed, .. } = self;
+        items.retain(|s, o| {
+            let here = o.left_at.is_none_or(|at| now < at + away);
+            if !here {
+                lapsed.insert(s.clone(), o.device.clone());
+            }
+            here
+        });
         self.items.len() != before
     }
 
@@ -307,5 +372,75 @@ mod tests {
         // Off this machine's user's: its user's.
         o.inherit("c", "d");
         assert_eq!(o.owner("d"), None);
+    }
+
+    /// `p` took "s" and was away long enough; then a connection of it in front.
+    fn lapsed() -> (Owners, u64, u64) {
+        let t0 = 1_000;
+        let mut o = Owners::default();
+        o.take("s", Some("p"), t0);
+        assert!(o.expire(t0 + AWAY));
+        assert_eq!((o.owner("s"), o.lapsed_from("s")), (None, Some("p")));
+        let now = t0 + AWAY + 5;
+        let phone = o.seat("p", now);
+        assert_eq!(o.owner("s"), None, "connecting alone brings nothing back");
+        (o, phone, now)
+    }
+
+    #[test]
+    fn a_lapsed_item_is_its_devices_again_once_it_shows_it() {
+        let (mut o, phone, now) = lapsed();
+        assert_eq!(o.returns("p"), ["s"]);
+        assert!(o.returns("q").is_empty());
+        let other = o.seat("q", now);
+        assert!(!o.give_back("s", other, now), "another device");
+        assert!(o.give_back("s", phone, now));
+        assert_eq!((o.owner("s"), o.lapsed_from("s"), o.next_expiry()), (Some("p"), None, None));
+        assert!(!o.give_back("s", phone, now), "already its");
+        // Away again, it goes back again.
+        o.leave(phone, now + 1);
+        assert!(o.expire(now + 1 + AWAY));
+        assert_eq!(o.returns("p"), ["s"]);
+    }
+
+    #[test]
+    fn a_connection_in_the_background_gets_nothing_back() {
+        let (mut o, phone, now) = lapsed();
+        o.background_from_arrival(phone, now);
+        assert!(!o.give_back("s", phone, now));
+        o.presence(phone, true, now);
+        assert!(o.give_back("s", phone, now));
+    }
+
+    #[test]
+    fn an_item_used_taken_released_or_gone_is_not_given_back() {
+        let refused = |what: &str, f: &dyn Fn(&mut Owners, u64)| {
+            let (mut o, phone, now) = lapsed();
+            f(&mut o, now);
+            assert!(!o.give_back("s", phone, now), "{what}");
+            assert!(o.returns("p").is_empty(), "{what}");
+        };
+        refused("typed into", &|o, _| assert!(o.used("s") && !o.used("s")));
+        refused("taken by this machine's user", &|o, now| assert!(!o.take("s", None, now), "theirs already"));
+        refused("taken by another device", &|o, now| assert!(o.take("s", Some("q"), now)));
+        refused("its pairing released", &|o, _| assert!(!o.release("p"), "it owned nothing"));
+        refused("gone", &|o, _| assert!(!o.keep(|_| false)));
+    }
+
+    #[test]
+    fn what_leaves_or_joins_a_lapsed_item() {
+        let (mut o, phone, now) = lapsed();
+        // Split off: given back to the same device, each once it shows it.
+        o.inherit("s", "t");
+        assert_eq!(o.returns("p"), ["s", "t"]);
+        o.joined("t", "s");
+        assert_eq!(o.returns("p"), ["s", "t"], "both went back from it");
+        // A pane it never had would go with "s".
+        o.joined("mine", "s");
+        assert_eq!(o.returns("p"), ["t"]);
+        assert!(o.give_back("t", phone, now) && !o.give_back("s", phone, now));
+        // Off this machine's user's: nobody gets it back.
+        o.inherit("mine", "t2");
+        assert_eq!(o.lapsed_from("t2"), None);
     }
 }

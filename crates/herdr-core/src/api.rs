@@ -254,7 +254,7 @@ methods! { Ctx<'_>;
         errors ["invalid_params", "conflict", "capacity", "spawn_failed", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.takeover" => layout_takeover, LayoutTakeoverParams => LayoutResult,
-        "Take an item over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's item fail with not_owner; its attach input is dropped). An item whose device is away (in the background or gone) for 30 minutes goes back to this machine's user.",
+        "Take an item over: from now on only the caller types into its terminals and sizes them (a device's terminal.send, keys and interrupt into another's item fail with not_owner; its attach input is dropped). An item whose device is away (in the background or gone) for 30 minutes goes back to this machine's user. It is that device's again once it shows it (`returning`), unless this machine's user typed into it from an attached terminal (terminal.send, keys and interrupt do not count) or anyone took it over meanwhile.",
         errors ["invalid_params", "not_found", "client_outdated", "internal"];
     #[cfg(feature = "nearshell")]
     "layout.presence" => layout_presence, LayoutPresenceParams => Empty,

@@ -1179,6 +1179,11 @@ pub struct LayoutResult {
     /// Items a device took over, by item id: only it types into them.
     /// Any other item is this machine's user's.
     pub owners: std::collections::BTreeMap<String, String>,
+    /// Items that went back to this machine's user while the asking device
+    /// was away, and that nobody used since: its again once it shows them
+    /// (`layout.takeover` with `returning`). Absent: none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<String>,
     /// `layout.get`: the device the asking connection declared, as `owners`
     /// names it. Absent: it acts for this machine's user.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1209,6 +1214,11 @@ pub struct LayoutGetParams {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct LayoutTakeoverParams {
     pub item: String,
+    /// Nobody asked for it, the device just shows the item: only one that is
+    /// in `returns`, and only from a connection in front. Otherwise nothing
+    /// changes, and `owners` says whose it is.
+    #[serde(default)]
+    pub returning: bool,
 }
 
 /// The caller's app went to the background or came back.

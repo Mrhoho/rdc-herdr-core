@@ -299,7 +299,7 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 | `layout.apply {edits, take_over?}` | 一组编辑全部成功或都不改；`take_over`（hello feature `layout-take-over`）时先把各编辑 `expected` 里的项都归调用方，与编辑一起生效或都不生效（已完成的编辑不接管）；每个编辑列出它改的项及其 `generation`（排序改用 `order` 比较）；新建、分割与拆出若结果已在就当作已完成 | `conflict`、`invalid_params`、`capacity`、`not_owner`、`layout_unavailable`、`client_outdated` |
 | `layout.create {edit, run}` | 在本机起一个终端并显示在新的一项或分割里；终端带标签 `nearshell.pane=<pane id>`，重试找回它而不是再起一个；期间布局变了则终端留在后台，返回 `conflict`；pane 已关闭或其终端已在别的 pane 里也是 `conflict` | 与 `layout.apply` 相同，另有 `invalid_params`（`run.on` 指向别的机器）、`spawn_failed` |
 | `layout.close {panes, items, terminals, expected}` | 拿掉并结束其终端；`terminals` 结束后台终端（此时已被 pane 显示返回 `conflict`）；`expected` 列出调用方看到的项与 `generation`，有一个已变就整个不做（`conflict`）；已不在的 id、已结束的终端视为已关闭 | `invalid_params`、`conflict`、`layout_unavailable`、`client_outdated` |
-| `layout.takeover {item}` | 调用方接管这一项（见归属） | `not_found`、`invalid_params`、`layout_unavailable`、`client_outdated` |
+| `layout.takeover {item, returning?}` | 调用方接管这一项（见归属）；`returning` 时只有这一项在调用方的 `returns` 里、连接又在前台才归它，否则什么也不改，以应答的 `owners` 为准 | `not_found`、`invalid_params`、`layout_unavailable`、`client_outdated` |
 | `layout.presence {foreground}` | 调用方 App 进入后台或回到前台 | — |
 | `layout.release {device}` | 设备不再允许连接：它接管的项归还本机；只接受未声明的连接 | `denied`、`layout_unavailable` |
 
@@ -319,7 +319,8 @@ ConPTY 按运行 `install --plan` 的这个 `nhc` 自己钉住的 hash 核对；
 
 - 每一项默认归本机用户；设备经 `layout.takeover` 接管，或从声明了设备的连接新建一项时归它；本机新建的归本机，即使同一次调用里刚腾出的 id 原属设备；本机用户的连接接管则归还本机。`detach` 拆出的项继承原项的归属与离开计时，不论谁拆；`move` 只在归属相同的两项之间，否则 `not_owner`，整组编辑不做；带 `take_over` 时两项先归调用方。归属只在内存里，core 重启后（包括把旧布局转换成列表的那次启动）全部归本机。归属变化时布局版本加一并发 `layout` 事件。
 - 设备的连接全部在后台（`layout.presence`）或全部断开时算离开，从第一次离开起 30 分钟后它的项归还本机，其间回到前台则取消；计时包括电脑睡眠的时间（macOS `CLOCK_MONOTONIC`、Linux `CLOCK_BOOTTIME`），醒来后 30 秒内补做。声明的连接起始为前台，接管时调用方的连接记为前台；声明后的第一条请求就是 `layout.presence {foreground: false}` 的连接从未算作前台（设备原有的离开计时不被重置），此后它的任何请求或断开都按普通规则计。
-- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算该项归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了项）立即生效，无需重新 attach。后台终端谁都可以输入。
+- 因离开满 30 分钟而归还本机的项，core 记得它原来的设备。布局应答给这台设备的连接带 `returns`（这些项的 id；没有时省略，只有 `layout.*` 的应答有）。设备真的显示其中一项时发 `layout.takeover {item, returning: true}`，该项就再归它，不必用户接管；光是连接、attach（App 会预先 attach 没显示的终端）或观看都不算。以下情况不再归还：其间本机用户在终端里输入过（未声明连接的 attach 流上的 DATA；AUTOMATIC_INPUT、FOCUS、RESIZE 不算，`terminal.send`、`keys`、`interrupt` 也不算：它们来自程序，不检查也不改变归属）；任何人接管过它，包括本机用户接管本来就归本机的项；设备被 `layout.release`；项已不在；core 重启。在后台的连接要不回。拆出的项继承这份记录，各自在显示时归还；`move` 的两项记录不同时，目标项不再归还。记录因输入或本机接管而消失时发 `layout` 事件，版本号不变。
+- 输入：attach 流上的 DATA、AUTOMATIC_INPUT、FOCUS、RESIZE 与 attach 时的尺寸只算该项归属方的连接；不符的帧丢弃、不关流，CREDIT 照常；非归属方不应答程序的查询。终端只剩非归属方的观看者时保持现有尺寸；最后一条非 observe 的 attach 离开时，归设备的项保持现有尺寸，归本机的恢复 headless 尺寸；因离开而归还、还能再归原设备的项，只有离开的是本机用户的连接时才恢复，否则保持。归属变成本机时（`layout.release`、本机接管，或上述记录消失）若没有任何 attach，不改尺寸，保持到下一条非 observe 的 attach 来过又离开；非归属方请求的尺寸记下，归属变成它时（接管、到期、释放，或布局变化使终端换了项）立即生效，无需重新 attach。后台终端谁都可以输入。
 - 声明了设备的连接调用 `terminal.send`、`keys`、`interrupt` 进入别人的项时返回 `not_owner`（上游 schema 的错误列表不变，未列出）；本机连接在有设备归属时以非归属方身份加入，attach 回复带回地址后立即重新检查。本机调用（含 `nhc send` 与程序之间的调用）不检查。
 - 声明了设备的连接在 `hello` 里带的 core 身份不算另一台 core 接入（不建 peer 线路）。
 
